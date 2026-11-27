@@ -213,18 +213,29 @@ function mapRawItems(
   });
 }
 
-async function startServer() {
+export interface CreateAppOptions {
+  httpServer?: http.Server;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
-  const httpServer = http.createServer(app);
   app.set('trust proxy', true);
   app.use(express.json({ limit: '50mb' }));
 
-  attachMobileScannerServer(app, httpServer);
+  if (options.httpServer) {
+    attachMobileScannerServer(app, options.httpServer);
+  } else {
+    app.all('/api/mobile-scan/*', (_req: Request, res: Response) => {
+      res.status(501).json({
+        error: 'Live QR mobile-to-PC scanning requires a persistent Node server with WebSockets.',
+      });
+    });
+  }
   attachSystemScannerServer(app);
   attachSupabaseServer(app);
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({ ok: true, runtime: process.env.VERCEL ? 'vercel-serverless' : 'node' });
   });
 
   app.post('/api/extract-bill', async (req: Request, res: Response) => {
@@ -370,6 +381,14 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const httpServer = http.createServer();
+  const app = createApp({ httpServer });
+  httpServer.on('request', app);
+
   if (process.env.NODE_ENV !== 'production') {
     app.use(express.static(path.resolve(__dirname, 'public')));
     const { createServer: createViteServer } = await import('vite');
@@ -392,4 +411,11 @@ async function startServer() {
   });
 }
 
-void startServer();
+const isDirectEntry =
+  !process.env.VERCEL &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectEntry) {
+  void startServer();
+}

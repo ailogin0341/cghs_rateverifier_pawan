@@ -414,10 +414,25 @@ export default function App() {
 
             if (active) setAuthChecking(false);
             return;
+          } else if (active) {
+            addToast(
+              'Supabase backend is not configured yet. Set SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in your deployment Environment Variables.',
+              'error'
+            );
           }
+        } else if (active) {
+          addToast(
+            `Backend API unreachable (/api/supabase/status returned HTTP ${resp.status}). Ensure serverless API routes are deployed.`,
+            'error'
+          );
         }
       } catch {
-        // keep local fallback when backend status unavailable
+        if (active) {
+          addToast(
+            'Unable to reach backend API (/api/supabase/status). Running in offline local mode.',
+            'error'
+          );
+        }
       }
       if (!active) return;
       const remembered = getRememberedUsername();
