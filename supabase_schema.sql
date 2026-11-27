@@ -86,10 +86,30 @@ CREATE TABLE IF NOT EXISTS public.bills (
   status TEXT NOT NULL DEFAULT 'Finalized' CHECK (status IN ('Draft', 'Finalized')),
   audit_date TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   audited_by TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+UPDATE public.bills SET created_at = COALESCE(created_at, audit_date, NOW()) WHERE created_at IS NULL;
+
+-- 5B. BILL DOCUMENTS (Supabase Storage Bucket File Metadata Linked to Bills / Drafts)
+CREATE TABLE IF NOT EXISTS public.bill_documents (
+  id TEXT PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  bill_id TEXT REFERENCES public.bills(id) ON DELETE CASCADE,
+  draft_scope TEXT NOT NULL DEFAULT 'draft' CHECK (draft_scope IN ('draft', 'bill')),
+  bucket_id TEXT NOT NULL DEFAULT 'bill-documents',
+  storage_path TEXT NOT NULL UNIQUE,
+  original_filename TEXT NOT NULL,
+  file_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  file_size BIGINT NOT NULL DEFAULT 0,
+  page_order INTEGER NOT NULL DEFAULT 1,
+  source TEXT NOT NULL DEFAULT 'desktop',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 -- 6. USER IN-PROGRESS WORK DRAFTS & UPLOADED DOCUMENTS
 CREATE TABLE IF NOT EXISTS public.user_drafts (
@@ -155,6 +175,9 @@ CREATE INDEX IF NOT EXISTS idx_profiles_email_lower ON public.profiles (LOWER(em
 CREATE INDEX IF NOT EXISTS idx_admin_roles_user_id ON public.admin_roles (user_id);
 CREATE INDEX IF NOT EXISTS idx_user_work_user_id ON public.user_work (user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bills_user_id ON public.bills (user_id, audit_date DESC);
+CREATE INDEX IF NOT EXISTS idx_bill_documents_user_id ON public.bill_documents (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bill_documents_bill_id ON public.bill_documents (bill_id, page_order ASC);
+CREATE INDEX IF NOT EXISTS idx_bill_documents_draft_scope ON public.bill_documents (user_id, draft_scope);
 CREATE INDEX IF NOT EXISTS idx_cghs_rates_code ON public.cghs_rates (cghs_code);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON public.audit_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_login_history_created ON public.login_history (created_at DESC);
@@ -188,6 +211,11 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_bills_updated_at') THEN
     CREATE TRIGGER trg_bills_updated_at
       BEFORE UPDATE ON public.bills
+      FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_bill_documents_updated_at') THEN
+    CREATE TRIGGER trg_bill_documents_updated_at
+      BEFORE UPDATE ON public.bill_documents
       FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
   END IF;
 END $$;
@@ -319,6 +347,7 @@ ALTER TABLE public.admin_roles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_work ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cghs_rates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bills ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bill_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_drafts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.import_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.system_config ENABLE ROW LEVEL SECURITY;
@@ -346,9 +375,12 @@ BEGIN
     CREATE POLICY admin_roles_select_own_or_admin ON public.admin_roles FOR SELECT TO authenticated USING (auth.uid() = user_id OR public.is_admin());
   END IF;
 
-  -- USER WORK (Strictly isolated per user)
+  -- USER WORK (Users manage own work; authorized admins can view)
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='user_work' AND policyname='user_work_own_all') THEN
     CREATE POLICY user_work_own_all ON public.user_work FOR ALL TO authenticated USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='user_work' AND policyname='user_work_admin_select') THEN
+    CREATE POLICY user_work_admin_select ON public.user_work FOR SELECT TO authenticated USING (public.is_admin());
   END IF;
 
   -- CGHS RATES
@@ -362,6 +394,20 @@ BEGIN
   -- BILLS
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='bills' AND policyname='bills_own_or_admin_all') THEN
     CREATE POLICY bills_own_or_admin_all ON public.bills FOR ALL TO authenticated USING (auth.uid() = user_id OR public.is_admin()) WITH CHECK (auth.uid() = user_id OR public.is_admin());
+  END IF;
+
+  -- BILL DOCUMENTS (Strictly isolated to owner or verified admin)
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='bill_documents' AND policyname='bill_documents_select_own_or_admin') THEN
+    CREATE POLICY bill_documents_select_own_or_admin ON public.bill_documents FOR SELECT TO authenticated USING (auth.uid() = user_id OR public.is_admin());
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='bill_documents' AND policyname='bill_documents_insert_own') THEN
+    CREATE POLICY bill_documents_insert_own ON public.bill_documents FOR INSERT TO authenticated WITH CHECK (auth.uid() = user_id OR public.is_admin());
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='bill_documents' AND policyname='bill_documents_update_own_or_admin') THEN
+    CREATE POLICY bill_documents_update_own_or_admin ON public.bill_documents FOR UPDATE TO authenticated USING (auth.uid() = user_id OR public.is_admin()) WITH CHECK (auth.uid() = user_id OR public.is_admin());
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='bill_documents' AND policyname='bill_documents_delete_own_or_admin') THEN
+    CREATE POLICY bill_documents_delete_own_or_admin ON public.bill_documents FOR DELETE TO authenticated USING (auth.uid() = user_id OR public.is_admin());
   END IF;
 
   -- USER DRAFTS
@@ -414,10 +460,71 @@ GRANT SELECT ON public.admin_roles TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_work TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.cghs_rates TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.bills TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.bill_documents TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_drafts TO authenticated;
 GRANT SELECT, INSERT ON public.import_history TO authenticated;
 GRANT SELECT, INSERT, UPDATE ON public.system_config TO authenticated;
 GRANT SELECT, INSERT ON public.audit_logs TO authenticated;
 GRANT SELECT, INSERT ON public.login_history TO authenticated;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+
+-- ============================================================================
+-- SUPABASE STORAGE BUCKET & OBJECT RLS POLICIES (Private Bucket: bill-documents)
+-- Files are stored strictly under: <user_id>/<record_id>/<filename>
+-- ============================================================================
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'bill-documents',
+  'bill-documents',
+  FALSE,
+  20971520,
+  ARRAY['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = FALSE,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='storage' AND tablename='objects' AND policyname='bill_docs_bucket_select') THEN
+    CREATE POLICY bill_docs_bucket_select ON storage.objects
+      FOR SELECT TO authenticated
+      USING (
+        bucket_id = 'bill-documents'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      );
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='storage' AND tablename='objects' AND policyname='bill_docs_bucket_insert') THEN
+    CREATE POLICY bill_docs_bucket_insert ON storage.objects
+      FOR INSERT TO authenticated
+      WITH CHECK (
+        bucket_id = 'bill-documents'
+        AND (storage.foldername(name))[1] = auth.uid()::text
+      );
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='storage' AND tablename='objects' AND policyname='bill_docs_bucket_update') THEN
+    CREATE POLICY bill_docs_bucket_update ON storage.objects
+      FOR UPDATE TO authenticated
+      USING (
+        bucket_id = 'bill-documents'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      )
+      WITH CHECK (
+        bucket_id = 'bill-documents'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      );
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='storage' AND tablename='objects' AND policyname='bill_docs_bucket_delete') THEN
+    CREATE POLICY bill_docs_bucket_delete ON storage.objects
+      FOR DELETE TO authenticated
+      USING (
+        bucket_id = 'bill-documents'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      );
+  END IF;
+END $$;
 

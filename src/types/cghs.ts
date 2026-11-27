@@ -2,6 +2,7 @@ export type UserRole = 'admin' | 'user';
 export type UserStatus = 'active' | 'inactive';
 
 export interface User {
+  id?: string;
   username: string;
   passwordHash: string;
   fullName: string;
@@ -52,6 +53,7 @@ export interface AuditEntry {
 
 export interface BillRecord {
   id: string;
+  userId?: string;
   billRef: string;
   empName: string;
   cisfNo: string;
@@ -69,6 +71,9 @@ export interface BillRecord {
   status: 'Finalized' | 'Draft';
   auditDate: string;
   auditedBy: string;
+  createdAt?: string;
+  updatedAt?: string;
+  documents?: UploadedBillFile[];
 }
 
 export interface AuditLogEntry {
@@ -110,9 +115,16 @@ export interface SystemConfig {
 }
 
 export interface UploadedBillFile {
+  id?: string;
   name: string;
   type: string;
-  data: string; // base64 or data URL
+  data: string; // signed URL or base64 data URL
+  size?: number;
+  storagePath?: string;
+  bucketId?: string;
+  signedUrl?: string;
+  uploading?: boolean;
+  uploadError?: string;
   mobileDocId?: string;
   source?: 'desktop' | 'mobile' | 'scanner';
 }

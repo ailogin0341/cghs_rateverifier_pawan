@@ -24,12 +24,18 @@ export function BillHistoryPage({
 }: BillHistoryPageProps) {
   const [search, setSearch] = useState('');
   const [userFilter, setUserFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'Finalized' | 'Draft'>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
 
+  const isOwner = (b: BillRecord) =>
+    b.userId && currentUser.id
+      ? b.userId === currentUser.id
+      : b.auditedBy === currentUser.username;
+
   const filtered = bills
     .filter((b) => {
-      if (mode === 'mine' && currentUser.role !== 'admin' && b.auditedBy !== currentUser.username) {
+      if (mode === 'mine' && currentUser.role !== 'admin' && !isOwner(b)) {
         return false;
       }
       if (
@@ -47,12 +53,17 @@ export function BillHistoryPage({
       ) {
         return false;
       }
+      if (statusFilter !== 'all' && b.status !== statusFilter) return false;
       if (dateFrom && b.auditDate.slice(0, 10) < dateFrom) return false;
       if (dateTo && b.auditDate.slice(0, 10) > dateTo) return false;
       return true;
     })
     .slice()
-    .reverse();
+    .sort(
+      (a, b) =>
+        new Date(b.updatedAt || b.auditDate).getTime() -
+        new Date(a.updatedAt || a.auditDate).getTime()
+    );
 
   const handleExportPdf = (bill: BillRecord) => {
     exportBillPdf(bill.entries, {
@@ -72,7 +83,7 @@ export function BillHistoryPage({
       <div className="bg-white rounded-xl border border-slate-200 p-4">
         <div
           className={`grid gap-3 ${
-            mode === 'all' ? 'md:grid-cols-4' : 'md:grid-cols-3'
+            mode === 'all' ? 'md:grid-cols-5' : 'md:grid-cols-4'
           }`}
         >
           <div className="relative">
@@ -94,6 +105,16 @@ export function BillHistoryPage({
               className="px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
             />
           )}
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'Finalized' | 'Draft')}
+            aria-label="Filter by status"
+            className="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+          >
+            <option value="all">All Statuses</option>
+            <option value="Finalized">Finalized</option>
+            <option value="Draft">Draft</option>
+          </select>
           <input
             type="date"
             value={dateFrom}
@@ -145,7 +166,12 @@ export function BillHistoryPage({
                       {new Date(b.auditDate).toLocaleDateString('en-IN')}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-slate-800">
-                      {b.billRef}
+                      <div>{b.billRef}</div>
+                      {(b.documents?.length || 0) > 0 && (
+                        <div className="text-[11px] font-sans text-blue-700 mt-0.5">
+                          {b.documents?.length} doc(s) attached
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-medium text-slate-900">{b.empName}</td>
                     {mode === 'all' && (

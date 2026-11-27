@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Download,
   Eye,
   EyeOff,
   FileDown,
@@ -53,6 +54,9 @@ import {
 } from '../utils/calculations';
 
 export interface AuditDraft {
+  editingBillId?: string;
+  originalAuditDate?: string;
+  originalAuditedBy?: string;
   empName: string;
   cisfNo: string;
   billRef: string;
@@ -74,7 +78,18 @@ interface NewAuditPageProps {
   cghsMaster: CghsRate[];
   config: SystemConfig;
   currentUser: User;
-  onSaveBill: (bill: BillRecord) => void;
+  supabaseEnabled?: boolean;
+  savingBill?: boolean;
+  draftSaveStatus?: 'idle' | 'saving' | 'saved' | 'error';
+  onSaveDraft?: () => Promise<boolean> | void;
+  onUploadDocument?: (
+    file: UploadedBillFile,
+    recordId?: string,
+    pageOrder?: number
+  ) => Promise<UploadedBillFile>;
+  onDeleteDocument?: (docId: string) => Promise<void>;
+  onRefreshDocumentUrl?: (docId: string) => Promise<string | null>;
+  onSaveBill: (bill: BillRecord) => Promise<boolean> | void;
   onLogAudit: (action: string, details: string) => void;
   onToast: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
 }
@@ -90,6 +105,13 @@ export function NewAuditPage({
   cghsMaster,
   config,
   currentUser,
+  supabaseEnabled = false,
+  savingBill = false,
+  draftSaveStatus = 'idle',
+  onSaveDraft,
+  onUploadDocument,
+  onDeleteDocument,
+  onRefreshDocumentUrl,
   onSaveBill,
   onLogAudit,
   onToast,
@@ -149,7 +171,33 @@ export function NewAuditPage({
   const autoWard = computeWard(draft.basicPay, config);
   const activeWard = draft.wardOverride || autoWard || 'GENERAL WARD';
 
-  const compressImageForOcr = async (file: UploadedBillFile): Promise<UploadedBillFile> => {
+  const ensureDataUrlForOcr = async (file: UploadedBillFile): Promise<UploadedBillFile> => {
+    const src = file.data && file.data.startsWith('data:') ? file.data : file.signedUrl || file.data;
+    if (!src) return file;
+    if (src.startsWith('data:')) {
+      return { ...file, data: src };
+    }
+    try {
+      const resp = await fetch(src);
+      if (!resp.ok) return file;
+      const blob = await resp.blob();
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(blob);
+      });
+      if (dataUrl) {
+        return { ...file, type: file.type || blob.type, data: dataUrl };
+      }
+    } catch {
+      // ignore fetch conversion error
+    }
+    return file;
+  };
+
+  const compressImageForOcr = async (rawFile: UploadedBillFile): Promise<UploadedBillFile> => {
+    const file = await ensureDataUrlForOcr(rawFile);
     if (!file.type.startsWith('image/')) return file;
     // Skip re-encoding already small images (< 300KB base64)
     if (file.data.length < 400_000) return file;
@@ -191,6 +239,91 @@ export function NewAuditPage({
     });
   };
 
+  const uploadFilesAndTrack = async (
+    rawFiles: UploadedBillFile[],
+    mode: 'append' | 'replace',
+    replaceTargetIdx = 0
+  ) => {
+    if (rawFiles.length === 0) return;
+    if (!supabaseEnabled || !onUploadDocument) {
+      if (mode === 'replace') {
+        const replacement = rawFiles[0];
+        onChangeDraft((prev) => ({
+          ...prev,
+          files: prev.files.map((item, idx) => (idx === replaceTargetIdx ? replacement : item)),
+        }));
+      } else {
+        onChangeDraft((prev) => ({ ...prev, files: [...prev.files, ...rawFiles] }));
+      }
+      return;
+    }
+
+    const tempKeys = rawFiles.map(
+      (_, idx) => `temp-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`
+    );
+    const oldReplacedFile = mode === 'replace' ? draftFilesRef.current[replaceTargetIdx] : undefined;
+
+    if (mode === 'replace') {
+      const placeholder: UploadedBillFile = {
+        ...rawFiles[0],
+        id: tempKeys[0],
+        uploading: true,
+        uploadError: undefined,
+      };
+      onChangeDraft((prev) => ({
+        ...prev,
+        files: prev.files.map((item, idx) => (idx === replaceTargetIdx ? placeholder : item)),
+      }));
+    } else {
+      const placeholders: UploadedBillFile[] = rawFiles.map((f, idx) => ({
+        ...f,
+        id: tempKeys[idx],
+        uploading: true,
+        uploadError: undefined,
+      }));
+      onChangeDraft((prev) => ({
+        ...prev,
+        files: [...prev.files, ...placeholders],
+      }));
+    }
+
+    const recordId = draft.editingBillId || 'draft';
+    const baseOrder = mode === 'replace' ? replaceTargetIdx + 1 : draftFilesRef.current.length + 1;
+
+    for (let i = 0; i < rawFiles.length; i++) {
+      const raw = rawFiles[i];
+      const tempKey = tempKeys[i];
+      try {
+        const uploaded = await onUploadDocument(raw, recordId, baseOrder + i);
+        onChangeDraft((prev) => ({
+          ...prev,
+          files: prev.files.map((f) =>
+            f.id === tempKey
+              ? {
+                  ...uploaded,
+                  mobileDocId: raw.mobileDocId || uploaded.mobileDocId,
+                  uploading: false,
+                  uploadError: undefined,
+                }
+              : f
+          ),
+        }));
+        if (mode === 'replace' && oldReplacedFile?.id && onDeleteDocument) {
+          void onDeleteDocument(oldReplacedFile.id).catch(() => {});
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Upload failed';
+        onChangeDraft((prev) => ({
+          ...prev,
+          files: prev.files.map((f) =>
+            f.id === tempKey ? { ...f, uploading: false, uploadError: errMsg } : f
+          ),
+        }));
+        onToast(`Document upload failed (${raw.name}): ${errMsg}`, 'error');
+      }
+    }
+  };
+
   const handleFilesSelected = (fileList: FileList | null) => {
     if (!fileList) return;
     const filesArr = Array.from(fileList);
@@ -206,15 +339,18 @@ export function NewAuditPage({
           reader.readAsDataURL(file);
         });
         if (dataUrl) {
-          loaded.push({ name: file.name, type: file.type, data: dataUrl, source: 'desktop' });
+          loaded.push({
+            name: file.name,
+            type: file.type,
+            size: file.size,
+            data: dataUrl,
+            source: 'desktop',
+          });
         }
       }
       if (loaded.length > 0) {
-        onChangeDraft((prev) => ({
-          ...prev,
-          files: [...prev.files, ...loaded],
-        }));
         setShowBillPreview(true);
+        await uploadFilesAndTrack(loaded, 'append');
       }
     };
     void readSequentially();
@@ -229,16 +365,13 @@ export function NewAuditPage({
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       if (!dataUrl) return;
-      onChangeDraft((prev) => ({
-        ...prev,
-        files: prev.files.map((item, idx) =>
-          idx === targetIdx
-            ? { name: file.name, type: file.type, data: dataUrl, source: 'desktop' }
-            : item
-        ),
-      }));
       setPreviewPageIdx(targetIdx);
       setShowBillPreview(true);
+      void uploadFilesAndTrack(
+        [{ name: file.name, type: file.type, size: file.size, data: dataUrl, source: 'desktop' }],
+        'replace',
+        targetIdx
+      );
       onToast(`Replaced page ${targetIdx + 1} with ${file.name}.`, 'info');
     };
     reader.readAsDataURL(file);
@@ -607,13 +740,10 @@ export function NewAuditPage({
     }));
 
     const priorCount = draftFilesRef.current.length;
-    onChangeDraft((prev) => ({
-      ...prev,
-      files: [...prev.files, ...newBillFiles],
-    }));
     setInputMode('upload');
     setShowBillPreview(true);
     setPreviewPageIdx(priorCount);
+    void uploadFilesAndTrack(newBillFiles, 'append');
 
     onLogAudit(
       'MOBILE_SCAN_UPLOAD',
@@ -637,13 +767,10 @@ export function NewAuditPage({
   ) => {
     if (scannedFiles.length === 0) return;
     const priorCount = draftFilesRef.current.length;
-    onChangeDraft((prev) => ({
-      ...prev,
-      files: [...prev.files, ...scannedFiles],
-    }));
     setInputMode('upload');
     setShowBillPreview(true);
     setPreviewPageIdx(priorCount);
+    void uploadFilesAndTrack(scannedFiles, 'append');
 
     onLogAudit(
       'SYSTEM_SCANNER_UPLOAD',
@@ -666,6 +793,10 @@ export function NewAuditPage({
 
   const handleDeletedMobileDoc = (docId: string) => {
     setMobileDocs((prev) => prev.filter((d) => d.id !== docId));
+    const targetFile = draftFilesRef.current.find((f) => f.mobileDocId === docId);
+    if (targetFile?.id && !targetFile.id.startsWith('temp-') && onDeleteDocument) {
+      void onDeleteDocument(targetFile.id).catch(() => {});
+    }
     onChangeDraft((prev) => ({
       ...prev,
       files: prev.files.filter((f) => f.mobileDocId !== docId),
@@ -1144,7 +1275,12 @@ export function NewAuditPage({
       .slice(0, 100);
   }, [selectorEntryIdx, cghsSearch, cghsMaster, draft.tier, draft.facility, activeWard]);
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    if (savingBill) return;
+    if (draft.files.some((f) => f.uploading)) {
+      onToast('Please wait for document uploads to finish before saving.', 'warning');
+      return;
+    }
     if (draft.entries.length === 0) {
       onToast('No entries to save.', 'warning');
       return;
@@ -1156,7 +1292,7 @@ export function NewAuditPage({
     }));
     const billRef = draft.billRef.trim() || 'BILL-' + Date.now();
     const bill: BillRecord = {
-      id: 'bill-' + Date.now(),
+      id: draft.editingBillId || 'bill-' + Date.now(),
       billRef,
       empName: draft.empName.trim() || 'Unknown',
       cisfNo: draft.cisfNo.trim(),
@@ -1172,14 +1308,39 @@ export function NewAuditPage({
       totalPayable: summary.payable,
       totalDeduction: summary.deduction,
       status: 'Finalized',
-      auditDate: new Date().toISOString(),
-      auditedBy: currentUser.username,
+      auditDate: draft.originalAuditDate || new Date().toISOString(),
+      auditedBy: draft.originalAuditedBy || currentUser.username,
+      documents: draft.files.filter((f) => !f.uploading),
     };
-    onSaveBill(bill);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    const ok = await onSaveBill(bill);
+    if (ok !== false) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   };
 
   const activePreviewFile = draft.files[previewPageIdx] || draft.files[0];
+  const activePreviewUrl = activePreviewFile
+    ? activePreviewFile.signedUrl || activePreviewFile.data
+    : '';
+
+  const handleDownloadActiveFile = async () => {
+    if (!activePreviewFile) return;
+    let url = activePreviewUrl;
+    if (activePreviewFile.id && !activePreviewFile.id.startsWith('temp-') && onRefreshDocumentUrl) {
+      const freshUrl = await onRefreshDocumentUrl(activePreviewFile.id);
+      if (freshUrl) url = freshUrl;
+    }
+    if (!url) {
+      onToast('Document URL unavailable. Please retry.', 'error');
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = activePreviewFile.name || 'bill-document';
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.click();
+  };
 
   return (
     <div className="grid lg:grid-cols-3 gap-6">
@@ -1483,7 +1644,7 @@ export function NewAuditPage({
                 <div className="mt-3 space-y-1.5">
                   {draft.files.map((f, i) => (
                     <div
-                      key={`${f.mobileDocId || f.name}-${i}`}
+                      key={`${f.id || f.mobileDocId || f.name}-${i}`}
                       className="flex items-center gap-2 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs"
                     >
                       <span className="font-mono text-[11px] font-semibold text-slate-500 shrink-0">
@@ -1491,7 +1652,7 @@ export function NewAuditPage({
                       </span>
                       {f.type.startsWith('image') ? (
                         <img
-                          src={f.data}
+                          src={f.signedUrl || f.data}
                           alt={f.name}
                           className="w-7 h-7 object-cover rounded border border-slate-300 bg-white shrink-0"
                         />
@@ -1510,6 +1671,19 @@ export function NewAuditPage({
                       >
                         {f.name}
                       </button>
+                      {f.uploading && (
+                        <span className="text-[10px] font-medium text-blue-700 shrink-0">
+                          Uploading...
+                        </span>
+                      )}
+                      {!f.uploading && f.uploadError && (
+                        <span
+                          title={f.uploadError}
+                          className="text-[10px] font-medium text-red-600 shrink-0"
+                        >
+                          Upload failed
+                        </span>
+                      )}
                       {f.source === 'mobile' && (
                         <span
                           title="Uploaded via mobile camera"
@@ -1536,6 +1710,9 @@ export function NewAuditPage({
                           if (f.mobileDocId) {
                             void handleDeleteSyncedDoc(f.mobileDocId);
                           } else {
+                            if (f.id && !f.id.startsWith('temp-') && onDeleteDocument) {
+                              void onDeleteDocument(f.id).catch(() => {});
+                            }
                             onChangeDraft((p) => ({
                               ...p,
                               files: p.files.filter((_, idx) => idx !== i),
@@ -1700,6 +1877,15 @@ export function NewAuditPage({
                 )}
                 <button
                   type="button"
+                  onClick={() => void handleDownloadActiveFile()}
+                  title="Download attached document"
+                  className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded text-xs font-medium flex items-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setPreviewFullPage((v) => !v)}
                   className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded text-xs font-medium flex items-center gap-1"
                 >
@@ -1738,14 +1924,23 @@ export function NewAuditPage({
             >
               {activePreviewFile.type.startsWith('image/') ? (
                 <img
-                  src={activePreviewFile.data}
+                  src={activePreviewUrl}
                   alt={`Uploaded bill page ${previewPageIdx + 1}`}
                   style={{ width: `${previewZoom}%`, maxWidth: 'none' }}
+                  onError={() => {
+                    if (
+                      activePreviewFile.id &&
+                      !activePreviewFile.id.startsWith('temp-') &&
+                      onRefreshDocumentUrl
+                    ) {
+                      void onRefreshDocumentUrl(activePreviewFile.id);
+                    }
+                  }}
                   className="rounded border border-slate-300 shadow-xs bg-white self-start"
                 />
               ) : (
                 <iframe
-                  src={activePreviewFile.data}
+                  src={activePreviewUrl}
                   title={`Uploaded bill PDF page ${previewPageIdx + 1}`}
                   className={`w-full rounded border border-slate-300 bg-white ${
                     previewFullPage ? 'h-full min-h-[75vh]' : 'h-64'
@@ -1787,6 +1982,22 @@ export function NewAuditPage({
                     Payable: <strong className="text-emerald-700">{inr(summary.payable)}</strong>
                   </span>
                 </div>
+              )}
+              {draft.editingBillId && (
+                <span className="text-xs font-medium text-blue-700">
+                  Editing {draft.billRef || draft.editingBillId}
+                </span>
+              )}
+              {supabaseEnabled && draftSaveStatus === 'saving' && (
+                <span className="text-xs text-blue-700 font-medium">Saving...</span>
+              )}
+              {supabaseEnabled && draftSaveStatus === 'saved' && (
+                <span className="text-xs text-emerald-700 font-medium">Saved successfully</span>
+              )}
+              {supabaseEnabled && draftSaveStatus === 'error' && (
+                <span className="text-xs text-red-700 font-medium">
+                  Unable to save. Please retry
+                </span>
               )}
               {draft.files.length > 0 && !showBillPreview && !entriesFullPage && (
                 <button
@@ -1883,13 +2094,31 @@ export function NewAuditPage({
                 <FileDown className="w-3.5 h-3.5" />
                 <span>PDF</span>
               </button>
+              {supabaseEnabled && onSaveDraft && (
+                <button
+                  type="button"
+                  disabled={draftSaveStatus === 'saving'}
+                  onClick={() => void onSaveDraft()}
+                  className="px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-800 rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{draftSaveStatus === 'saving' ? 'Saving...' : 'Save Draft'}</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleSave}
-                className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+                disabled={savingBill}
+                onClick={() => void handleSave()}
+                className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>Save Bill</span>
+                <span>
+                  {savingBill
+                    ? 'Saving...'
+                    : draft.editingBillId
+                      ? 'Update Bill'
+                      : 'Save Bill'}
+                </span>
               </button>
             </div>
           </div>

@@ -43,11 +43,22 @@ export function DashboardPage({
   const visibleBills =
     currentUser.role === 'admin'
       ? bills
-      : bills.filter((b) => b.auditedBy === currentUser.username);
+      : bills.filter((b) =>
+          b.userId && currentUser.id
+            ? b.userId === currentUser.id
+            : b.auditedBy === currentUser.username
+        );
 
   const totalPayable = visibleBills.reduce((s, b) => s + (b.totalPayable || 0), 0);
   const totalDeduction = visibleBills.reduce((s, b) => s + (b.totalDeduction || 0), 0);
-  const recentBills = visibleBills.slice(-10).reverse();
+  const recentBills = visibleBills
+    .slice()
+    .sort(
+      (a, b) =>
+        new Date(b.updatedAt || b.auditDate).getTime() -
+        new Date(a.updatedAt || a.auditDate).getTime()
+    )
+    .slice(0, 10);
 
   return (
     <div className="space-y-6">

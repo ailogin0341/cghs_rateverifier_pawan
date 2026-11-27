@@ -1,6 +1,133 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Express, NextFunction, Request, Response } from 'express';
+
+const BILL_DOCS_BUCKET = 'bill-documents';
+const MAX_DOC_BYTES = 20 * 1024 * 1024;
+const ALLOWED_DOC_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+
+function sanitizeDocFilename(rawName: string, mimeType: string): string {
+  const base = path
+    .basename(String(rawName || 'document'))
+    .replace(/[^a-zA-Z0-9._-]/g, '_');
+  const extMap: Record<string, string> = {
+    'image/jpeg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'application/pdf': '.pdf',
+  };
+  const expectedExt = extMap[mimeType] || '.bin';
+  const stripped = base.replace(/\.(jpg|jpeg|png|webp|pdf)$/i, '') || 'document';
+  return `${stripped.slice(0, 64)}${expectedExt}`;
+}
+
+function parseAndValidateDocDataUrl(
+  dataUrl: string,
+  declaredMime: string
+): { ok: true; mimeType: string; buffer: Buffer } | { ok: false; error: string } {
+  const match = String(dataUrl || '').match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!match) {
+    return { ok: false, error: 'Invalid base64 document payload.' };
+  }
+  const rawMime = match[1].toLowerCase().trim();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const normDeclared =
+    declaredMime.toLowerCase().trim() === 'image/jpg'
+      ? 'image/jpeg'
+      : declaredMime.toLowerCase().trim();
+
+  if (!ALLOWED_DOC_MIMES.has(mimeType) || (normDeclared && normDeclared !== mimeType)) {
+    return {
+      ok: false,
+      error: `Unsupported document type (${mimeType}). Allowed formats: JPG, PNG, WEBP, PDF.`,
+    };
+  }
+
+  const cleanBase64 = match[2].replace(/\s+/g, '');
+  const buffer = Buffer.from(cleanBase64, 'base64');
+  if (buffer.length === 0) {
+    return { ok: false, error: 'Uploaded file is empty.' };
+  }
+  if (buffer.length > MAX_DOC_BYTES) {
+    return { ok: false, error: 'File exceeds the 20 MB upload limit.' };
+  }
+
+  if (mimeType === 'image/jpeg') {
+    if (buffer.length < 3 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
+      return { ok: false, error: 'Invalid JPEG file signature.' };
+    }
+  } else if (mimeType === 'image/png') {
+    const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if (buffer.length < 8 || !sig.every((b, i) => buffer[i] === b)) {
+      return { ok: false, error: 'Invalid PNG file signature.' };
+    }
+  } else if (mimeType === 'image/webp') {
+    if (
+      buffer.length < 12 ||
+      buffer.subarray(0, 4).toString('ascii') !== 'RIFF' ||
+      buffer.subarray(8, 12).toString('ascii') !== 'WEBP'
+    ) {
+      return { ok: false, error: 'Invalid WEBP file signature.' };
+    }
+  } else if (mimeType === 'application/pdf') {
+    if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      return { ok: false, error: 'Invalid PDF file signature.' };
+    }
+  }
+
+  return { ok: true, mimeType, buffer };
+}
+
+async function ensureBillDocumentsBucket(
+  admin: SupabaseClient | null
+): Promise<{ ok: boolean; public: boolean; error?: string }> {
+  if (!admin) {
+    return { ok: false, public: false, error: 'Service role client not configured.' };
+  }
+  try {
+    const { data: existing, error: getErr } = await admin.storage.getBucket(BILL_DOCS_BUCKET);
+    if (!getErr && existing) {
+      return { ok: true, public: Boolean(existing.public) };
+    }
+    const { error: createErr } = await admin.storage.createBucket(BILL_DOCS_BUCKET, {
+      public: false,
+      fileSizeLimit: MAX_DOC_BYTES,
+      allowedMimeTypes: Array.from(ALLOWED_DOC_MIMES),
+    });
+    if (createErr && !createErr.message?.toLowerCase().includes('already exists')) {
+      return { ok: false, public: false, error: createErr.message };
+    }
+    return { ok: true, public: false };
+  } catch (err) {
+    return {
+      ok: false,
+      public: false,
+      error: err instanceof Error ? err.message : 'Unable to verify storage bucket.',
+    };
+  }
+}
+
+async function createSignedDocUrl(
+  storageClient: SupabaseClient,
+  storagePath: string
+): Promise<string> {
+  if (!storagePath) return '';
+  try {
+    const { data, error } = await storageClient.storage
+      .from(BILL_DOCS_BUCKET)
+      .createSignedUrl(storagePath, 3600);
+    if (error || !data?.signedUrl) return '';
+    return data.signedUrl;
+  } catch {
+    return '';
+  }
+}
 
 export interface SupabaseAuthContext {
   uid: string;
@@ -608,6 +735,7 @@ export function attachSupabaseServer(app: Express) {
       'user_work',
       'cghs_rates',
       'bills',
+      'bill_documents',
       'user_drafts',
       'import_history',
       'system_config',
@@ -631,6 +759,10 @@ export function attachSupabaseServer(app: Express) {
         tables[table] = { ok: false, error: err instanceof Error ? err.message : 'Query failed' };
       }
     }
+
+    const storageStatus = serviceRoleValid && adminClient
+      ? await ensureBillDocumentsBucket(adminClient)
+      : { ok: false, public: false, error: 'Service role required to inspect storage buckets.' };
 
     let resolveEmailRpcOk = false;
     let resolveEmailRpcError: string | undefined;
@@ -662,6 +794,10 @@ export function attachSupabaseServer(app: Express) {
         serviceRoleKey: inspectKeyMeta(serviceRoleKey),
       },
       tables,
+      storage: {
+        bucket: BILL_DOCS_BUCKET,
+        ...storageStatus,
+      },
       resolveEmailRpc: { ok: resolveEmailRpcOk, ...(resolveEmailRpcError ? { error: resolveEmailRpcError } : {}) },
     });
   });
@@ -722,13 +858,13 @@ export function attachSupabaseServer(app: Express) {
       // Verify admin_roles table if available
       if (adminClient && profile.role === 'admin') {
         try {
-          const { data: arRow } = await adminClient
+          const { data: arRow, error: arErr } = await adminClient
             .from('admin_roles')
             .select('role')
             .eq('user_id', userData.user.id)
             .maybeSingle();
-          if (arRow?.role === 'admin') {
-            profile.role = 'admin';
+          if (!arErr) {
+            profile.role = arRow?.role === 'admin' ? 'admin' : 'user';
           }
         } catch {
           // ignore if admin_roles table is not migrated yet
@@ -1954,36 +2090,86 @@ export function attachSupabaseServer(app: Express) {
         offset += pageSize;
       }
 
-      const [billsRes, cfgRes, draftRes, importRes] = await Promise.all([
+      const [billsRes, cfgRes, draftRes, importRes, docsRes] = await Promise.all([
         client.from('bills').select('*').order('audit_date', { ascending: false }),
         client.from('system_config').select('*').eq('id', 1).maybeSingle(),
         client.from('user_drafts').select('*').eq('user_id', auth.uid).maybeSingle(),
         client.from('import_history').select('*').order('created_at', { ascending: false }).limit(50),
+        client.from('bill_documents').select('*').order('page_order', { ascending: true }),
       ]);
 
       if (billsRes.error) throw billsRes.error;
       if (cfgRes.error) throw cfgRes.error;
 
-      const bills = (billsRes.data || []).map((b: Record<string, unknown>) => ({
-        id: String(b.id),
-        billRef: String(b.bill_ref || ''),
-        empName: String(b.emp_name || ''),
-        cisfNo: String(b.cisf_no || ''),
-        hospital: String(b.hospital || ''),
-        city: String(b.city || ''),
-        cityClass: String(b.city_class || 'Y-City'),
-        tier: String(b.tier || 'TIER II'),
-        facility: String(b.facility || 'NABH'),
-        ward: String(b.ward || 'GENERAL WARD'),
-        basicPay: Number(b.basic_pay) || 0,
-        entries: Array.isArray(b.entries) ? b.entries : [],
-        totalBilled: Number(b.total_billed) || 0,
-        totalPayable: Number(b.total_payable) || 0,
-        totalDeduction: Number(b.total_deduction) || 0,
-        status: b.status === 'Draft' ? 'Draft' : 'Finalized',
-        auditDate: String(b.audit_date || new Date().toISOString()),
-        auditedBy: String(b.audited_by || ''),
-      }));
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const adminClient = createAdminClient(url, serviceRoleKey);
+      const storageSigner = adminClient || client;
+
+      const docsByBillId = new Map<string, Array<Record<string, unknown>>>();
+      const docByStoragePath = new Map<string, Record<string, unknown>>();
+      const docById = new Map<string, Record<string, unknown>>();
+
+      if (!docsRes.error && Array.isArray(docsRes.data)) {
+        const signedList = await Promise.all(
+          docsRes.data.map(async (rawDoc: Record<string, unknown>) => {
+            const storagePath = String(rawDoc.storage_path || '');
+            const signedUrl = await createSignedDocUrl(storageSigner, storagePath);
+            return {
+              id: String(rawDoc.id || ''),
+              userId: String(rawDoc.user_id || ''),
+              billId: rawDoc.bill_id ? String(rawDoc.bill_id) : null,
+              draftScope: String(rawDoc.draft_scope || 'draft'),
+              bucketId: String(rawDoc.bucket_id || BILL_DOCS_BUCKET),
+              storagePath,
+              name: String(rawDoc.original_filename || 'document'),
+              type: String(rawDoc.file_type || 'application/octet-stream'),
+              size: Number(rawDoc.file_size) || 0,
+              pageOrder: Number(rawDoc.page_order) || 1,
+              source: String(rawDoc.source || 'desktop'),
+              signedUrl,
+              data: signedUrl,
+              createdAt: String(rawDoc.created_at || ''),
+            };
+          })
+        );
+        for (const d of signedList) {
+          if (d.id) docById.set(d.id, d);
+          if (d.storagePath) docByStoragePath.set(d.storagePath, d);
+          if (d.billId) {
+            const arr = docsByBillId.get(d.billId) || [];
+            arr.push(d);
+            docsByBillId.set(d.billId, arr);
+          }
+        }
+      }
+
+      const bills = (billsRes.data || []).map((b: Record<string, unknown>) => {
+        const billId = String(b.id);
+        return {
+          id: billId,
+          userId: String(b.user_id || ''),
+          billRef: String(b.bill_ref || ''),
+          empName: String(b.emp_name || ''),
+          cisfNo: String(b.cisf_no || ''),
+          hospital: String(b.hospital || ''),
+          city: String(b.city || ''),
+          cityClass: String(b.city_class || 'Y-City'),
+          tier: String(b.tier || 'TIER II'),
+          facility: String(b.facility || 'NABH'),
+          ward: String(b.ward || 'GENERAL WARD'),
+          basicPay: Number(b.basic_pay) || 0,
+          entries: Array.isArray(b.entries) ? b.entries : [],
+          totalBilled: Number(b.total_billed) || 0,
+          totalPayable: Number(b.total_payable) || 0,
+          totalDeduction: Number(b.total_deduction) || 0,
+          status: b.status === 'Draft' ? 'Draft' : 'Finalized',
+          auditDate: String(b.audit_date || new Date().toISOString()),
+          auditedBy: String(b.audited_by || ''),
+          createdAt: String(b.created_at || b.audit_date || new Date().toISOString()),
+          updatedAt: String(b.updated_at || b.audit_date || new Date().toISOString()),
+          documents: docsByBillId.get(billId) || [],
+        };
+      });
 
       const configRow = cfgRes.data as Record<string, unknown> | null;
       const config = configRow
@@ -2010,8 +2196,6 @@ export function attachSupabaseServer(app: Express) {
       let loginHistory: Array<Record<string, unknown>> = [];
 
       if (isAdmin) {
-        const { url, serviceRoleKey } = getSupabaseEnv();
-        const adminClient = createAdminClient(url, serviceRoleKey);
         const [usersRes, auditRes, loginRes, authListRes] = await Promise.all([
           client.from('profiles').select('*').order('created_at', { ascending: false }),
           client.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(500),
@@ -2075,6 +2259,25 @@ export function attachSupabaseServer(app: Express) {
         }
       }
 
+      if (savedDraft && Array.isArray(savedDraft.files)) {
+        const hydratedFiles = await Promise.all(
+          (savedDraft.files as Array<Record<string, unknown>>).map(async (f) => {
+            const existingDoc =
+              (typeof f.id === 'string' ? docById.get(f.id) : undefined) ||
+              (typeof f.storagePath === 'string' ? docByStoragePath.get(f.storagePath) : undefined);
+            if (existingDoc) {
+              return existingDoc;
+            }
+            if (typeof f.storagePath === 'string' && f.storagePath) {
+              const signedUrl = await createSignedDocUrl(storageSigner, f.storagePath);
+              return { ...f, signedUrl, data: signedUrl || String(f.data || '') };
+            }
+            return f;
+          })
+        );
+        savedDraft = { ...savedDraft, files: hydratedFiles };
+      }
+
       res.json({
         profile: auth.profile,
         bills,
@@ -2092,6 +2295,214 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
+  // ---------- SUPABASE STORAGE BUCKET DOCUMENT UPLOAD / SIGNED URL / DELETE ----------
+  app.post('/api/supabase/documents/upload', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const { file, recordId, pageOrder } = req.body as {
+      file?: { name?: string; type?: string; dataUrl?: string; source?: string };
+      recordId?: string;
+      pageOrder?: number;
+    };
+
+    if (!file || !file.dataUrl) {
+      res.status(400).json({ error: 'Document file payload is required.' });
+      return;
+    }
+
+    const validation = parseAndValidateDocDataUrl(file.dataUrl, String(file.type || ''));
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const adminClient = createAdminClient(url, serviceRoleKey);
+    const bucketCheck = await ensureBillDocumentsBucket(adminClient);
+    if (!bucketCheck.ok) {
+      res.status(500).json({ error: bucketCheck.error || 'Storage bucket is not available.' });
+      return;
+    }
+
+    const cleanRecordId = String(recordId || 'draft')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '') || 'draft';
+
+    let ownerUid = auth.uid;
+    let linkedBillId: string | null = null;
+    let draftScope: 'draft' | 'bill' = 'draft';
+
+    if (cleanRecordId !== 'draft') {
+      const { data: existingBill, error: billErr } = await auth.client
+        .from('bills')
+        .select('id, user_id')
+        .eq('id', cleanRecordId)
+        .maybeSingle();
+      if (billErr) {
+        res.status(500).json({ error: 'Failed to verify target bill ownership.' });
+        return;
+      }
+      if (existingBill) {
+        if (existingBill.user_id !== auth.uid && auth.profile.role !== 'admin') {
+          res.status(403).json({ error: 'Forbidden: you do not own this bill record.' });
+          return;
+        }
+        ownerUid = String(existingBill.user_id);
+        linkedBillId = String(existingBill.id);
+        draftScope = 'bill';
+      }
+    }
+
+    const docId = `doc-${crypto.randomUUID()}`;
+    const safeName = sanitizeDocFilename(String(file.name || 'document'), validation.mimeType);
+    const storagePath = `${ownerUid}/${linkedBillId || 'draft'}/${docId}_${safeName}`;
+
+    // Upload via user's authenticated client first (honoring Storage RLS); fallback to verified admin client only for admin-on-behalf-of-user uploads
+    const storageClient =
+      ownerUid === auth.uid ? auth.client : adminClient || auth.client;
+
+    const { error: uploadErr } = await storageClient.storage
+      .from(BILL_DOCS_BUCKET)
+      .upload(storagePath, validation.buffer, {
+        contentType: validation.mimeType,
+        upsert: false,
+      });
+
+    if (uploadErr) {
+      console.error('Supabase Storage upload error:', uploadErr);
+      res.status(500).json({
+        error: uploadErr.message || 'Failed to upload document to Supabase Storage bucket.',
+      });
+      return;
+    }
+
+    const docRow = {
+      id: docId,
+      user_id: ownerUid,
+      bill_id: linkedBillId,
+      draft_scope: draftScope,
+      bucket_id: BILL_DOCS_BUCKET,
+      storage_path: storagePath,
+      original_filename: String(file.name || safeName).slice(0, 200),
+      file_type: validation.mimeType,
+      file_size: validation.buffer.length,
+      page_order: Math.max(1, Number(pageOrder) || 1),
+      source: String(file.source || 'desktop').slice(0, 32),
+    };
+
+    const { error: dbErr } = await auth.client.from('bill_documents').insert(docRow);
+    if (dbErr) {
+      // Prevent orphaned storage object if DB insert fails
+      await (adminClient || storageClient).storage
+        .from(BILL_DOCS_BUCKET)
+        .remove([storagePath])
+        .catch(() => {});
+      console.error('bill_documents insert error:', dbErr);
+      res.status(500).json({
+        error: dbErr.message || 'Failed to save document metadata in database.',
+      });
+      return;
+    }
+
+    const signedUrl = await createSignedDocUrl(adminClient || storageClient, storagePath);
+
+    res.json({
+      ok: true,
+      document: {
+        id: docId,
+        userId: ownerUid,
+        billId: linkedBillId,
+        draftScope,
+        bucketId: BILL_DOCS_BUCKET,
+        storagePath,
+        name: docRow.original_filename,
+        type: docRow.file_type,
+        size: docRow.file_size,
+        pageOrder: docRow.page_order,
+        source: docRow.source,
+        signedUrl,
+        data: signedUrl,
+      },
+    });
+  });
+
+  app.get('/api/supabase/documents/:docId/url', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const docId = String(req.params.docId || '').trim();
+    if (!docId) {
+      res.status(400).json({ error: 'Document ID is required.' });
+      return;
+    }
+    try {
+      const { data: doc, error } = await auth.client
+        .from('bill_documents')
+        .select('*')
+        .eq('id', docId)
+        .maybeSingle();
+      if (error) throw error;
+      if (!doc) {
+        res.status(404).json({ error: 'Document not found or access denied.' });
+        return;
+      }
+
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const adminClient = createAdminClient(url, serviceRoleKey);
+      const signedUrl = await createSignedDocUrl(
+        adminClient || auth.client,
+        String(doc.storage_path || '')
+      );
+      if (!signedUrl) {
+        res.status(500).json({ error: 'Unable to generate signed download URL.' });
+        return;
+      }
+      res.json({ ok: true, signedUrl });
+    } catch (err) {
+      console.error('Signed URL error:', err);
+      res.status(500).json({ error: 'Failed to retrieve document access URL.' });
+    }
+  });
+
+  app.delete('/api/supabase/documents/:docId', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const docId = String(req.params.docId || '').trim();
+    if (!docId) {
+      res.status(400).json({ error: 'Document ID is required.' });
+      return;
+    }
+    try {
+      const { data: doc, error: findErr } = await auth.client
+        .from('bill_documents')
+        .select('*')
+        .eq('id', docId)
+        .maybeSingle();
+      if (findErr) throw findErr;
+      if (!doc) {
+        res.status(404).json({ error: 'Document not found or access denied.' });
+        return;
+      }
+
+      const { error: delErr } = await auth.client
+        .from('bill_documents')
+        .delete()
+        .eq('id', docId);
+      if (delErr) throw delErr;
+
+      const storagePath = String(doc.storage_path || '');
+      if (storagePath) {
+        const { url, serviceRoleKey } = getSupabaseEnv();
+        const adminClient = createAdminClient(url, serviceRoleKey);
+        await (adminClient || auth.client).storage
+          .from(String(doc.bucket_id || BILL_DOCS_BUCKET))
+          .remove([storagePath])
+          .catch(() => {});
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete document error:', err);
+      res.status(500).json({ error: 'Failed to delete document.' });
+    }
+  });
+
   // ---------- USER IN-PROGRESS WORK / DRAFT & UPLOADED FILES SYNC ----------
   app.put('/api/supabase/draft', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
@@ -2102,7 +2513,24 @@ export function attachSupabaseServer(app: Express) {
     }
 
     try {
-      const files = Array.isArray(draft.files) ? draft.files : [];
+      const rawFiles = Array.isArray(draft.files) ? (draft.files as Array<Record<string, unknown>>) : [];
+      // Persist lightweight Storage references in DB (strip ephemeral signedUrl & huge base64 when storagePath exists)
+      const compactFiles = rawFiles.map((f, idx) => {
+        if (typeof f.storagePath === 'string' && f.storagePath) {
+          return {
+            id: String(f.id || ''),
+            name: String(f.name || `Page_${idx + 1}`),
+            type: String(f.type || 'application/octet-stream'),
+            size: Number(f.size) || 0,
+            storagePath: f.storagePath,
+            bucketId: String(f.bucketId || BILL_DOCS_BUCKET),
+            pageOrder: idx + 1,
+            source: String(f.source || 'desktop'),
+          };
+        }
+        return f;
+      });
+
       const draftWithoutFiles = { ...draft };
       delete draftWithoutFiles.files;
       const nowIso = new Date().toISOString();
@@ -2111,7 +2539,7 @@ export function attachSupabaseServer(app: Express) {
         {
           user_id: auth.uid,
           draft_data: draftWithoutFiles,
-          files_data: files,
+          files_data: compactFiles,
           updated_at: nowIso,
         },
         { onConflict: 'user_id' }
@@ -2129,7 +2557,7 @@ export function attachSupabaseServer(app: Express) {
             id: `active-draft-${auth.uid}`,
             user_id: auth.uid,
             title,
-            content: { ...draftWithoutFiles, files },
+            content: { ...draftWithoutFiles, files: compactFiles },
             updated_at: nowIso,
           },
           { onConflict: 'id' }
@@ -2145,7 +2573,7 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
-  // ---------- BILLS CRUD ----------
+  // ---------- BILLS CRUD (UID-PRESERVING + STORAGE DOCUMENT LINKING) ----------
   app.post('/api/supabase/bills', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
     const { bill } = req.body as { bill?: Record<string, unknown> };
@@ -2154,10 +2582,35 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
 
+    const billId = String(bill.id).trim();
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const adminClient = createAdminClient(url, serviceRoleKey);
+
     try {
-      const row = {
-        id: String(bill.id),
-        user_id: auth.uid,
+      // Preserve original owner user_id & created_at when updating an existing bill
+      const lookupClient = adminClient || auth.client;
+      const { data: existingBill, error: findErr } = await lookupClient
+        .from('bills')
+        .select('*')
+        .eq('id', billId)
+        .maybeSingle();
+      if (findErr) throw findErr;
+
+      if (
+        existingBill &&
+        existingBill.user_id !== auth.uid &&
+        auth.profile.role !== 'admin'
+      ) {
+        res.status(403).json({ error: 'Forbidden: you cannot modify another user\'s bill.' });
+        return;
+      }
+
+      const ownerUid = existingBill ? String(existingBill.user_id) : auth.uid;
+      const nowIso = new Date().toISOString();
+
+      const baseRow = {
+        id: billId,
+        user_id: ownerUid,
         bill_ref: String(bill.billRef),
         emp_name: String(bill.empName || 'Unknown'),
         cisf_no: String(bill.cisfNo || ''),
@@ -2173,22 +2626,102 @@ export function attachSupabaseServer(app: Express) {
         total_payable: Number(bill.totalPayable) || 0,
         total_deduction: Number(bill.totalDeduction) || 0,
         status: bill.status === 'Draft' ? 'Draft' : 'Finalized',
-        audit_date: String(bill.auditDate || new Date().toISOString()),
+        audit_date: String(bill.auditDate || nowIso),
         audited_by: String(bill.auditedBy || auth.profile.username),
+        updated_at: nowIso,
+      };
+      const rowWithCreatedAt = {
+        ...baseRow,
+        created_at: existingBill?.created_at
+          ? String(existingBill.created_at)
+          : String(bill.auditDate || nowIso),
       };
 
-      const { error } = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
+      let row: Record<string, unknown> = rowWithCreatedAt;
+      let { error } = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
+      if (
+        error &&
+        String(error.message || '').toLowerCase().includes('created_at')
+      ) {
+        row = baseRow;
+        const retryRes = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
+        error = retryRes.error;
+      }
       if (error) throw error;
+
+      // Link uploaded documents to this bill and organize Storage path as <user_id>/<bill_id>/<filename>
+      const rawDocs = Array.isArray(bill.documents)
+        ? (bill.documents as Array<Record<string, unknown>>)
+        : [];
+      const linkedDocuments: Array<Record<string, unknown>> = [];
+
+      for (let i = 0; i < rawDocs.length; i++) {
+        const d = rawDocs[i];
+        const docId = typeof d.id === 'string' ? d.id.trim() : '';
+        if (!docId) continue;
+
+        const { data: existingDoc } = await auth.client
+          .from('bill_documents')
+          .select('*')
+          .eq('id', docId)
+          .maybeSingle();
+
+        if (!existingDoc) continue;
+
+        let finalPath = String(existingDoc.storage_path || '');
+        const targetPrefix = `${ownerUid}/${billId}/`;
+        if (finalPath && !finalPath.startsWith(targetPrefix)) {
+          const fileNamePart = path.posix.basename(finalPath);
+          const nextPath = `${targetPrefix}${fileNamePart}`;
+          const storageActor = ownerUid === auth.uid ? auth.client : adminClient || auth.client;
+          const { error: moveErr } = await storageActor.storage
+            .from(BILL_DOCS_BUCKET)
+            .move(finalPath, nextPath);
+          if (!moveErr) {
+            finalPath = nextPath;
+          }
+        }
+
+        await auth.client
+          .from('bill_documents')
+          .update({
+            bill_id: billId,
+            draft_scope: 'bill',
+            storage_path: finalPath,
+            page_order: i + 1,
+            updated_at: nowIso,
+          })
+          .eq('id', docId);
+
+        const signedUrl = await createSignedDocUrl(adminClient || auth.client, finalPath);
+        linkedDocuments.push({
+          id: docId,
+          userId: ownerUid,
+          billId,
+          draftScope: 'bill',
+          bucketId: String(existingDoc.bucket_id || BILL_DOCS_BUCKET),
+          storagePath: finalPath,
+          name: String(existingDoc.original_filename || d.name || 'document'),
+          type: String(existingDoc.file_type || d.type || 'application/octet-stream'),
+          size: Number(existingDoc.file_size) || 0,
+          pageOrder: i + 1,
+          source: String(existingDoc.source || d.source || 'desktop'),
+          signedUrl,
+          data: signedUrl,
+        });
+      }
 
       // Also persist saved work snapshot in user_work cleanly keyed by bill id (prevents duplicates)
       try {
-        await auth.client.from('user_work').upsert(
+        const workWriter =
+          ownerUid === auth.uid ? auth.client : adminClient || auth.client;
+        await workWriter.from('user_work').upsert(
           {
             id: `bill-${row.id}`,
-            user_id: auth.uid,
+            user_id: ownerUid,
             title: `${row.bill_ref} · ${row.emp_name}`,
-            content: row,
-            updated_at: new Date().toISOString(),
+            content: { ...row, documents: linkedDocuments },
+            updated_at: nowIso,
           },
           { onConflict: 'id' }
         );
@@ -2200,7 +2733,33 @@ export function attachSupabaseServer(app: Express) {
       // Clear saved active draft after saving bill
       await auth.client.from('user_drafts').delete().eq('user_id', auth.uid);
 
-      res.json({ ok: true });
+      res.json({
+        ok: true,
+        bill: {
+          id: row.id,
+          userId: row.user_id,
+          billRef: row.bill_ref,
+          empName: row.emp_name,
+          cisfNo: row.cisf_no,
+          hospital: row.hospital,
+          city: row.city,
+          cityClass: row.city_class,
+          tier: row.tier,
+          facility: row.facility,
+          ward: row.ward,
+          basicPay: row.basic_pay,
+          entries: row.entries,
+          totalBilled: row.total_billed,
+          totalPayable: row.total_payable,
+          totalDeduction: row.total_deduction,
+          status: row.status,
+          auditDate: row.audit_date,
+          auditedBy: row.audited_by,
+          createdAt: row.created_at || row.audit_date,
+          updatedAt: row.updated_at,
+          documents: linkedDocuments,
+        },
+      });
     } catch (err) {
       console.error('Supabase save bill error:', err);
       res.status(500).json({ error: 'Failed to save bill to Supabase.' });
@@ -2215,6 +2774,11 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
     try {
+      const { data: linkedDocs } = await auth.client
+        .from('bill_documents')
+        .select('id, bucket_id, storage_path')
+        .eq('bill_id', billId);
+
       const { data: deletedRows, error } = await auth.client
         .from('bills')
         .delete()
@@ -2225,6 +2789,21 @@ export function attachSupabaseServer(app: Express) {
         res.status(404).json({ error: 'Bill not found or access denied.' });
         return;
       }
+
+      if (Array.isArray(linkedDocs) && linkedDocs.length > 0) {
+        const { url, serviceRoleKey } = getSupabaseEnv();
+        const adminClient = createAdminClient(url, serviceRoleKey);
+        const paths = linkedDocs
+          .map((d) => String(d.storage_path || ''))
+          .filter(Boolean);
+        if (paths.length > 0) {
+          await (adminClient || auth.client).storage
+            .from(BILL_DOCS_BUCKET)
+            .remove(paths)
+            .catch(() => {});
+        }
+      }
+
       try {
         await auth.client.from('user_work').delete().eq('id', `bill-${billId}`);
       } catch {

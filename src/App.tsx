@@ -53,6 +53,7 @@ import {
   SystemConfig,
   ToastMessage,
   ToastType,
+  UploadedBillFile,
   User,
 } from './types/cghs';
 import { getDeviceId, hashPassword, verifyPassword } from './utils/crypto';
@@ -115,6 +116,7 @@ export default function App() {
   const [draft, setDraft] = useState<AuditDraft>(INITIAL_DRAFT);
   const [draftSessionId, setDraftSessionId] = useState(1);
   const [draftSaveStatus, setDraftSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [savingBill, setSavingBill] = useState(false);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -135,6 +137,7 @@ export default function App() {
   const recoveryTokenRef = useRef<string>('');
   const draftHydratedRef = useRef<boolean>(false);
   const draftSavingInFlightRef = useRef<boolean>(false);
+  const savingBillRef = useRef<boolean>(false);
   const lastSyncedDraftJsonRef = useRef<string>(JSON.stringify(INITIAL_DRAFT));
 
   const addToast = useCallback((message: string, type: ToastType = 'success') => {
@@ -245,6 +248,7 @@ export default function App() {
     }
     const boot = (await bootResp.json()) as {
       profile?: {
+        id?: string;
         username: string;
         fullName: string;
         email: string;
@@ -308,6 +312,7 @@ export default function App() {
     setDraftSaveStatus('idle');
 
     return {
+      id: boot.profile.id,
       username: boot.profile.username,
       passwordHash: '',
       fullName: boot.profile.fullName,
@@ -493,6 +498,17 @@ export default function App() {
       setDraftSaveStatus('idle');
       clearRememberedSession();
       setCurrentUser(null);
+      if (supabaseEnabled) {
+        setPersisted((prev) => ({
+          ...prev,
+          bills: [],
+          users: [],
+          auditLog: [],
+          loginHistory: [],
+          importHistory: [],
+          cghsMaster: [],
+        }));
+      }
       lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
       setDraft(INITIAL_DRAFT);
       setDraftSessionId((n) => n + 1);
@@ -511,9 +527,9 @@ export default function App() {
   );
 
   const persistDraftWithRetry = useCallback(
-    async (draftPayload: AuditDraft) => {
-      if (!supabaseEnabled || !currentUser || !sbAccessTokenRef.current) return;
-      if (draftSavingInFlightRef.current) return;
+    async (draftPayload: AuditDraft): Promise<boolean> => {
+      if (!supabaseEnabled || !currentUser || !sbAccessTokenRef.current) return false;
+      if (draftSavingInFlightRef.current) return false;
       draftSavingInFlightRef.current = true;
       setDraftSaveStatus('saving');
 
@@ -539,11 +555,98 @@ export default function App() {
           lastSyncedDraftJsonRef.current = JSON.stringify(draftPayload);
         }
         setDraftSaveStatus(ok ? 'saved' : 'error');
+        return ok;
       } finally {
         draftSavingInFlightRef.current = false;
       }
     },
     [supabaseEnabled, currentUser, sbFetch]
+  );
+
+  const handleSaveDraftManual = useCallback(async (): Promise<boolean> => {
+    if (!supabaseEnabled || !currentUser) return false;
+    const ok = await persistDraftWithRetry(draft);
+    if (ok) {
+      addToast('Saved successfully.', 'success');
+    } else {
+      addToast('Unable to save. Please retry.', 'error');
+    }
+    return ok;
+  }, [supabaseEnabled, currentUser, draft, persistDraftWithRetry, addToast]);
+
+  const handleUploadDocument = useCallback(
+    async (
+      file: UploadedBillFile,
+      recordId = 'draft',
+      pageOrder = 1
+    ): Promise<UploadedBillFile> => {
+      if (!supabaseEnabled || !sbAccessTokenRef.current) {
+        return file;
+      }
+      const resp = await sbFetch('/api/supabase/documents/upload', {
+        method: 'POST',
+        body: JSON.stringify({
+          file: {
+            name: file.name,
+            type: file.type,
+            dataUrl: file.data,
+            source: file.source || 'desktop',
+          },
+          recordId,
+          pageOrder,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        document?: UploadedBillFile;
+        error?: string;
+      };
+      if (!resp.ok || !body.document) {
+        throw new Error(body.error || 'Document upload failed.');
+      }
+      return body.document;
+    },
+    [supabaseEnabled, sbFetch]
+  );
+
+  const handleDeleteDocument = useCallback(
+    async (docId: string): Promise<void> => {
+      if (!supabaseEnabled || !sbAccessTokenRef.current || !docId) return;
+      const resp = await sbFetch(`/api/supabase/documents/${encodeURIComponent(docId)}`, {
+        method: 'DELETE',
+      });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as { error?: string };
+        addToast(body.error || 'Failed to delete document from storage.', 'error');
+      }
+    },
+    [supabaseEnabled, sbFetch, addToast]
+  );
+
+  const handleRefreshDocumentUrl = useCallback(
+    async (docId: string): Promise<string | null> => {
+      if (!supabaseEnabled || !sbAccessTokenRef.current || !docId) return null;
+      try {
+        const resp = await sbFetch(`/api/supabase/documents/${encodeURIComponent(docId)}/url`);
+        const body = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          signedUrl?: string;
+        };
+        if (resp.ok && body.signedUrl) {
+          setDraft((prev) => ({
+            ...prev,
+            files: prev.files.map((f) =>
+              f.id === docId ? { ...f, signedUrl: body.signedUrl, data: body.signedUrl! } : f
+            ),
+          }));
+          return body.signedUrl;
+        }
+      } catch {
+        // ignore refresh failure
+      }
+      return null;
+    },
+    [supabaseEnabled, sbFetch]
   );
 
   // Auto-save active work draft & uploaded bill documents to Supabase across sessions
@@ -629,6 +732,7 @@ export default function App() {
           refreshToken?: string;
           expiresAt?: number;
           user?: {
+            id?: string;
             username: string;
             fullName: string;
             email: string;
@@ -661,6 +765,7 @@ export default function App() {
         // Hydrate saved Excel rates, bills, drafts, config, and admin logs from Supabase
         const hydratedUser = await hydrateFromBootstrap(data.accessToken);
         const loggedUser: User = hydratedUser || {
+          id: data.user.id,
           username: data.user.username,
           passwordHash: '',
           fullName: data.user.fullName,
@@ -1182,63 +1287,100 @@ export default function App() {
     setSidebarOpen(false);
   };
 
-  const handleSaveBill = async (bill: BillRecord) => {
-    let wasUpdated = false;
-    setPersisted((prev) => {
-      const existingIdx = prev.bills.findIndex((b) => b.billRef === bill.billRef);
-      wasUpdated = existingIdx >= 0;
-      const nextBills =
-        existingIdx >= 0
-          ? prev.bills.map((b, i) => (i === existingIdx ? bill : b))
-          : [...prev.bills, bill];
-      if (!supabaseEnabled) savePersistedState({ bills: nextBills });
-      return { ...prev, bills: nextBills };
-    });
+  const handleSaveBill = async (bill: BillRecord): Promise<boolean> => {
+    if (savingBillRef.current) return false;
+    savingBillRef.current = true;
+    setSavingBill(true);
 
-    if (supabaseEnabled) {
-      setDraftSaveStatus('saving');
-      let synced = false;
-      for (let attempt = 0; attempt < 2 && !synced; attempt++) {
-        try {
-          const r = await sbFetch('/api/supabase/bills', {
-            method: 'POST',
-            body: JSON.stringify({ bill }),
-          });
-          if (r.ok) synced = true;
-        } catch {
-          // retry once
+    try {
+      const wasUpdated = persisted.bills.some(
+        (b) => b.id === bill.id || (Boolean(bill.billRef) && b.billRef === bill.billRef && b.userId === bill.userId)
+      );
+
+      let savedBill: BillRecord = {
+        ...bill,
+        userId: bill.userId || currentUser?.id,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (supabaseEnabled) {
+        setDraftSaveStatus('saving');
+        let synced = false;
+        let lastErr = 'Unable to save. Please retry.';
+        for (let attempt = 0; attempt < 2 && !synced; attempt++) {
+          try {
+            const r = await sbFetch('/api/supabase/bills', {
+              method: 'POST',
+              body: JSON.stringify({ bill: savedBill }),
+            });
+            const body = (await r.json().catch(() => ({}))) as {
+              ok?: boolean;
+              bill?: BillRecord;
+              error?: string;
+            };
+            if (r.ok && body.bill) {
+              savedBill = body.bill;
+              synced = true;
+            } else {
+              lastErr = body.error || `HTTP ${r.status}`;
+            }
+          } catch {
+            lastErr = 'Network error while saving to Supabase.';
+          }
+          if (!synced && attempt === 0) {
+            await new Promise((res) => window.setTimeout(res, 1000));
+          }
         }
-        if (!synced && attempt === 0) {
-          await new Promise((res) => window.setTimeout(res, 1200));
+        setDraftSaveStatus(synced ? 'saved' : 'error');
+        if (!synced) {
+          addToast(`Unable to save. Please retry. (${lastErr})`, 'error');
+          return false;
         }
       }
-      setDraftSaveStatus(synced ? 'saved' : 'error');
-      if (!synced) {
-        addToast('Warning: Could not sync bill to Supabase. Please retry.', 'warning');
-      }
+
+      setPersisted((prev) => {
+        const existingIdx = prev.bills.findIndex((b) => b.id === savedBill.id);
+        const nextBills =
+          existingIdx >= 0
+            ? prev.bills.map((b, i) => (i === existingIdx ? savedBill : b))
+            : [...prev.bills, savedBill];
+        if (!supabaseEnabled) savePersistedState({ bills: nextBills });
+        return { ...prev, bills: nextBills };
+      });
+
+      appendAudit('BILL_SAVE', `${wasUpdated ? 'Updated' : 'Saved'} bill ${savedBill.billRef}`);
+      addToast(
+        wasUpdated
+          ? 'Bill updated and saved to database.'
+          : 'Saved successfully.',
+        'success'
+      );
+      lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
+      setDraft(INITIAL_DRAFT);
+      setDraftSessionId((n) => n + 1);
+      setActivePage('newAudit');
+      return true;
+    } finally {
+      savingBillRef.current = false;
+      setSavingBill(false);
     }
-
-    appendAudit('BILL_SAVE', `Saved bill ${bill.billRef}`);
-    addToast(
-      wasUpdated
-        ? 'Bill updated and saved to database.'
-        : 'Bill saved to database. Ready for new entry.',
-      'success'
-    );
-    lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
-    setDraft(INITIAL_DRAFT);
-    setDraftSessionId((n) => n + 1);
-    setActivePage('newAudit');
   };
 
   const handleLoadBillForEdit = (billId: string) => {
     const bill = persisted.bills.find((b) => b.id === billId);
     if (!bill) return;
-    if (currentUser?.role !== 'admin' && bill.auditedBy !== currentUser?.username) {
+    const isOwner =
+      bill.userId && currentUser?.id
+        ? bill.userId === currentUser.id
+        : bill.auditedBy === currentUser?.username;
+    if (currentUser?.role !== 'admin' && !isOwner) {
       addToast('Access denied.', 'error');
       return;
     }
-    setDraft({
+    const loadedDraft: AuditDraft = {
+      editingBillId: bill.id,
+      originalAuditDate: bill.auditDate,
+      originalAuditedBy: bill.auditedBy,
       empName: bill.empName,
       cisfNo: bill.cisfNo,
       billRef: bill.billRef,
@@ -1250,34 +1392,45 @@ export default function App() {
       tier: bill.tier,
       facility: bill.facility,
       entries: bill.entries,
-      files: [],
-    });
+      files: Array.isArray(bill.documents) ? bill.documents : [],
+    };
+    setDraft(loadedDraft);
     setDraftSessionId((n) => n + 1);
     setActivePage('newAudit');
     addToast(`Loaded bill ${bill.billRef} for editing.`, 'info');
   };
 
-  const handleDeleteBill = (billId: string) => {
+  const handleDeleteBill = async (billId: string) => {
     const bill = persisted.bills.find((b) => b.id === billId);
     if (!bill) return;
-    if (currentUser?.role !== 'admin' && bill.auditedBy !== currentUser?.username) {
+    const isOwner =
+      bill.userId && currentUser?.id
+        ? bill.userId === currentUser.id
+        : bill.auditedBy === currentUser?.username;
+    if (currentUser?.role !== 'admin' && !isOwner) {
       addToast('Access denied.', 'error');
       return;
+    }
+    if (supabaseEnabled) {
+      try {
+        const r = await sbFetch(`/api/supabase/bills/${encodeURIComponent(billId)}`, {
+          method: 'DELETE',
+        });
+        if (!r.ok) {
+          const body = (await r.json().catch(() => ({}))) as { error?: string };
+          addToast(body.error || 'Failed to delete bill from Supabase.', 'error');
+          return;
+        }
+      } catch {
+        addToast('Network error deleting bill from Supabase.', 'error');
+        return;
+      }
     }
     const nextBills = persisted.bills.filter((b) => b.id !== billId);
     setPersisted((prev) => {
       if (!supabaseEnabled) savePersistedState({ bills: nextBills });
       return { ...prev, bills: nextBills };
     });
-    if (supabaseEnabled) {
-      void sbFetch(`/api/supabase/bills/${encodeURIComponent(billId)}`, {
-        method: 'DELETE',
-      })
-        .then(async (r) => {
-          if (!r.ok) addToast('Failed to delete bill from Supabase.', 'error');
-        })
-        .catch(() => addToast('Network error deleting bill from Supabase.', 'error'));
-    }
     appendAudit('BILL_DELETE', `Deleted bill ${bill.billRef}`);
     addToast(`Deleted bill ${bill.billRef}.`, 'info');
   };
@@ -1702,12 +1855,12 @@ export default function App() {
           <div className="flex items-center gap-2 sm:gap-3 shrink-0 flex-wrap">
             {supabaseEnabled && draftSaveStatus === 'saving' && (
               <span className="text-xs text-blue-700 font-medium whitespace-nowrap">
-                Saving work...
+                Saving...
               </span>
             )}
             {supabaseEnabled && draftSaveStatus === 'saved' && (
               <span className="text-xs text-emerald-700 font-medium whitespace-nowrap">
-                Saved to cloud
+                Saved successfully
               </span>
             )}
             {supabaseEnabled && draftSaveStatus === 'error' && (
@@ -1716,7 +1869,7 @@ export default function App() {
                 onClick={() => void persistDraftWithRetry(draft)}
                 className="text-xs text-red-700 bg-red-50 border border-red-200 px-2.5 py-1 rounded-md font-medium hover:bg-red-100 whitespace-nowrap"
               >
-                Save failed · Retry
+                Unable to save. Please retry
               </button>
             )}
             <span className="hidden lg:inline text-xs text-slate-500 tabular-nums whitespace-nowrap">
@@ -1763,6 +1916,13 @@ export default function App() {
               cghsMaster={persisted.cghsMaster}
               config={persisted.config}
               currentUser={currentUser}
+              supabaseEnabled={supabaseEnabled}
+              savingBill={savingBill}
+              draftSaveStatus={draftSaveStatus}
+              onSaveDraft={handleSaveDraftManual}
+              onUploadDocument={handleUploadDocument}
+              onDeleteDocument={handleDeleteDocument}
+              onRefreshDocumentUrl={handleRefreshDocumentUrl}
               onSaveBill={handleSaveBill}
               onLogAudit={appendAudit}
               onToast={addToast}
@@ -1917,6 +2077,13 @@ export default function App() {
             <AuditLogPage
               auditLog={persisted.auditLog}
               onClear={() => {
+                if (supabaseEnabled) {
+                  addToast(
+                    'Audit logs are permanently retained in Supabase for compliance.',
+                    'info'
+                  );
+                  return;
+                }
                 setPersisted((prev) => {
                   savePersistedState({ auditLog: [] });
                   return { ...prev, auditLog: [] };
