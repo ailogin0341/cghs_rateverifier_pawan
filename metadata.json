@@ -1,0 +1,6 @@
+{
+  "name": "CISF CGHS Medical Bill Audit System",
+  "description": "AI-Powered Reimbursement Scrutiny and CGHS Rate Audit Platform for CISF Personnel",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

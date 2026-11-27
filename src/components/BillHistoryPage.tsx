@@ -1,0 +1,208 @@
+import React, { useState } from 'react';
+import { Edit2, Eye, FileDown, Search, Trash2 } from 'lucide-react';
+import { BillRecord, User } from '../types/cghs';
+import { exportBillPdf, inr } from '../utils/calculations';
+
+interface BillHistoryPageProps {
+  mode: 'mine' | 'all';
+  currentUser: User;
+  bills: BillRecord[];
+  onLoadBillForEdit: (billId: string) => void;
+  onDeleteBill: (billId: string) => void;
+  onLogAudit: (action: string, details: string) => void;
+  onToast: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
+}
+
+export function BillHistoryPage({
+  mode,
+  currentUser,
+  bills,
+  onLoadBillForEdit,
+  onDeleteBill,
+  onLogAudit,
+  onToast,
+}: BillHistoryPageProps) {
+  const [search, setSearch] = useState('');
+  const [userFilter, setUserFilter] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+
+  const filtered = bills
+    .filter((b) => {
+      if (mode === 'mine' && currentUser.role !== 'admin' && b.auditedBy !== currentUser.username) {
+        return false;
+      }
+      if (
+        search &&
+        !`${b.empName} ${b.cisfNo} ${b.hospital} ${b.billRef}`
+          .toLowerCase()
+          .includes(search.toLowerCase())
+      ) {
+        return false;
+      }
+      if (
+        mode === 'all' &&
+        userFilter &&
+        !b.auditedBy.toLowerCase().includes(userFilter.toLowerCase())
+      ) {
+        return false;
+      }
+      if (dateFrom && b.auditDate.slice(0, 10) < dateFrom) return false;
+      if (dateTo && b.auditDate.slice(0, 10) > dateTo) return false;
+      return true;
+    })
+    .slice()
+    .reverse();
+
+  const handleExportPdf = (bill: BillRecord) => {
+    exportBillPdf(bill.entries, {
+      billRef: bill.billRef,
+      empName: bill.empName,
+      cisfNo: bill.cisfNo,
+      hospital: bill.hospital,
+      ward: bill.ward,
+      auditedBy: bill.auditedBy,
+    });
+    onLogAudit('EXPORT_PDF', `Exported PDF for bill ${bill.billRef}`);
+    onToast('PDF report exported.', 'success');
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white rounded-xl border border-slate-200 p-4">
+        <div
+          className={`grid gap-3 ${
+            mode === 'all' ? 'md:grid-cols-4' : 'md:grid-cols-3'
+          }`}
+        >
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search ref, employee, hospital..."
+              className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+            />
+          </div>
+          {mode === 'all' && (
+            <input
+              type="text"
+              value={userFilter}
+              onChange={(e) => setUserFilter(e.target.value)}
+              placeholder="Filter by auditor username..."
+              className="px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+            />
+          )}
+          <input
+            type="date"
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            aria-label="From date"
+            className="px-3 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+          <input
+            type="date"
+            value={dateTo}
+            onChange={(e) => setDateTo(e.target.value)}
+            aria-label="To date"
+            className="px-3 py-2 text-sm border border-slate-300 rounded-lg"
+          />
+        </div>
+      </div>
+
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-slate-600 text-xs font-semibold border-b border-slate-200">
+              <tr>
+                <th className="px-4 py-3 text-left">Date</th>
+                <th className="px-4 py-3 text-left">Bill Ref</th>
+                <th className="px-4 py-3 text-left">Employee</th>
+                {mode === 'all' && <th className="px-4 py-3 text-left">Audited By</th>}
+                <th className="px-4 py-3 text-left">Hospital</th>
+                <th className="px-4 py-3 text-left">Ward</th>
+                <th className="px-4 py-3 text-right">Billed</th>
+                <th className="px-4 py-3 text-right">Admissible</th>
+                <th className="px-4 py-3 text-right">Deduction</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filtered.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={mode === 'all' ? 10 : 9}
+                    className="px-4 py-10 text-center text-slate-400 text-sm"
+                  >
+                    No matching bill records found.
+                  </td>
+                </tr>
+              ) : (
+                filtered.map((b) => (
+                  <tr key={b.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-3 text-xs tabular-nums text-slate-600">
+                      {new Date(b.auditDate).toLocaleDateString('en-IN')}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-800">
+                      {b.billRef}
+                    </td>
+                    <td className="px-4 py-3 font-medium text-slate-900">{b.empName}</td>
+                    {mode === 'all' && (
+                      <td className="px-4 py-3 font-mono text-xs text-slate-600">
+                        {b.auditedBy}
+                      </td>
+                    )}
+                    <td className="px-4 py-3 text-slate-700">{b.hospital}</td>
+                    <td className="px-4 py-3 text-xs text-slate-600">{b.ward}</td>
+                    <td className="px-4 py-3 text-right tabular-nums">
+                      {inr(b.totalBilled)}
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums font-semibold text-emerald-700">
+                      {inr(b.totalPayable)}
+                    </td>
+                    <td className="px-4 py-3 text-right tabular-nums text-amber-700">
+                      {inr(b.totalDeduction)}
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onLoadBillForEdit(b.id)}
+                          title={mode === 'all' ? 'View / Edit' : 'Edit'}
+                          className="p-1.5 text-blue-700 hover:bg-blue-50 rounded"
+                        >
+                          {mode === 'all' ? (
+                            <Eye className="w-4 h-4" />
+                          ) : (
+                            <Edit2 className="w-4 h-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleExportPdf(b)}
+                          title="Export PDF"
+                          className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded"
+                        >
+                          <FileDown className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteBill(b.id)}
+                          title="Delete"
+                          className="p-1.5 text-red-600 hover:bg-red-50 rounded"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

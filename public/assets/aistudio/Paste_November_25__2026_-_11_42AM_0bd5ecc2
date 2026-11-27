@@ -1,0 +1,2865 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>CISF CGHS Medical Bill Audit System</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.0/index.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/poppins@5.0.0/index.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.0/jspdf.plugin.autotable.min.js"></script>
+<style>
+  * { font-family: 'Inter', sans-serif; }
+  h1,h2,h3,.brand { font-family: 'Poppins', sans-serif; }
+  body { background: #f1f5f9; }
+  .gradient-bg { background: linear-gradient(135deg, #1e3a8a 0%, #0f766e 50%, #ea580c 100%); }
+  .sidebar-item { transition: all 0.2s; }
+  .sidebar-item:hover { background: rgba(255,255,255,0.1); }
+  .sidebar-item.active { background: linear-gradient(90deg, rgba(234,88,12,0.2), transparent); border-left: 3px solid #f97316; }
+  .card-hover { transition: all 0.3s; }
+  .card-hover:hover { transform: translateY(-4px); box-shadow: 0 10px 25px rgba(0,0,0,0.1); }
+  .fade-in { animation: fadeIn 0.4s ease-out; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+  .modal { display: none; position: fixed; z-index: 1000; inset: 0; background: rgba(0,0,0,0.6); backdrop-filter: blur(4px); }
+  .modal.active { display: flex; align-items: center; justify-content: center; }
+  .modal-content { background: white; border-radius: 1rem; max-width: 700px; width: 95%; max-height: 90vh; overflow-y: auto; animation: slideUp 0.3s; }
+  @keyframes slideUp { from { transform: translateY(30px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+  .toast { position: fixed; top: 20px; right: 20px; z-index: 3000; padding: 1rem 1.5rem; border-radius: 0.5rem; color: white; font-weight: 500; box-shadow: 0 10px 25px rgba(0,0,0,0.2); animation: slideIn 0.3s; max-width: 400px; }
+  @keyframes slideIn { from { transform: translateX(400px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+  .toast.success { background: linear-gradient(135deg, #10b981, #059669); }
+  .toast.error { background: linear-gradient(135deg, #ef4444, #dc2626); }
+  .toast.info { background: linear-gradient(135deg, #3b82f6, #2563eb); }
+  .toast.warning { background: linear-gradient(135deg, #f59e0b, #d97706); }
+  .drop-zone { border: 2px dashed #cbd5e1; transition: all 0.3s; }
+  .drop-zone.drag-over { border-color: #3b82f6; background: #eff6ff; }
+  table.audit-table th { position: sticky; top: 0; background: #1e293b; color: white; z-index: 10; }
+  .badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 9999px; font-size: 11px; font-weight: 600; }
+  .spinner { border: 3px solid rgba(255,255,255,.3); border-radius: 50%; border-top-color: white; animation: spin 1s ease-in-out infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .stat-card { transition: all 0.3s; }
+  .stat-card:hover { transform: translateY(-3px); }
+  input, select, textarea { font-size: 14px; }
+  .page { display: none; }
+  .page.active { display: block; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+  .password-strength-bar { height: 4px; border-radius: 2px; transition: all 0.3s; }
+  .session-warning { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 4000; background: linear-gradient(135deg, #f59e0b, #d97706); color: white; padding: 1rem 2rem; border-radius: 0.5rem; box-shadow: 0 10px 25px rgba(0,0,0,0.2); animation: slideDown 0.3s; }
+  @keyframes slideDown { from { transform: translate(-50%, -100px); opacity: 0; } to { transform: translate(-50%, 0); opacity: 1; } }
+  .login-bg-pattern { background-image: radial-gradient(circle at 20% 50%, rgba(255,255,255,0.1) 0%, transparent 50%), radial-gradient(circle at 80% 80%, rgba(255,255,255,0.1) 0%, transparent 50%); }
+  .security-shield { animation: pulseShield 2s infinite; }
+  @keyframes pulseShield { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.05); } }
+</style>
+</head>
+<body>
+
+<!-- ============ LOGIN SCREEN ============ -->
+<div id="loginScreen" class="min-h-screen gradient-bg login-bg-pattern flex items-center justify-center p-4">
+  <div class="bg-white rounded-2xl shadow-2xl max-w-5xl w-full grid md:grid-cols-2 overflow-hidden fade-in">
+    <!-- Left Info -->
+    <div class="gradient-bg login-bg-pattern p-8 text-white flex flex-col justify-between">
+      <div>
+        <div class="flex items-center gap-3 mb-6">
+          <div class="w-14 h-14 bg-white/20 rounded-xl flex items-center justify-center security-shield">
+            <i class="fas fa-shield-alt text-2xl"></i>
+          </div>
+          <div>
+            <div class="text-xs opacity-80">Ministry of Home Affairs</div>
+            <div class="font-bold text-xl">CISF Medical Audit</div>
+          </div>
+        </div>
+        <h1 class="text-2xl font-bold mb-3 leading-tight">CISF CGHS Medical Bill Audit System</h1>
+        <p class="text-white/90 mb-6 text-sm">AI-Powered Reimbursement Scrutiny & Audit Platform for CISF Personnel</p>
+        <div class="space-y-3 text-sm">
+          <div class="flex items-center gap-2"><i class="fas fa-check-circle text-green-300"></i> Secure Role-Based Authentication</div>
+          <div class="flex items-center gap-2"><i class="fas fa-check-circle text-green-300"></i> SHA-256 Password Hashing</div>
+          <div class="flex items-center gap-2"><i class="fas fa-check-circle text-green-300"></i> Session Expiry & Auto-Logout</div>
+          <div class="flex items-center gap-2"><i class="fas fa-check-circle text-green-300"></i> Complete Audit Trail</div>
+          <div class="flex items-center gap-2"><i class="fas fa-check-circle text-green-300"></i> Local Windows 11 Mode</div>
+        </div>
+      </div>
+      <div class="mt-8 pt-6 border-t border-white/20 text-xs opacity-80 space-y-1">
+        <div>Version 2.1 • Build 2026.11.25</div>
+        <div>© CISF Medical Cell, Govt. of India</div>
+        <div class="flex items-center gap-1 mt-2"><i class="fas fa-lock text-green-300"></i> Secured with 256-bit encryption</div>
+      </div>
+    </div>
+
+    <!-- Login Form -->
+    <div class="p-8">
+      <div class="flex items-center gap-2 mb-2">
+        <i class="fas fa-lock text-blue-600"></i>
+        <h2 class="text-2xl font-bold text-slate-800">Secure Login</h2>
+      </div>
+      <p class="text-slate-500 text-sm mb-6">Sign in to access the audit dashboard</p>
+
+      <form onsubmit="handleLogin(event)" class="space-y-4">
+        <div>
+          <label class="text-sm font-medium text-slate-700 mb-1 block">Username</label>
+          <div class="relative">
+            <i class="fas fa-user absolute left-3 top-3.5 text-slate-400"></i>
+            <input type="text" id="loginUsername" placeholder="Enter username" required autocomplete="username" class="w-full pl-10 pr-4 py-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"/>
+          </div>
+        </div>
+        <div>
+          <label class="text-sm font-medium text-slate-700 mb-1 block">Password</label>
+          <div class="relative">
+            <i class="fas fa-lock absolute left-3 top-3.5 text-slate-400"></i>
+            <input type="password" id="loginPassword" placeholder="Enter password" required autocomplete="current-password" class="w-full pl-10 pr-12 py-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"/>
+            <button type="button" onclick="togglePasswordVisibility('loginPassword', this)" class="absolute right-3 top-3.5 text-slate-400 hover:text-slate-600">
+              <i class="fas fa-eye"></i>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between">
+          <label class="flex items-center gap-2 text-sm text-slate-600 cursor-pointer">
+            <input type="checkbox" id="rememberMe" class="rounded"/>
+            <span>Remember Me</span>
+          </label>
+          <button type="button" onclick="openModal('forgotModal')" class="text-sm text-blue-600 hover:underline">Forgot Password?</button>
+        </div>
+
+        <div id="loginError" class="hidden bg-red-50 border border-red-200 text-red-700 text-sm p-3 rounded-lg">
+          <i class="fas fa-exclamation-circle mr-1"></i> <span id="loginErrorMsg"></span>
+        </div>
+
+        <div id="loginLockout" class="hidden bg-amber-50 border border-amber-200 text-amber-800 text-sm p-3 rounded-lg">
+          <i class="fas fa-hourglass-half mr-1"></i> <span id="loginLockoutMsg"></span>
+        </div>
+
+        <button type="submit" id="loginBtn" class="w-full bg-gradient-to-r from-blue-700 to-teal-600 text-white py-3 rounded-lg font-semibold hover:shadow-lg transition flex items-center justify-center gap-2">
+          <i class="fas fa-sign-in-alt"></i> Sign In Securely
+        </button>
+      </form>
+
+      <div class="mt-6 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs text-slate-600">
+        <div class="font-semibold mb-2 flex items-center gap-1"><i class="fas fa-info-circle text-blue-600"></i> Default Administrator Account</div>
+        <div class="flex justify-between py-1"><span>Username:</span><code class="bg-white px-2 py-0.5 rounded border">admin</code></div>
+        <div class="flex justify-between py-1"><span>Initial Password:</span><code class="bg-white px-2 py-0.5 rounded border">Admin@123</code></div>
+        <div class="mt-2 text-amber-700"><i class="fas fa-exclamation-triangle mr-1"></i> First login will require password change.</div>
+      </div>
+
+      <div class="mt-4 text-center text-xs text-slate-500">
+        <i class="fas fa-shield-alt mr-1"></i> Protected by SHA-256 hashing & session security
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ MAIN APP ============ -->
+<div id="mainApp" class="hidden min-h-screen flex">
+  <!-- Sidebar -->
+  <aside class="w-64 gradient-bg text-white flex flex-col fixed h-full z-30">
+    <div class="p-4 border-b border-white/10">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 bg-white/20 rounded-lg flex items-center justify-center">
+          <i class="fas fa-shield-alt"></i>
+        </div>
+        <div>
+          <div class="font-bold text-sm">CISF CGHS Audit</div>
+          <div class="text-xs opacity-70">v2.1 Secure</div>
+        </div>
+      </div>
+    </div>
+    <nav class="flex-1 py-4 overflow-y-auto">
+      <div class="px-4 text-xs uppercase text-white/50 mb-2">Main</div>
+      <a onclick="showPage('dashboard')" class="sidebar-item active flex items-center gap-3 px-4 py-3 cursor-pointer" data-page="dashboard">
+        <i class="fas fa-tachometer-alt w-5"></i> Dashboard
+      </a>
+      <a onclick="showPage('newAudit')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer" data-page="newAudit">
+        <i class="fas fa-file-medical w-5"></i> New Bill Audit
+      </a>
+      <a onclick="showPage('billHistory')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer" data-page="billHistory">
+        <i class="fas fa-history w-5"></i> My Bill History
+      </a>
+
+      <div class="px-4 text-xs uppercase text-white/50 mt-4 mb-2">Master Data</div>
+      <a onclick="showPage('rateMaster')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer" data-page="rateMaster">
+        <i class="fas fa-search-dollar w-5"></i> CGHS Rate Master
+      </a>
+      <a onclick="showPage('masterImport')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer admin-only" data-page="masterImport" style="display:none;">
+        <i class="fas fa-file-excel w-5"></i> Import Master
+      </a>
+
+      <div class="px-4 text-xs uppercase text-white/50 mt-4 mb-2 admin-only" style="display:none;">Administration</div>
+      <a onclick="showPage('allBills')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer admin-only" data-page="allBills" style="display:none;">
+        <i class="fas fa-folder-open w-5"></i> All Audit Records
+      </a>
+      <a onclick="showPage('adminSettings')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer admin-only" data-page="adminSettings" style="display:none;">
+        <i class="fas fa-cog w-5"></i> Admin Settings
+      </a>
+      <a onclick="showPage('userMgmt')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer admin-only" data-page="userMgmt" style="display:none;">
+        <i class="fas fa-users-cog w-5"></i> User Management
+      </a>
+      <a onclick="showPage('auditLog')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer admin-only" data-page="auditLog" style="display:none;">
+        <i class="fas fa-clipboard-list w-5"></i> Audit Log
+      </a>
+      <a onclick="showPage('loginHistory')" class="sidebar-item flex items-center gap-3 px-4 py-3 cursor-pointer admin-only" data-page="loginHistory" style="display:none;">
+        <i class="fas fa-sign-in-alt w-5"></i> Login History
+      </a>
+    </nav>
+    <div class="p-4 border-t border-white/10">
+      <div class="flex items-center gap-3 mb-3">
+        <div class="w-10 h-10 bg-white/20 rounded-full flex items-center justify-center">
+          <i class="fas fa-user"></i>
+        </div>
+        <div class="flex-1 min-w-0">
+          <div class="font-semibold text-sm truncate" id="sidebarUserName">User</div>
+          <div class="text-xs opacity-70 truncate" id="sidebarUserRole">Role</div>
+        </div>
+      </div>
+      <div class="text-xs opacity-70 mb-2 flex items-center gap-1">
+        <i class="fas fa-clock"></i> <span id="sessionTimer">30:00</span>
+      </div>
+      <button onclick="handleLogout()" class="w-full bg-white/10 hover:bg-white/20 py-2 rounded-lg text-sm transition">
+        <i class="fas fa-sign-out-alt mr-1"></i> Logout
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Content -->
+  <main class="flex-1 ml-64">
+    <header class="bg-white shadow-sm sticky top-0 z-20 px-6 py-3 flex items-center justify-between">
+      <div>
+        <h2 class="text-lg font-bold text-slate-800" id="pageTitle">Dashboard</h2>
+        <div class="text-xs text-slate-500" id="pageSubtitle">Overview of audit activities</div>
+      </div>
+      <div class="flex items-center gap-3">
+        <div class="text-right hidden md:block">
+          <div class="text-xs text-slate-500">Today</div>
+          <div class="text-sm font-semibold" id="todayDate"></div>
+        </div>
+        <button onclick="showPage('newAudit')" class="bg-gradient-to-r from-blue-600 to-teal-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:shadow-lg transition">
+          <i class="fas fa-plus mr-1"></i> New Audit
+        </button>
+      </div>
+    </header>
+
+    <div class="p-6">
+
+      <!-- ============ DASHBOARD PAGE ============ -->
+      <div id="page-dashboard" class="page active fade-in">
+        <div class="bg-white rounded-xl shadow-sm p-5 mb-6 border border-slate-200">
+          <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-calculator text-blue-600 mr-2"></i>Quick Ward Entitlement Calculator</h3>
+          <div class="grid md:grid-cols-4 gap-4">
+            <div>
+              <label class="text-xs font-medium text-slate-600 mb-1 block">Basic Pay (₹)</label>
+              <input type="number" id="dashBasicPay" oninput="updateWardEntitlement('dash')" placeholder="e.g., 55000" class="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"/>
+            </div>
+            <div>
+              <label class="text-xs font-medium text-slate-600 mb-1 block">City Classification</label>
+              <select id="dashCityClass" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                <option value="X">X-City</option><option value="Y" selected>Y-City</option><option value="Z">Z-City</option>
+              </select>
+            </div>
+            <div>
+              <label class="text-xs font-medium text-slate-600 mb-1 block">CGHS Tier</label>
+              <select id="dashTier" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                <option value="TIER I">Tier I</option><option value="TIER II" selected>Tier II</option><option value="TIER III">Tier III</option>
+              </select>
+            </div>
+            <div>
+              <label class="text-xs font-medium text-slate-600 mb-1 block">Hospital Accreditation</label>
+              <select id="dashFacility" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                <option value="NABH" selected>NABH</option><option value="NON-NABH">Non-NABH</option>
+              </select>
+            </div>
+          </div>
+          <div class="mt-4 p-3 bg-gradient-to-r from-blue-50 to-teal-50 rounded-lg border border-blue-200 flex items-center justify-between flex-wrap gap-2">
+            <div>
+              <div class="text-xs text-slate-600">Auto-Computed Ward Entitlement</div>
+              <div class="font-bold text-lg text-blue-800" id="dashWardDisplay">—</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <label class="text-xs text-slate-600">Manual Override:</label>
+              <select id="dashWardOverride" onchange="manualWardOverride('dash')" class="px-3 py-1.5 border border-slate-300 rounded-lg text-sm">
+                <option value="">Use Auto</option>
+                <option value="GENERAL WARD">General Ward</option>
+                <option value="SEMI PRIVATE WARD">Semi-Private Ward</option>
+                <option value="PRIVATE WARD">Private Ward</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+          <div class="stat-card bg-gradient-to-br from-blue-500 to-blue-600 text-white rounded-xl p-5 shadow-sm">
+            <div class="flex items-center justify-between mb-2"><i class="fas fa-file-medical text-2xl opacity-80"></i><span class="text-xs bg-white/20 px-2 py-0.5 rounded">Total</span></div>
+            <div class="text-3xl font-bold" id="statTotalBills">0</div>
+            <div class="text-xs opacity-80 mt-1">Bills Audited</div>
+          </div>
+          <div class="stat-card bg-gradient-to-br from-green-500 to-green-600 text-white rounded-xl p-5 shadow-sm">
+            <div class="flex items-center justify-between mb-2"><i class="fas fa-rupee-sign text-2xl opacity-80"></i><span class="text-xs bg-white/20 px-2 py-0.5 rounded">Payable</span></div>
+            <div class="text-3xl font-bold" id="statTotalPayable">₹ 0</div>
+            <div class="text-xs opacity-80 mt-1">Net Admissible</div>
+          </div>
+          <div class="stat-card bg-gradient-to-br from-orange-500 to-orange-600 text-white rounded-xl p-5 shadow-sm">
+            <div class="flex items-center justify-between mb-2"><i class="fas fa-minus-circle text-2xl opacity-80"></i><span class="text-xs bg-white/20 px-2 py-0.5 rounded">Deduction</span></div>
+            <div class="text-3xl font-bold" id="statTotalDeduction">₹ 0</div>
+            <div class="text-xs opacity-80 mt-1">Total Disallowed</div>
+          </div>
+          <div class="stat-card bg-gradient-to-br from-purple-500 to-purple-600 text-white rounded-xl p-5 shadow-sm">
+            <div class="flex items-center justify-between mb-2"><i class="fas fa-database text-2xl opacity-80"></i><span class="text-xs bg-white/20 px-2 py-0.5 rounded">Master</span></div>
+            <div class="text-3xl font-bold" id="statMasterRecords">0</div>
+            <div class="text-xs opacity-80 mt-1">CGHS Rates Loaded</div>
+          </div>
+        </div>
+
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="p-5 border-b border-slate-200 flex items-center justify-between">
+            <h3 class="font-bold text-slate-800"><i class="fas fa-history text-blue-600 mr-2"></i>My Recent Audits</h3>
+            <button onclick="showPage('billHistory')" class="text-sm text-blue-600 hover:underline">View All →</button>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-50 text-slate-600 text-xs uppercase">
+                <tr>
+                  <th class="px-4 py-3 text-left">Bill Ref</th>
+                  <th class="px-4 py-3 text-left">Employee</th>
+                  <th class="px-4 py-3 text-left">Hospital</th>
+                  <th class="px-4 py-3 text-right">Billed</th>
+                  <th class="px-4 py-3 text-right">Admissible</th>
+                  <th class="px-4 py-3 text-right">Deduction</th>
+                  <th class="px-4 py-3 text-center">Status</th>
+                  <th class="px-4 py-3 text-center">Action</th>
+                </tr>
+              </thead>
+              <tbody id="recentBillsBody" class="divide-y divide-slate-100">
+                <tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No bills audited yet. Click "New Audit" to start.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ NEW AUDIT PAGE ============ -->
+      <div id="page-newAudit" class="page fade-in">
+        <div class="grid lg:grid-cols-3 gap-6">
+          <div class="lg:col-span-1 space-y-4">
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+              <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-id-card text-blue-600 mr-2"></i>Beneficiary Details</h3>
+              <div class="space-y-3">
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">Employee Name</label>
+                  <input type="text" id="auditEmpName" placeholder="Full name" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+                </div>
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">CISF Number</label>
+                  <input type="text" id="auditCisfNo" placeholder="e.g., 2100012345" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+                </div>
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">Bill Reference No.</label>
+                  <input type="text" id="auditBillRef" placeholder="Auto-generated if empty" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+                </div>
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">Basic Pay (₹)</label>
+                  <input type="number" id="auditBasicPay" oninput="updateWardEntitlement('audit')" placeholder="e.g., 55000" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+                </div>
+                <div class="p-2 bg-blue-50 rounded-lg border border-blue-200">
+                  <div class="text-xs text-slate-600">Auto Ward</div>
+                  <div class="font-semibold text-blue-800" id="auditWardDisplay">—</div>
+                </div>
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">Manual Ward Override</label>
+                  <select id="auditWardOverride" onchange="manualWardOverride('audit')" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                    <option value="">Use Auto</option>
+                    <option value="GENERAL WARD">General Ward</option>
+                    <option value="SEMI PRIVATE WARD">Semi-Private Ward</option>
+                    <option value="PRIVATE WARD">Private Ward</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+              <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-hospital text-orange-600 mr-2"></i>Hospital Details</h3>
+              <div class="space-y-3">
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">Hospital Name</label>
+                  <input type="text" id="auditHospital" placeholder="Hospital name" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+                </div>
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">City</label>
+                  <input type="text" id="auditCity" placeholder="City name" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <label class="text-xs font-medium text-slate-600 mb-1 block">City Class</label>
+                    <select id="auditCityClass" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                      <option>X-City</option><option selected>Y-City</option><option>Z-City</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="text-xs font-medium text-slate-600 mb-1 block">CGHS Tier</label>
+                    <select id="auditTier" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                      <option>TIER I</option><option selected>TIER II</option><option>TIER III</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label class="text-xs font-medium text-slate-600 mb-1 block">Accreditation</label>
+                  <select id="auditFacility" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                    <option selected>NABH</option><option>NON-NABH</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+              <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-upload text-green-600 mr-2"></i>Upload Medical Bill</h3>
+              <div id="dropZone" class="drop-zone rounded-xl p-6 text-center cursor-pointer" onclick="document.getElementById('billFileInput').click()">
+                <i class="fas fa-cloud-upload-alt text-4xl text-slate-400 mb-2"></i>
+                <div class="text-sm font-medium text-slate-700">Drop bill here or click to browse</div>
+                <div class="text-xs text-slate-500 mt-1">JPG, PNG, PDF • Multi-page supported</div>
+                <input type="file" id="billFileInput" accept=".jpg,.jpeg,.png,.pdf" multiple class="hidden" onchange="handleBillUpload(event)"/>
+              </div>
+              <div id="uploadedFilesList" class="mt-3 space-y-2"></div>
+              <button onclick="processBill()" id="processBillBtn" class="w-full mt-4 bg-gradient-to-r from-blue-600 to-teal-600 text-white py-2.5 rounded-lg font-semibold hover:shadow-lg transition disabled:opacity-50" disabled>
+                <i class="fas fa-magic mr-1"></i> Extract & Match with AI
+              </button>
+              <div class="mt-3 text-xs text-slate-500 bg-amber-50 border border-amber-200 rounded-lg p-2">
+                <i class="fas fa-info-circle text-amber-600 mr-1"></i>
+                <strong>Demo Mode:</strong> Configure OpenAI API key in Admin Settings for real extraction.
+              </div>
+            </div>
+          </div>
+
+          <div class="lg:col-span-2">
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+              <div class="bg-white rounded-lg border border-slate-200 p-3">
+                <div class="text-xs text-slate-500">Total Billed</div>
+                <div class="font-bold text-slate-800" id="sumBilled">₹ 0.00</div>
+              </div>
+              <div class="bg-white rounded-lg border border-slate-200 p-3">
+                <div class="text-xs text-slate-500">CGHS Ceiling</div>
+                <div class="font-bold text-blue-700" id="sumCeiling">₹ 0.00</div>
+              </div>
+              <div class="bg-white rounded-lg border border-slate-200 p-3">
+                <div class="text-xs text-slate-500">Deduction</div>
+                <div class="font-bold text-orange-700" id="sumDeduction">₹ 0.00</div>
+              </div>
+              <div class="bg-white rounded-lg border border-slate-200 p-3">
+                <div class="text-xs text-slate-500">Net Payable</div>
+                <div class="font-bold text-green-700" id="sumPayable">₹ 0.00</div>
+              </div>
+            </div>
+
+            <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+              <div class="p-4 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
+                <h3 class="font-bold text-slate-800"><i class="fas fa-table text-purple-600 mr-2"></i>Audit Entries <span id="entryCount" class="text-sm font-normal text-slate-500">(0 items)</span></h3>
+                <div class="flex gap-2">
+                  <button onclick="addManualEntry()" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 rounded-lg text-sm"><i class="fas fa-plus mr-1"></i>Add Row</button>
+                  <button onclick="exportExcel()" class="px-3 py-1.5 bg-green-600 text-white hover:bg-green-700 rounded-lg text-sm"><i class="fas fa-file-excel mr-1"></i>Excel</button>
+                  <button onclick="exportPDF()" class="px-3 py-1.5 bg-red-600 text-white hover:bg-red-700 rounded-lg text-sm"><i class="fas fa-file-pdf mr-1"></i>PDF</button>
+                  <button onclick="saveBill()" class="px-3 py-1.5 bg-blue-600 text-white hover:bg-blue-700 rounded-lg text-sm"><i class="fas fa-save mr-1"></i>Save</button>
+                </div>
+              </div>
+              <div class="overflow-auto max-h-[600px]">
+                <table class="audit-table w-full text-xs">
+                  <thead>
+                    <tr>
+                      <th class="px-2 py-2 text-left">#</th>
+                      <th class="px-2 py-2 text-left">Date</th>
+                      <th class="px-2 py-2 text-left min-w-[180px]">Treatment</th>
+                      <th class="px-2 py-2 text-left min-w-[150px]">CGHS Name</th>
+                      <th class="px-2 py-2 text-center">Qty</th>
+                      <th class="px-2 py-2 text-right">Billed ₹</th>
+                      <th class="px-2 py-2 text-left min-w-[100px]">CGHS Code</th>
+                      <th class="px-2 py-2 text-right">CGHS ₹</th>
+                      <th class="px-2 py-2 text-right">Ceiling</th>
+                      <th class="px-2 py-2 text-right">Deduct</th>
+                      <th class="px-2 py-2 text-right">Payable</th>
+                      <th class="px-2 py-2 text-center">Status</th>
+                      <th class="px-2 py-2 text-center">Act</th>
+                    </tr>
+                  </thead>
+                  <tbody id="auditTableBody" class="divide-y divide-slate-100">
+                    <tr><td colspan="13" class="px-4 py-12 text-center text-slate-400">
+                      <i class="fas fa-file-medical text-4xl mb-3 block opacity-50"></i>
+                      Upload a medical bill to begin audit
+                    </td></tr>
+                  </tbody>
+                  <tfoot id="auditTableFoot" class="bg-slate-100 font-bold text-slate-800">
+                    <tr>
+                      <td colspan="5" class="px-2 py-2 text-right">TOTALS:</td>
+                      <td class="px-2 py-2 text-right" id="footBilled">₹ 0.00</td>
+                      <td></td><td></td>
+                      <td class="px-2 py-2 text-right" id="footCeiling">₹ 0.00</td>
+                      <td class="px-2 py-2 text-right text-orange-700" id="footDeduct">₹ 0.00</td>
+                      <td class="px-2 py-2 text-right text-green-700" id="footPayable">₹ 0.00</td>
+                      <td colspan="2"></td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ BILL HISTORY PAGE (User's own) ============ -->
+      <div id="page-billHistory" class="page fade-in">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5 mb-4">
+          <div class="grid md:grid-cols-4 gap-3">
+            <input type="text" id="historySearch" oninput="renderBillHistory()" placeholder="Search..." class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <input type="date" id="historyDateFrom" class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <input type="date" id="historyDateTo" class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <button onclick="renderBillHistory()" class="bg-blue-600 text-white rounded-lg hover:bg-blue-700"><i class="fas fa-search mr-1"></i>Filter</button>
+          </div>
+        </div>
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-50 text-slate-600 text-xs uppercase">
+                <tr>
+                  <th class="px-4 py-3 text-left">Date</th>
+                  <th class="px-4 py-3 text-left">Bill Ref</th>
+                  <th class="px-4 py-3 text-left">Employee</th>
+                  <th class="px-4 py-3 text-left">Hospital</th>
+                  <th class="px-4 py-3 text-left">Ward</th>
+                  <th class="px-4 py-3 text-right">Billed</th>
+                  <th class="px-4 py-3 text-right">Admissible</th>
+                  <th class="px-4 py-3 text-right">Deduction</th>
+                  <th class="px-4 py-3 text-center">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="billHistoryBody" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ ALL BILLS PAGE (Admin) ============ -->
+      <div id="page-allBills" class="page fade-in">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5 mb-4">
+          <div class="grid md:grid-cols-5 gap-3">
+            <input type="text" id="allBillsSearch" oninput="renderAllBills()" placeholder="Search..." class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <input type="text" id="allBillsUser" oninput="renderAllBills()" placeholder="Audited by..." class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <input type="date" id="allBillsFrom" class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <input type="date" id="allBillsTo" class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <button onclick="renderAllBills()" class="bg-blue-600 text-white rounded-lg hover:bg-blue-700"><i class="fas fa-search mr-1"></i>Filter</button>
+          </div>
+        </div>
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-50 text-slate-600 text-xs uppercase">
+                <tr>
+                  <th class="px-4 py-3 text-left">Date</th>
+                  <th class="px-4 py-3 text-left">Bill Ref</th>
+                  <th class="px-4 py-3 text-left">Employee</th>
+                  <th class="px-4 py-3 text-left">Audited By</th>
+                  <th class="px-4 py-3 text-left">Hospital</th>
+                  <th class="px-4 py-3 text-right">Billed</th>
+                  <th class="px-4 py-3 text-right">Payable</th>
+                  <th class="px-4 py-3 text-right">Deduction</th>
+                  <th class="px-4 py-3 text-center">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="allBillsBody" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ RATE MASTER PAGE ============ -->
+      <div id="page-rateMaster" class="page fade-in">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5 mb-4">
+          <div class="grid md:grid-cols-6 gap-3">
+            <input type="text" id="rmSearchCode" oninput="renderRateMaster()" placeholder="CGHS Code" class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <input type="text" id="rmSearchProc" oninput="renderRateMaster()" placeholder="Procedure Name" class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <input type="text" id="rmSearchSpec" oninput="renderRateMaster()" placeholder="Speciality" class="px-3 py-2 border border-slate-300 rounded-lg"/>
+            <select id="rmFilterTier" onchange="renderRateMaster()" class="px-3 py-2 border border-slate-300 rounded-lg">
+              <option value="">All Tiers</option><option>TIER I</option><option>TIER II</option><option>TIER III</option>
+            </select>
+            <select id="rmFilterWard" onchange="renderRateMaster()" class="px-3 py-2 border border-slate-300 rounded-lg">
+              <option value="">All Wards</option>
+              <option>GENERAL WARD</option><option>SEMI PRIVATE WARD</option><option>PRIVATE WARD</option>
+            </select>
+            <button onclick="renderRateMaster()" class="bg-blue-600 text-white rounded-lg hover:bg-blue-700"><i class="fas fa-search mr-1"></i>Search</button>
+          </div>
+          <div class="mt-3 text-xs text-slate-500">
+            Showing <span id="rmCount" class="font-semibold text-slate-700">0</span> of <span id="rmTotal" class="font-semibold text-slate-700">0</span> records
+          </div>
+        </div>
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="overflow-auto max-h-[600px]">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-800 text-white text-xs uppercase sticky top-0">
+                <tr>
+                  <th class="px-3 py-2 text-left">SNo</th>
+                  <th class="px-3 py-2 text-left">Procedure Name</th>
+                  <th class="px-3 py-2 text-left">Speciality</th>
+                  <th class="px-3 py-2 text-left">Tier</th>
+                  <th class="px-3 py-2 text-left">Facility</th>
+                  <th class="px-3 py-2 text-left">Ward</th>
+                  <th class="px-3 py-2 text-left">CGHS Code</th>
+                  <th class="px-3 py-2 text-right">Rate (₹)</th>
+                </tr>
+              </thead>
+              <tbody id="rateMasterBody" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ MASTER IMPORT PAGE (Admin only) ============ -->
+      <div id="page-masterImport" class="page fade-in">
+        <div class="grid md:grid-cols-2 gap-6">
+          <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
+            <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-file-excel text-green-600 mr-2"></i>Import CGHS Master Excel</h3>
+            <p class="text-sm text-slate-600 mb-4">Upload MASTER LIST.xlsx</p>
+            <div id="masterDropZone" class="drop-zone rounded-xl p-8 text-center cursor-pointer" onclick="document.getElementById('masterFileInput').click()">
+              <i class="fas fa-file-excel text-5xl text-green-500 mb-3"></i>
+              <div class="font-medium text-slate-700">Drop MASTER LIST.xlsx here</div>
+              <div class="text-xs text-slate-500 mt-1">or click to browse</div>
+              <input type="file" id="masterFileInput" accept=".xlsx,.xls" class="hidden" onchange="handleMasterUpload(event)"/>
+            </div>
+            <div id="importProgress" class="mt-4 hidden">
+              <div class="bg-slate-100 rounded-full h-2 overflow-hidden">
+                <div id="importProgressBar" class="bg-green-600 h-full transition-all" style="width: 0%"></div>
+              </div>
+              <div id="importStatus" class="text-sm text-slate-600 mt-2">Processing...</div>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
+            <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-database text-blue-600 mr-2"></i>Database Status</h3>
+            <div class="space-y-3">
+              <div class="flex justify-between p-3 bg-slate-50 rounded-lg"><span class="text-sm text-slate-600">Total Records</span><span class="font-bold text-slate-800" id="dbTotalRecords">0</span></div>
+              <div class="flex justify-between p-3 bg-slate-50 rounded-lg"><span class="text-sm text-slate-600">General Ward</span><span class="font-bold text-slate-800" id="dbGeneralWard">0</span></div>
+              <div class="flex justify-between p-3 bg-slate-50 rounded-lg"><span class="text-sm text-slate-600">Semi-Private Ward</span><span class="font-bold text-slate-800" id="dbSemiWard">0</span></div>
+              <div class="flex justify-between p-3 bg-slate-50 rounded-lg"><span class="text-sm text-slate-600">Private Ward</span><span class="font-bold text-slate-800" id="dbPrivateWard">0</span></div>
+              <div class="flex justify-between p-3 bg-slate-50 rounded-lg"><span class="text-sm text-slate-600">Last Import</span><span class="font-bold text-slate-800" id="dbLastImport">Never</span></div>
+            </div>
+            <div class="mt-4 flex gap-2">
+              <button onclick="exportMasterDB()" class="flex-1 bg-blue-600 text-white py-2 rounded-lg text-sm hover:bg-blue-700"><i class="fas fa-download mr-1"></i>Backup DB</button>
+              <button onclick="clearMasterDB()" class="flex-1 bg-red-600 text-white py-2 rounded-lg text-sm hover:bg-red-700"><i class="fas fa-trash mr-1"></i>Clear DB</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6 mt-6">
+          <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-history text-purple-600 mr-2"></i>Import History</h3>
+          <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-50 text-slate-600 text-xs uppercase">
+                <tr>
+                  <th class="px-4 py-2 text-left">Date</th>
+                  <th class="px-4 py-2 text-left">File Name</th>
+                  <th class="px-4 py-2 text-right">Records</th>
+                  <th class="px-4 py-2 text-left">Imported By</th>
+                  <th class="px-4 py-2 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody id="importHistoryBody" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ ADMIN SETTINGS PAGE ============ -->
+      <div id="page-adminSettings" class="page fade-in">
+        <div class="grid md:grid-cols-2 gap-6">
+          <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
+            <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-robot text-purple-600 mr-2"></i>AI / API Configuration</h3>
+            <div class="space-y-3">
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">OpenAI API Key</label>
+                <div class="relative">
+                  <input type="password" id="cfgOpenAIKey" placeholder="sk-..." class="w-full px-3 py-2 pr-10 border border-slate-300 rounded-lg"/>
+                  <button type="button" onclick="togglePasswordVisibility('cfgOpenAIKey', this)" class="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600"><i class="fas fa-eye"></i></button>
+                </div>
+              </div>
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">OpenAI Model</label>
+                <select id="cfgOpenAIModel" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+                  <option>gpt-4o</option><option>gpt-4o-mini</option><option>gpt-4-turbo</option>
+                </select>
+              </div>
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">Google Search API Key</label>
+                <input type="password" id="cfgGoogleKey" placeholder="For CGHS code verification" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+              </div>
+              <button onclick="saveApiConfig()" class="w-full bg-purple-600 text-white py-2 rounded-lg hover:bg-purple-700"><i class="fas fa-save mr-1"></i>Save API Config</button>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
+            <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-sliders-h text-blue-600 mr-2"></i>Ward Entitlement Slabs</h3>
+            <div class="space-y-3">
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">General Ward: Up to (₹)</label>
+                <input type="number" id="cfgSlab1" value="47600" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+              </div>
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">Semi-Private Ward: Up to (₹)</label>
+                <input type="number" id="cfgSlab2" value="63100" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+              </div>
+              <button onclick="saveSlabConfig()" class="w-full bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700"><i class="fas fa-save mr-1"></i>Save Slabs</button>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
+            <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-shield-alt text-green-600 mr-2"></i>Security Settings</h3>
+            <div class="space-y-3">
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">Session Timeout (minutes)</label>
+                <input type="number" id="cfgSessionTimeout" value="30" min="5" max="120" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+              </div>
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">Max Failed Login Attempts</label>
+                <input type="number" id="cfgMaxAttempts" value="5" min="3" max="10" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+              </div>
+              <div>
+                <label class="text-xs font-medium text-slate-600 mb-1 block">Lockout Duration (minutes)</label>
+                <input type="number" id="cfgLockoutDuration" value="15" min="5" max="60" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+              </div>
+              <button onclick="saveSecurityConfig()" class="w-full bg-green-600 text-white py-2 rounded-lg hover:bg-green-700"><i class="fas fa-save mr-1"></i>Save Security Settings</button>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-6">
+            <h3 class="font-bold text-slate-800 mb-4"><i class="fas fa-database text-teal-600 mr-2"></i>Database Management</h3>
+            <div class="space-y-2">
+              <button onclick="exportMasterDB()" class="w-full bg-teal-600 text-white py-2 rounded-lg hover:bg-teal-700"><i class="fas fa-download mr-1"></i>Download CGHS Master Backup</button>
+              <button onclick="exportAllData()" class="w-full bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700"><i class="fas fa-file-archive mr-1"></i>Export All Data (JSON)</button>
+              <label class="w-full bg-orange-600 text-white py-2 rounded-lg hover:bg-orange-700 cursor-pointer text-center block">
+                <i class="fas fa-upload mr-1"></i>Restore from Backup
+                <input type="file" accept=".json" class="hidden" onchange="restoreData(event)"/>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ USER MANAGEMENT PAGE ============ -->
+      <div id="page-userMgmt" class="page fade-in">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-5 mb-4 flex justify-between items-center">
+          <h3 class="font-bold text-slate-800"><i class="fas fa-users text-blue-600 mr-2"></i>System Users</h3>
+          <button onclick="openAddUserModal()" class="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm hover:bg-blue-700"><i class="fas fa-plus mr-1"></i>Add User</button>
+        </div>
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <table class="w-full text-sm">
+            <thead class="bg-slate-50 text-slate-600 text-xs uppercase">
+              <tr>
+                <th class="px-4 py-3 text-left">Username</th>
+                <th class="px-4 py-3 text-left">Full Name</th>
+                <th class="px-4 py-3 text-left">Email</th>
+                <th class="px-4 py-3 text-left">Role</th>
+                <th class="px-4 py-3 text-left">Status</th>
+                <th class="px-4 py-3 text-left">Last Login</th>
+                <th class="px-4 py-3 text-center">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="usersTableBody" class="divide-y divide-slate-100"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ============ AUDIT LOG PAGE ============ -->
+      <div id="page-auditLog" class="page fade-in">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="p-5 border-b border-slate-200 flex justify-between items-center">
+            <h3 class="font-bold text-slate-800"><i class="fas fa-clipboard-list text-purple-600 mr-2"></i>System Audit Log</h3>
+            <button onclick="clearAuditLog()" class="text-sm text-red-600 hover:underline"><i class="fas fa-trash mr-1"></i>Clear Log</button>
+          </div>
+          <div class="overflow-auto max-h-[600px]">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-50 text-slate-600 text-xs uppercase sticky top-0">
+                <tr>
+                  <th class="px-4 py-2 text-left">Timestamp</th>
+                  <th class="px-4 py-2 text-left">User</th>
+                  <th class="px-4 py-2 text-left">Action</th>
+                  <th class="px-4 py-2 text-left">Details</th>
+                  <th class="px-4 py-2 text-left">IP / Device</th>
+                </tr>
+              </thead>
+              <tbody id="auditLogBody" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ LOGIN HISTORY PAGE ============ -->
+      <div id="page-loginHistory" class="page fade-in">
+        <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="p-5 border-b border-slate-200">
+            <h3 class="font-bold text-slate-800"><i class="fas fa-sign-in-alt text-blue-600 mr-2"></i>Login History</h3>
+          </div>
+          <div class="overflow-auto max-h-[600px]">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-50 text-slate-600 text-xs uppercase sticky top-0">
+                <tr>
+                  <th class="px-4 py-2 text-left">Timestamp</th>
+                  <th class="px-4 py-2 text-left">Username</th>
+                  <th class="px-4 py-2 text-center">Status</th>
+                  <th class="px-4 py-2 text-left">Reason</th>
+                  <th class="px-4 py-2 text-left">IP / Device</th>
+                </tr>
+              </thead>
+              <tbody id="loginHistoryBody" class="divide-y divide-slate-100"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </main>
+</div>
+
+<!-- ============ MODALS ============ -->
+
+<!-- First-Time Password Change Modal -->
+<div id="firstLoginModal" class="modal">
+  <div class="modal-content p-6" style="max-width: 500px;">
+    <div class="text-center mb-4">
+      <div class="w-16 h-16 bg-amber-100 rounded-full flex items-center justify-center mx-auto mb-3">
+        <i class="fas fa-exclamation-triangle text-3xl text-amber-600"></i>
+      </div>
+      <h3 class="text-xl font-bold text-slate-800">First-Time Login</h3>
+      <p class="text-sm text-slate-600 mt-1">You must change the default password before continuing</p>
+    </div>
+    <form onsubmit="handleFirstPasswordChange(event)" class="space-y-3">
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">New Password</label>
+        <div class="relative">
+          <input type="password" id="firstNewPassword" required minlength="8" oninput="updatePasswordStrength('firstNewPassword', 'firstPwdStrength')" class="w-full px-3 py-2 pr-10 border border-slate-300 rounded-lg"/>
+          <button type="button" onclick="togglePasswordVisibility('firstNewPassword', this)" class="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600"><i class="fas fa-eye"></i></button>
+        </div>
+        <div id="firstPwdStrength" class="mt-1"></div>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Confirm New Password</label>
+        <input type="password" id="firstConfirmPassword" required class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <div class="bg-blue-50 border border-blue-200 rounded-lg p-2 text-xs text-blue-800">
+        <i class="fas fa-info-circle mr-1"></i> Password must be at least 8 characters with uppercase, lowercase, number, and special character.
+      </div>
+      <button type="submit" class="w-full bg-amber-600 text-white py-2 rounded-lg hover:bg-amber-700 font-semibold">
+        <i class="fas fa-key mr-1"></i> Change Password & Continue
+      </button>
+    </form>
+  </div>
+</div>
+
+<!-- Change Own Password Modal -->
+<div id="changePasswordModal" class="modal">
+  <div class="modal-content p-6" style="max-width: 500px;">
+    <div class="flex justify-between items-center mb-4">
+      <h3 class="text-lg font-bold text-slate-800"><i class="fas fa-key text-blue-600 mr-2"></i>Change Password</h3>
+      <button onclick="closeModal('changePasswordModal')" class="text-slate-400 hover:text-slate-600 text-2xl">&times;</button>
+    </div>
+    <form onsubmit="handleChangeOwnPassword(event)" class="space-y-3">
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Current Password</label>
+        <input type="password" id="changeCurrentPwd" required class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">New Password</label>
+        <input type="password" id="changeNewPwd" required minlength="8" oninput="updatePasswordStrength('changeNewPwd', 'changePwdStrength')" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+        <div id="changePwdStrength" class="mt-1"></div>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Confirm New Password</label>
+        <input type="password" id="changeConfirmPwd" required class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <button type="submit" class="w-full bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700">Update Password</button>
+    </form>
+  </div>
+</div>
+
+<!-- Forgot Password Modal -->
+<div id="forgotModal" class="modal">
+  <div class="modal-content p-6" style="max-width: 500px;">
+    <div class="flex justify-between items-center mb-4">
+      <h3 class="text-lg font-bold text-slate-800"><i class="fas fa-unlock text-blue-600 mr-2"></i>Reset Password</h3>
+      <button onclick="closeModal('forgotModal')" class="text-slate-400 hover:text-slate-600 text-2xl">&times;</button>
+    </div>
+    <form onsubmit="handleForgotPassword(event)" class="space-y-3">
+      <div class="bg-blue-50 border border-blue-200 rounded-lg p-3 text-xs text-blue-800">
+        <i class="fas fa-info-circle mr-1"></i> For local Windows 11 installation, password reset must be performed by the system administrator. Contact your admin for assistance.
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Username</label>
+        <input type="text" id="forgotUsername" required class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Admin Secret Key</label>
+        <input type="password" id="forgotAdminKey" required placeholder="Enter admin secret key" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+        <div class="text-xs text-slate-500 mt-1">Provided by system administrator</div>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">New Password</label>
+        <input type="password" id="forgotNewPwd" required minlength="8" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <button type="submit" class="w-full bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700">Reset Password</button>
+    </form>
+  </div>
+</div>
+
+<!-- Add/Edit User Modal -->
+<div id="addUserModal" class="modal">
+  <div class="modal-content p-6">
+    <div class="flex justify-between items-center mb-4">
+      <h3 class="text-lg font-bold text-slate-800" id="userModalTitle">Add New User</h3>
+      <button onclick="closeModal('addUserModal')" class="text-slate-400 hover:text-slate-600 text-2xl">&times;</button>
+    </div>
+    <form onsubmit="handleSaveUser(event)" class="space-y-3">
+      <input type="hidden" id="editUserIdx" value="-1"/>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Username</label>
+        <input type="text" id="newUserName" required class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Full Name</label>
+        <input type="text" id="newUserFullName" required class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Email</label>
+        <input type="email" id="newUserEmail" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+      </div>
+      <div id="userPasswordField">
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Password</label>
+        <input type="password" id="newUserPassword" class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+        <div class="text-xs text-slate-500 mt-1">Leave blank when editing to keep existing password</div>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Role</label>
+        <select id="newUserRole" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+          <option value="user">User (Auditor)</option>
+          <option value="admin">Administrator</option>
+        </select>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">Status</label>
+        <select id="newUserStatus" class="w-full px-3 py-2 border border-slate-300 rounded-lg">
+          <option value="active">Active</option>
+          <option value="inactive">Inactive</option>
+        </select>
+      </div>
+      <div class="flex items-center gap-2">
+        <input type="checkbox" id="forcePasswordChange" class="rounded"/>
+        <label for="forcePasswordChange" class="text-sm text-slate-600">Force password change on next login</label>
+      </div>
+      <button type="submit" class="w-full bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700">Save User</button>
+    </form>
+  </div>
+</div>
+
+<!-- Reset User Password Modal (Admin) -->
+<div id="resetPasswordModal" class="modal">
+  <div class="modal-content p-6" style="max-width: 500px;">
+    <div class="flex justify-between items-center mb-4">
+      <h3 class="text-lg font-bold text-slate-800"><i class="fas fa-key text-orange-600 mr-2"></i>Reset User Password</h3>
+      <button onclick="closeModal('resetPasswordModal')" class="text-slate-400 hover:text-slate-600 text-2xl">&times;</button>
+    </div>
+    <form onsubmit="handleAdminResetPassword(event)" class="space-y-3">
+      <input type="hidden" id="resetUserIdx" value="-1"/>
+      <div class="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-800">
+        <i class="fas fa-exclamation-triangle mr-1"></i> User will be forced to change this password on next login.
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">User</label>
+        <input type="text" id="resetUserName" disabled class="w-full px-3 py-2 border border-slate-300 rounded-lg bg-slate-50"/>
+      </div>
+      <div>
+        <label class="text-xs font-medium text-slate-600 mb-1 block">New Temporary Password</label>
+        <input type="text" id="resetNewPassword" required class="w-full px-3 py-2 border border-slate-300 rounded-lg"/>
+        <button type="button" onclick="generateTempPassword()" class="text-xs text-blue-600 hover:underline mt-1"><i class="fas fa-magic mr-1"></i>Generate Random</button>
+      </div>
+      <button type="submit" class="w-full bg-orange-600 text-white py-2 rounded-lg hover:bg-orange-700">Reset Password</button>
+    </form>
+  </div>
+</div>
+
+<!-- Session Timeout Warning Modal -->
+<div id="sessionWarningModal" class="modal">
+  <div class="modal-content p-6" style="max-width: 400px;">
+    <div class="text-center">
+      <div class="w-16 h-16 bg-amber-100 rounded-full flex items-center justify-center mx-auto mb-3">
+        <i class="fas fa-clock text-3xl text-amber-600"></i>
+      </div>
+      <h3 class="text-lg font-bold text-slate-800">Session Expiring Soon</h3>
+      <p class="text-sm text-slate-600 mt-2">Your session will expire due to inactivity in <span id="sessionCountdown" class="font-bold text-amber-600">60</span> seconds.</p>
+      <div class="flex gap-2 mt-4">
+        <button onclick="extendSession()" class="flex-1 bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700">Stay Logged In</button>
+        <button onclick="handleLogout(true)" class="flex-1 bg-slate-200 text-slate-700 py-2 rounded-lg hover:bg-slate-300">Logout</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- CGHS Code Selector Modal -->
+<div id="cghsCodeModal" class="modal">
+  <div class="modal-content p-6" style="max-width: 900px;">
+    <div class="flex justify-between items-center mb-4">
+      <h3 class="text-lg font-bold text-slate-800">Select CGHS Code</h3>
+      <button onclick="closeModal('cghsCodeModal')" class="text-slate-400 hover:text-slate-600 text-2xl">&times;</button>
+    </div>
+    <input type="text" id="cghsCodeSearch" oninput="searchCghsCodes()" placeholder="Search procedure or code..." class="w-full px-3 py-2 border border-slate-300 rounded-lg mb-3"/>
+    <div class="overflow-auto max-h-[400px]">
+      <table class="w-full text-sm">
+        <thead class="bg-slate-100 text-xs uppercase sticky top-0">
+          <tr>
+            <th class="px-2 py-2 text-left">Code</th>
+            <th class="px-2 py-2 text-left">Procedure</th>
+            <th class="px-2 py-2 text-left">Speciality</th>
+            <th class="px-2 py-2 text-left">Ward</th>
+            <th class="px-2 py-2 text-right">Rate</th>
+            <th class="px-2 py-2 text-center">Select</th>
+          </tr>
+        </thead>
+        <tbody id="cghsCodeResults" class="divide-y divide-slate-100"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ============================================================
+   CISF CGHS MEDICAL BILL AUDIT SYSTEM - SECURE EDITION
+   ============================================================ */
+
+// ---------- STATE ----------
+const STATE = {
+  currentUser: null,
+  cghsMaster: [],
+  bills: [],
+  users: [],
+  auditLog: [],
+  loginHistory: [],
+  importHistory: [],
+  config: {
+    openaiKey: '',
+    openaiModel: 'gpt-4o',
+    googleKey: '',
+    slab1: 47600,
+    slab2: 63100,
+    sessionTimeout: 30,
+    maxAttempts: 5,
+    lockoutDuration: 15,
+    adminSecretKey: 'CISF-ADMIN-2026' // Default admin secret for password reset
+  },
+  currentAudit: { entries: [], files: [] },
+  selectedEntryIdx: null,
+  sessionTimer: null,
+  sessionWarningTimer: null,
+  lastActivity: Date.now(),
+  deviceId: null
+};
+
+// ---------- DEVICE ID (for audit trail) ----------
+function getDeviceId() {
+  if (!STATE.deviceId) {
+    STATE.deviceId = localStorage.getItem('cghs_device_id');
+    if (!STATE.deviceId) {
+      STATE.deviceId = 'DEV-' + Math.random().toString(36).substr(2, 9).toUpperCase();
+      localStorage.setItem('cghs_device_id', STATE.deviceId);
+    }
+  }
+  return STATE.deviceId;
+}
+
+// ---------- PASSWORD HASHING (SHA-256) ----------
+async function hashPassword(password) {
+  const encoder = new TextEncoder();
+  const data = encoder.encode(password + '::CISF_SALT_2026::');
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyPassword(password, hash) {
+  const computed = await hashPassword(password);
+  return computed === hash;
+}
+
+// ---------- PASSWORD VALIDATION ----------
+function validatePassword(pwd) {
+  const errors = [];
+  if (pwd.length < 8) errors.push('at least 8 characters');
+  if (!/[A-Z]/.test(pwd)) errors.push('one uppercase letter');
+  if (!/[a-z]/.test(pwd)) errors.push('one lowercase letter');
+  if (!/[0-9]/.test(pwd)) errors.push('one number');
+  if (!/[!@#$%^&*(),.?":{}|<>_\-+=\[\]\\\/~`;]/.test(pwd)) errors.push('one special character');
+  return errors;
+}
+
+function updatePasswordStrength(inputId, displayId) {
+  const pwd = document.getElementById(inputId).value;
+  const display = document.getElementById(displayId);
+  if (!pwd) { display.innerHTML = ''; return; }
+  
+  let score = 0;
+  if (pwd.length >= 8) score++;
+  if (pwd.length >= 12) score++;
+  if (/[A-Z]/.test(pwd) && /[a-z]/.test(pwd)) score++;
+  if (/[0-9]/.test(pwd)) score++;
+  if (/[!@#$%^&*(),.?":{}|<>]/.test(pwd)) score++;
+  
+  const levels = [
+    { label: 'Very Weak', color: 'bg-red-500', width: '20%' },
+    { label: 'Weak', color: 'bg-orange-500', width: '40%' },
+    { label: 'Fair', color: 'bg-yellow-500', width: '60%' },
+    { label: 'Good', color: 'bg-blue-500', width: '80%' },
+    { label: 'Strong', color: 'bg-green-500', width: '100%' }
+  ];
+  const level = levels[Math.min(score, 4)];
+  
+  display.innerHTML = `
+    <div class="bg-slate-200 rounded-full overflow-hidden password-strength-bar">
+      <div class="${level.color} h-full transition-all" style="width: ${level.width}"></div>
+    </div>
+    <div class="text-xs mt-1 ${score >= 3 ? 'text-green-600' : score >= 2 ? 'text-yellow-600' : 'text-red-600'}">${level.label}</div>
+  `;
+}
+
+// ---------- STORAGE ----------
+function saveState() {
+  try {
+    localStorage.setItem('cghs_users', JSON.stringify(STATE.users));
+    localStorage.setItem('cghs_bills', JSON.stringify(STATE.bills));
+    localStorage.setItem('cghs_master', JSON.stringify(STATE.cghsMaster));
+    localStorage.setItem('cghs_config', JSON.stringify(STATE.config));
+    localStorage.setItem('cghs_auditLog', JSON.stringify(STATE.auditLog));
+    localStorage.setItem('cghs_loginHistory', JSON.stringify(STATE.loginHistory));
+    localStorage.setItem('cghs_importHistory', JSON.stringify(STATE.importHistory));
+  } catch (e) { console.warn('Storage save failed', e); }
+}
+
+async function loadState() {
+  try {
+    STATE.users = JSON.parse(localStorage.getItem('cghs_users') || 'null');
+    if (!STATE.users) {
+      STATE.users = await createDefaultUsers();
+      saveState();
+    } else {
+      // Migrate any users still using base64 (legacy)
+      let migrated = false;
+      for (const u of STATE.users) {
+        if (!u.passwordHash && u.password) {
+          u.passwordHash = await hashPassword(atob(u.password));
+          delete u.password;
+          migrated = true;
+        }
+      }
+      if (migrated) saveState();
+    }
+    STATE.bills = JSON.parse(localStorage.getItem('cghs_bills') || '[]');
+    STATE.cghsMaster = JSON.parse(localStorage.getItem('cghs_master') || '[]');
+    STATE.config = { ...STATE.config, ...(JSON.parse(localStorage.getItem('cghs_config') || '{}')) };
+    STATE.auditLog = JSON.parse(localStorage.getItem('cghs_auditLog') || '[]');
+    STATE.loginHistory = JSON.parse(localStorage.getItem('cghs_loginHistory') || '[]');
+    STATE.importHistory = JSON.parse(localStorage.getItem('cghs_importHistory') || '[]');
+  } catch (e) {
+    console.warn('Storage load failed', e);
+    STATE.users = await createDefaultUsers();
+  }
+}
+
+async function createDefaultUsers() {
+  const adminHash = await hashPassword('Admin@123');
+  return [{
+    username: 'admin',
+    passwordHash: adminHash,
+    fullName: 'System Administrator',
+    email: 'admin@cisf.gov.in',
+    role: 'admin',
+    status: 'active',
+    mustChangePassword: true,
+    failedAttempts: 0,
+    lockedUntil: null,
+    lastLogin: null,
+    createdAt: new Date().toISOString()
+  }];
+}
+
+// ---------- UTILITIES ----------
+function inr(n) {
+  if (isNaN(n) || n === null || n === '') return '₹ 0.00';
+  return '₹ ' + Number(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function showToast(msg, type = 'success') {
+  const t = document.createElement('div');
+  t.className = `toast ${type}`;
+  const icon = { success: 'check-circle', error: 'exclamation-circle', info: 'info-circle', warning: 'exclamation-triangle' }[type];
+  t.innerHTML = `<i class="fas fa-${icon} mr-2"></i>${msg}`;
+  document.body.appendChild(t);
+  setTimeout(() => { t.style.animation = 'slideIn 0.3s reverse'; setTimeout(() => t.remove(), 300); }, 3500);
+}
+function openModal(id) { document.getElementById(id).classList.add('active'); }
+function closeModal(id) { document.getElementById(id).classList.remove('active'); }
+function logAudit(action, details) {
+  STATE.auditLog.unshift({
+    timestamp: new Date().toISOString(),
+    user: STATE.currentUser?.username || 'system',
+    action, details,
+    device: getDeviceId()
+  });
+  if (STATE.auditLog.length > 1000) STATE.auditLog = STATE.auditLog.slice(0, 1000);
+  saveState();
+}
+function logLogin(username, success, reason = '') {
+  STATE.loginHistory.unshift({
+    timestamp: new Date().toISOString(),
+    username,
+    success,
+    reason,
+    device: getDeviceId()
+  });
+  if (STATE.loginHistory.length > 500) STATE.loginHistory = STATE.loginHistory.slice(0, 500);
+  saveState();
+}
+
+// ---------- TOGGLE PASSWORD VISIBILITY ----------
+function togglePasswordVisibility(inputId, btn) {
+  const input = document.getElementById(inputId);
+  const icon = btn.querySelector('i');
+  if (input.type === 'password') {
+    input.type = 'text';
+    icon.classList.remove('fa-eye');
+    icon.classList.add('fa-eye-slash');
+  } else {
+    input.type = 'password';
+    icon.classList.remove('fa-eye-slash');
+    icon.classList.add('fa-eye');
+  }
+}
+
+// ---------- LOGIN ----------
+async function handleLogin(e) {
+  e.preventDefault();
+  const u = document.getElementById('loginUsername').value.trim();
+  const p = document.getElementById('loginPassword').value;
+  const rememberMe = document.getElementById('rememberMe').checked;
+  const errBox = document.getElementById('loginError');
+  const errMsg = document.getElementById('loginErrorMsg');
+  const lockBox = document.getElementById('loginLockout');
+  const lockMsg = document.getElementById('loginLockoutMsg');
+  
+  errBox.classList.add('hidden');
+  lockBox.classList.add('hidden');
+  
+  const user = STATE.users.find(x => x.username.toLowerCase() === u.toLowerCase());
+  
+  if (!user) {
+    errMsg.textContent = 'Invalid username or password.';
+    errBox.classList.remove('hidden');
+    logLogin(u, false, 'User not found');
+    return;
+  }
+  
+  if (user.status !== 'active') {
+    errMsg.textContent = 'Account is deactivated. Contact administrator.';
+    errBox.classList.remove('hidden');
+    logLogin(u, false, 'Account inactive');
+    return;
+  }
+  
+  // Check lockout
+  if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
+    const remaining = Math.ceil((new Date(user.lockedUntil) - new Date()) / 60000);
+    lockMsg.textContent = `Account locked due to too many failed attempts. Try again in ${remaining} minute(s). Contact admin for unlock.`;
+    lockBox.classList.remove('hidden');
+    logLogin(u, false, 'Account locked');
+    return;
+  }
+  
+  // Verify password
+  const valid = await verifyPassword(p, user.passwordHash);
+  
+  if (!valid) {
+    user.failedAttempts = (user.failedAttempts || 0) + 1;
+    if (user.failedAttempts >= STATE.config.maxAttempts) {
+      user.lockedUntil = new Date(Date.now() + STATE.config.lockoutDuration * 60000).toISOString();
+      user.failedAttempts = 0;
+      saveState();
+      lockMsg.textContent = `Account locked for ${STATE.config.lockoutDuration} minutes due to ${STATE.config.maxAttempts} failed attempts.`;
+      lockBox.classList.remove('hidden');
+      logLogin(u, false, `Account locked (${STATE.config.maxAttempts} failed attempts)`);
+    } else {
+      saveState();
+      errMsg.textContent = `Invalid password. ${STATE.config.maxAttempts - user.failedAttempts} attempt(s) remaining.`;
+      errBox.classList.remove('hidden');
+      logLogin(u, false, `Wrong password (attempt ${user.failedAttempts})`);
+    }
+    return;
+  }
+  
+  // Successful login
+  user.failedAttempts = 0;
+  user.lockedUntil = null;
+  user.lastLogin = new Date().toISOString();
+  STATE.currentUser = user;
+  saveState();
+  
+  logLogin(u, true, 'Success');
+  logAudit('LOGIN_SUCCESS', `User ${u} logged in`);
+  
+  // Remember me - save session token
+  if (rememberMe) {
+    localStorage.setItem('cghs_session_user', u);
+    localStorage.setItem('cghs_session_token', btoa(Date.now() + '::' + u));
+  }
+  
+  showToast(`Welcome, ${user.fullName}!`, 'success');
+  
+  // Check if first-time login
+  if (user.mustChangePassword) {
+    enterApp();
+    openModal('firstLoginModal');
+  } else {
+    enterApp();
+  }
+}
+
+async function handleFirstPasswordChange(e) {
+  e.preventDefault();
+  const newPwd = document.getElementById('firstNewPassword').value;
+  const confirmPwd = document.getElementById('firstConfirmPassword').value;
+  
+  const errors = validatePassword(newPwd);
+  if (errors.length > 0) {
+    showToast('Password must contain: ' + errors.join(', '), 'error');
+    return;
+  }
+  if (newPwd !== confirmPwd) {
+    showToast('Passwords do not match', 'error');
+    return;
+  }
+  if (newPwd === 'Admin@123') {
+    showToast('Cannot reuse default password', 'error');
+    return;
+  }
+  
+  const user = STATE.users.find(u => u.username === STATE.currentUser.username);
+  user.passwordHash = await hashPassword(newPwd);
+  user.mustChangePassword = false;
+  user.lastPasswordChange = new Date().toISOString();
+  saveState();
+  STATE.currentUser = user;
+  
+  closeModal('firstLoginModal');
+  showToast('Password changed successfully!', 'success');
+  logAudit('PASSWORD_CHANGE', `User ${user.username} changed password (first login)`);
+}
+
+function handleChangeOwnPassword(e) {
+  e.preventDefault();
+  // This is called after async verification - handled in wrapper
+}
+
+// Wrap async password change
+document.addEventListener('DOMContentLoaded', () => {
+  const form = document.querySelector('#changePasswordModal form');
+  if (form) {
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const current = document.getElementById('changeCurrentPwd').value;
+      const newPwd = document.getElementById('changeNewPwd').value;
+      const confirmPwd = document.getElementById('changeConfirmPwd').value;
+      
+      const user = STATE.users.find(u => u.username === STATE.currentUser.username);
+      const valid = await verifyPassword(current, user.passwordHash);
+      if (!valid) { showToast('Current password is incorrect', 'error'); return; }
+      
+      const errors = validatePassword(newPwd);
+      if (errors.length > 0) { showToast('Password: ' + errors.join(', '), 'error'); return; }
+      if (newPwd !== confirmPwd) { showToast('Passwords do not match', 'error'); return; }
+      
+      user.passwordHash = await hashPassword(newPwd);
+      user.lastPasswordChange = new Date().toISOString();
+      saveState();
+      STATE.currentUser = user;
+      closeModal('changePasswordModal');
+      showToast('Password updated successfully', 'success');
+      logAudit('PASSWORD_CHANGE', `User ${user.username} changed password`);
+      e.target.reset();
+    };
+  }
+});
+
+async function handleForgotPassword(e) {
+  e.preventDefault();
+  const username = document.getElementById('forgotUsername').value.trim();
+  const adminKey = document.getElementById('forgotAdminKey').value;
+  const newPwd = document.getElementById('forgotNewPwd').value;
+  
+  if (adminKey !== STATE.config.adminSecretKey) {
+    showToast('Invalid admin secret key', 'error');
+    return;
+  }
+  
+  const user = STATE.users.find(u => u.username === username);
+  if (!user) { showToast('User not found', 'error'); return; }
+  
+  const errors = validatePassword(newPwd);
+  if (errors.length > 0) { showToast('Password: ' + errors.join(', '), 'error'); return; }
+  
+  user.passwordHash = await hashPassword(newPwd);
+  user.mustChangePassword = true;
+  user.failedAttempts = 0;
+  user.lockedUntil = null;
+  saveState();
+  
+  closeModal('forgotModal');
+  showToast('Password reset. User must change on next login.', 'success');
+  logAudit('PASSWORD_RESET', `Admin reset password for ${username}`);
+  e.target.reset();
+}
+
+function handleLogout(forced = false) {
+  if (!forced && !confirm('Are you sure you want to logout?')) return;
+  logAudit('LOGOUT', `User ${STATE.currentUser.username} logged out${forced ? ' (session expired)' : ''}`);
+  logLogin(STATE.currentUser.username, false, 'Logout');
+  
+  STATE.currentUser = null;
+  localStorage.removeItem('cghs_session_user');
+  localStorage.removeItem('cghs_session_token');
+  clearInterval(STATE.sessionTimer);
+  clearTimeout(STATE.sessionWarningTimer);
+  
+  document.getElementById('mainApp').classList.add('hidden');
+  document.getElementById('loginScreen').classList.remove('hidden');
+  document.getElementById('loginPassword').value = '';
+  document.getElementById('loginUsername').value = '';
+}
+
+// ---------- SESSION MANAGEMENT ----------
+function startSessionTimer() {
+  clearInterval(STATE.sessionTimer);
+  clearTimeout(STATE.sessionWarningTimer);
+  STATE.lastActivity = Date.now();
+  
+  const timeoutMs = STATE.config.sessionTimeout * 60 * 1000;
+  const warningMs = timeoutMs - 60000; // Warn 1 min before
+  
+  STATE.sessionTimer = setInterval(() => {
+    const elapsed = Date.now() - STATE.lastActivity;
+    const remaining = Math.max(0, timeoutMs - elapsed);
+    const mins = Math.floor(remaining / 60000);
+    const secs = Math.floor((remaining % 60000) / 1000);
+    const display = document.getElementById('sessionTimer');
+    if (display) display.textContent = `${mins}:${secs.toString().padStart(2, '0')}`;
+    
+    if (remaining <= 0) {
+      handleLogout(true);
+      showToast('Session expired due to inactivity', 'warning');
+    }
+  }, 1000);
+  
+  // Warning before expiry
+  STATE.sessionWarningTimer = setTimeout(() => {
+    if (STATE.currentUser) {
+      openModal('sessionWarningModal');
+      let countdown = 60;
+      const cd = setInterval(() => {
+        countdown--;
+        document.getElementById('sessionCountdown').textContent = countdown;
+        if (countdown <= 0) clearInterval(cd);
+      }, 1000);
+    }
+  }, warningMs);
+}
+
+function extendSession() {
+  STATE.lastActivity = Date.now();
+  closeModal('sessionWarningModal');
+  startSessionTimer();
+  showToast('Session extended', 'success');
+}
+
+function resetActivity() {
+  if (STATE.currentUser) STATE.lastActivity = Date.now();
+}
+['click', 'keydown', 'mousemove', 'scroll'].forEach(evt => {
+  document.addEventListener(evt, resetActivity);
+});
+
+// ---------- ENTER APP ----------
+function enterApp() {
+  document.getElementById('loginScreen').classList.add('hidden');
+  document.getElementById('mainApp').classList.remove('hidden');
+  document.getElementById('sidebarUserName').textContent = STATE.currentUser.fullName;
+  document.getElementById('sidebarUserRole').textContent = STATE.currentUser.role === 'admin' ? 'Administrator' : 'Auditor';
+  
+  // Role-based menu visibility
+  const isAdmin = STATE.currentUser.role === 'admin';
+  document.querySelectorAll('.admin-only').forEach(el => {
+    el.style.display = isAdmin ? (el.tagName === 'A' ? 'flex' : 'block') : 'none';
+  });
+  
+  refreshDashboard();
+  renderRateMaster();
+  renderBillHistory();
+  renderAllBills();
+  renderUsers();
+  renderAuditLog();
+  renderLoginHistory();
+  renderImportHistory();
+  updateMasterStats();
+  loadApiConfigUI();
+  
+  startSessionTimer();
+}
+
+// ---------- NAVIGATION ----------
+function showPage(page) {
+  // Role check for admin pages
+  const adminPages = ['masterImport', 'adminSettings', 'userMgmt', 'auditLog', 'loginHistory', 'allBills'];
+  if (adminPages.includes(page) && STATE.currentUser.role !== 'admin') {
+    showToast('Access denied. Admin privileges required.', 'error');
+    logAudit('ACCESS_DENIED', `User ${STATE.currentUser.username} attempted to access ${page}`);
+    return;
+  }
+  
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.getElementById('page-' + page).classList.add('active');
+  document.querySelectorAll('.sidebar-item').forEach(s => s.classList.remove('active'));
+  const active = document.querySelector(`.sidebar-item[data-page="${page}"]`);
+  if (active) active.classList.add('active');
+  
+  const titles = {
+    dashboard: ['Dashboard', 'Overview of audit activities'],
+    newAudit: ['New Bill Audit', 'Upload and audit medical bills'],
+    billHistory: ['My Bill History', 'Your past audit records'],
+    allBills: ['All Audit Records', 'View all bills (Admin)'],
+    rateMaster: ['CGHS Rate Master', 'Search and browse CGHS rates'],
+    masterImport: ['Import Master Data', 'Upload CGHS master Excel'],
+    adminSettings: ['Admin Settings', 'Configure APIs and security'],
+    userMgmt: ['User Management', 'Manage system users and roles'],
+    auditLog: ['Audit Log', 'System activity trail'],
+    loginHistory: ['Login History', 'All login attempts']
+  };
+  const t = titles[page] || ['', ''];
+  document.getElementById('pageTitle').textContent = t[0];
+  document.getElementById('pageSubtitle').textContent = t[1];
+  
+  if (page === 'rateMaster') renderRateMaster();
+  if (page === 'billHistory') renderBillHistory();
+  if (page === 'allBills') renderAllBills();
+  if (page === 'dashboard') refreshDashboard();
+  if (page === 'auditLog') renderAuditLog();
+  if (page === 'loginHistory') renderLoginHistory();
+}
+
+// ---------- WARD ENTITLEMENT ----------
+function computeWard(basicPay) {
+  const bp = Number(basicPay);
+  if (!bp || bp <= 0) return null;
+  if (bp <= STATE.config.slab1) return 'GENERAL WARD';
+  if (bp <= STATE.config.slab2) return 'SEMI PRIVATE WARD';
+  return 'PRIVATE WARD';
+}
+function updateWardEntitlement(prefix) {
+  const bp = document.getElementById(prefix + 'BasicPay').value;
+  const ward = computeWard(bp);
+  const display = document.getElementById(prefix + 'WardDisplay');
+  if (ward) {
+    display.textContent = ward;
+    display.className = display.className.replace(/text-\w+-\d+/g, '') + ' text-blue-800';
+  } else {
+    display.textContent = '—';
+  }
+}
+function manualWardOverride(prefix) {
+  const override = document.getElementById(prefix + 'WardOverride').value;
+  const display = document.getElementById(prefix + 'WardDisplay');
+  if (override) {
+    if (!confirm(`Override auto ward with "${override}"? This will be logged.`)) {
+      document.getElementById(prefix + 'WardOverride').value = '';
+      updateWardEntitlement(prefix);
+      return;
+    }
+    display.textContent = override + ' (MANUAL)';
+    display.className = display.className.replace(/text-\w+-\d+/g, '') + ' text-orange-700';
+    logAudit('WARD_OVERRIDE', `Manual ward override to ${override}`);
+  } else {
+    updateWardEntitlement(prefix);
+  }
+  if (prefix === 'audit' && STATE.currentAudit.entries.length > 0) recalcAllEntries();
+}
+function getActiveWard(prefix = 'audit') {
+  const override = document.getElementById(prefix + 'WardOverride').value;
+  if (override) return override;
+  const bp = document.getElementById(prefix + 'BasicPay').value;
+  return computeWard(bp) || 'GENERAL WARD';
+}
+
+// ---------- DASHBOARD ----------
+function refreshDashboard() {
+  const myBills = STATE.currentUser.role === 'admin' ? STATE.bills : STATE.bills.filter(b => b.auditedBy === STATE.currentUser.username);
+  const total = myBills.length;
+  const payable = myBills.reduce((s, b) => s + (b.totalPayable || 0), 0);
+  const deduction = myBills.reduce((s, b) => s + (b.totalDeduction || 0), 0);
+  document.getElementById('statTotalBills').textContent = total;
+  document.getElementById('statTotalPayable').textContent = inr(payable);
+  document.getElementById('statTotalDeduction').textContent = inr(deduction);
+  document.getElementById('statMasterRecords').textContent = STATE.cghsMaster.length.toLocaleString('en-IN');
+  
+  const tbody = document.getElementById('recentBillsBody');
+  if (myBills.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No bills audited yet.</td></tr>';
+  } else {
+    tbody.innerHTML = myBills.slice(-10).reverse().map(b => `
+      <tr class="hover:bg-slate-50">
+        <td class="px-4 py-3 font-mono text-xs">${b.billRef}</td>
+        <td class="px-4 py-3">${b.empName}</td>
+        <td class="px-4 py-3">${b.hospital}</td>
+        <td class="px-4 py-3 text-right">${inr(b.totalBilled)}</td>
+        <td class="px-4 py-3 text-right text-green-700 font-semibold">${inr(b.totalPayable)}</td>
+        <td class="px-4 py-3 text-right text-orange-700">${inr(b.totalDeduction)}</td>
+        <td class="px-4 py-3 text-center"><span class="badge ${b.status === 'Finalized' ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}">${b.status}</span></td>
+        <td class="px-4 py-3 text-center">
+          <button onclick="loadBillForEdit('${b.id}')" class="text-blue-600 hover:underline text-xs mr-2"><i class="fas fa-edit"></i></button>
+        </td>
+      </tr>
+    `).join('');
+  }
+}
+
+// ---------- RATE MASTER ----------
+function renderRateMaster() {
+  const code = (document.getElementById('rmSearchCode')?.value || '').toLowerCase();
+  const proc = (document.getElementById('rmSearchProc')?.value || '').toLowerCase();
+  const spec = (document.getElementById('rmSearchSpec')?.value || '').toLowerCase();
+  const tier = document.getElementById('rmFilterTier')?.value || '';
+  const ward = document.getElementById('rmFilterWard')?.value || '';
+  
+  let filtered = STATE.cghsMaster.filter(r => {
+    if (code && !String(r.cghs_code || '').toLowerCase().includes(code)) return false;
+    if (proc && !String(r.procedure_name || '').toLowerCase().includes(proc)) return false;
+    if (spec && !String(r.speciality_classification || '').toLowerCase().includes(spec)) return false;
+    if (tier && r.tier !== tier) return false;
+    if (ward && r.ward !== ward) return false;
+    return true;
+  });
+  
+  const display = filtered.slice(0, 500);
+  document.getElementById('rmCount').textContent = display.length;
+  document.getElementById('rmTotal').textContent = STATE.cghsMaster.length;
+  
+  const tbody = document.getElementById('rateMasterBody');
+  if (STATE.cghsMaster.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No CGHS master data loaded. Admin: Go to "Import Master"</td></tr>';
+    return;
+  }
+  if (display.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">No records match</td></tr>';
+    return;
+  }
+  tbody.innerHTML = display.map(r => `
+    <tr class="hover:bg-slate-50">
+      <td class="px-3 py-2 text-xs">${r.sno || ''}</td>
+      <td class="px-3 py-2 text-sm">${r.procedure_name || ''}</td>
+      <td class="px-3 py-2 text-xs">${r.speciality_classification || ''}</td>
+      <td class="px-3 py-2 text-xs"><span class="badge bg-blue-100 text-blue-700">${r.tier || ''}</span></td>
+      <td class="px-3 py-2 text-xs">${r.facility || ''}</td>
+      <td class="px-3 py-2 text-xs">${r.ward || ''}</td>
+      <td class="px-3 py-2 text-xs font-mono">${r.cghs_code || ''}</td>
+      <td class="px-3 py-2 text-right font-semibold text-green-700">${formatRate(r.rate)}</td>
+    </tr>
+  `).join('');
+}
+function formatRate(r) {
+  if (r === null || r === undefined || r === '') return '—';
+  if (typeof r === 'string' && isNaN(parseFloat(r))) return `<span class="text-orange-600">${r}</span>`;
+  return inr(parseFloat(r));
+}
+function updateMasterStats() {
+  const m = STATE.cghsMaster;
+  document.getElementById('dbTotalRecords').textContent = m.length.toLocaleString('en-IN');
+  document.getElementById('dbGeneralWard').textContent = m.filter(r => r.ward === 'GENERAL WARD').length.toLocaleString('en-IN');
+  document.getElementById('dbSemiWard').textContent = m.filter(r => r.ward === 'SEMI PRIVATE WARD').length.toLocaleString('en-IN');
+  document.getElementById('dbPrivateWard').textContent = m.filter(r => r.ward === 'PRIVATE WARD').length.toLocaleString('en-IN');
+  const last = STATE.importHistory[0];
+  document.getElementById('dbLastImport').textContent = last ? new Date(last.date).toLocaleString('en-IN') : 'Never';
+}
+
+// ---------- MASTER IMPORT ----------
+function handleMasterUpload(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  
+  document.getElementById('importProgress').classList.remove('hidden');
+  document.getElementById('importStatus').textContent = 'Reading file...';
+  document.getElementById('importProgressBar').style.width = '20%';
+  
+  const reader = new FileReader();
+  reader.onload = (evt) => {
+    try {
+      const data = new Uint8Array(evt.target.result);
+      const wb = XLSX.read(data, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(ws, { defval: '', raw: false });
+      
+      document.getElementById('importProgressBar').style.width = '50%';
+      document.getElementById('importStatus').textContent = `Processing ${rows.length} rows...`;
+      
+      const fieldMap = {
+        'sno': ['sno', 'sno.', 'sr', 'sr.', 'srno', 'serial'],
+        'procedure_name': ['procedure name', 'procedure', 'treatment', 'name'],
+        'speciality_classification': ['speciality classification', 'speciality', 'specialty'],
+        'tier': ['tier'],
+        'facility': ['facility'],
+        'ward': ['ward'],
+        'cghs_code': ['cghs code no', 'cghs code', 'code', 'code no'],
+        'rate': ['rate (₹)', 'rate', 'amount']
+      };
+      
+      let colMap = {};
+      const sampleRow = rows[0] || {};
+      Object.keys(sampleRow).forEach(col => {
+        const lc = col.toLowerCase().trim();
+        for (const [field, aliases] of Object.entries(fieldMap)) {
+          if (aliases.some(a => lc.includes(a))) { colMap[field] = col; break; }
+        }
+      });
+      
+      const imported = [];
+      const seen = new Set();
+      let skippedHeaders = 0;
+      
+      rows.forEach(row => {
+        const rec = {
+          sno: String(row[colMap.sno] || '').trim(),
+          procedure_name: String(row[colMap.procedure_name] || '').trim(),
+          speciality_classification: String(row[colMap.speciality_classification] || '').trim(),
+          tier: String(row[colMap.tier] || '').trim().toUpperCase(),
+          facility: String(row[colMap.facility] || '').trim().toUpperCase(),
+          ward: String(row[colMap.ward] || '').trim().toUpperCase(),
+          cghs_code: String(row[colMap.cghs_code] || '').trim(),
+          rate: row[colMap.rate]
+        };
+        
+        if (!rec.procedure_name || rec.procedure_name.toLowerCase() === 'procedure name' || 
+            rec.sno.toLowerCase() === 'sno.' || rec.sno.toLowerCase() === 'sno') {
+          skippedHeaders++; return;
+        }
+        if (!rec.cghs_code && !rec.procedure_name) return;
+        
+        let rateVal = rec.rate;
+        if (typeof rateVal === 'string') {
+          rateVal = rateVal.trim();
+          if (rateVal.toLowerCase().includes('unlisted')) rateVal = 'Unlisted';
+          else {
+            const num = parseFloat(rateVal.replace(/[^0-9.]/g, ''));
+            rateVal = isNaN(num) ? rateVal : num;
+          }
+        } else {
+          rateVal = parseFloat(rateVal);
+          if (isNaN(rateVal)) rateVal = null;
+        }
+        rec.rate = rateVal;
+        
+        const key = `${rec.cghs_code}|${rec.tier}|${rec.facility}|${rec.ward}|${rec.procedure_name}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        
+        imported.push({
+          ...rec,
+          id: crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random(),
+          source_file: file.name,
+          import_date: new Date().toISOString()
+        });
+      });
+      
+      STATE.cghsMaster = imported;
+      STATE.importHistory.unshift({
+        date: new Date().toISOString(),
+        fileName: file.name,
+        records: imported.length,
+        user: STATE.currentUser?.username || 'system',
+        status: 'Success'
+      });
+      
+      saveState();
+      
+      document.getElementById('importProgressBar').style.width = '100%';
+      document.getElementById('importStatus').innerHTML = `<strong class="text-green-700">✓ ${imported.length.toLocaleString('en-IN')} valid records imported successfully</strong><br><span class="text-xs text-slate-500">Skipped ${skippedHeaders} header rows.</span>`;
+      
+      logAudit('MASTER_IMPORT', `Imported ${imported.length} records from ${file.name}`);
+      showToast(`${imported.length.toLocaleString('en-IN')} CGHS rates imported!`, 'success');
+      
+      updateMasterStats();
+      renderImportHistory();
+      refreshDashboard();
+      
+    } catch (err) {
+      console.error(err);
+      document.getElementById('importStatus').innerHTML = `<span class="text-red-600">Error: ${err.message}</span>`;
+      showToast('Import failed: ' + err.message, 'error');
+    }
+  };
+  reader.readAsArrayBuffer(file);
+  e.target.value = '';
+}
+function renderImportHistory() {
+  const tbody = document.getElementById('importHistoryBody');
+  if (!tbody) return;
+  if (STATE.importHistory.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="px-4 py-6 text-center text-slate-400">No imports yet</td></tr>';
+    return;
+  }
+  tbody.innerHTML = STATE.importHistory.map(h => `
+    <tr class="hover:bg-slate-50">
+      <td class="px-4 py-2 text-xs">${new Date(h.date).toLocaleString('en-IN')}</td>
+      <td class="px-4 py-2 text-sm">${h.fileName}</td>
+      <td class="px-4 py-2 text-right font-semibold">${h.records.toLocaleString('en-IN')}</td>
+      <td class="px-4 py-2 text-xs">${h.user}</td>
+      <td class="px-4 py-2 text-center"><span class="badge bg-green-100 text-green-700">${h.status}</span></td>
+    </tr>
+  `).join('');
+}
+function exportMasterDB() {
+  if (STATE.cghsMaster.length === 0) { showToast('No master data', 'warning'); return; }
+  const ws = XLSX.utils.json_to_sheet(STATE.cghsMaster.map(r => ({
+    SNo: r.sno, 'Procedure Name': r.procedure_name, 'Speciality': r.speciality_classification,
+    Tier: r.tier, Facility: r.facility, Ward: r.ward, 'CGHS Code': r.cghs_code, Rate: r.rate
+  })));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'CGHS Master');
+  XLSX.writeFile(wb, `CGHS_Master_Backup_${new Date().toISOString().slice(0,10)}.xlsx`);
+  showToast('Master DB exported', 'success');
+  logAudit('MASTER_EXPORT', 'Downloaded master DB backup');
+}
+function clearMasterDB() {
+  if (!confirm('Clear all CGHS master data?')) return;
+  STATE.cghsMaster = [];
+  saveState();
+  updateMasterStats();
+  renderRateMaster();
+  refreshDashboard();
+  showToast('Master DB cleared', 'info');
+  logAudit('MASTER_CLEAR', 'Cleared CGHS master database');
+}
+
+// ---------- BILL UPLOAD & EXTRACTION ----------
+function handleBillUpload(e) {
+  const files = Array.from(e.target.files);
+  files.forEach(f => {
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      STATE.currentAudit.files.push({ name: f.name, type: f.type, data: evt.target.result });
+      renderUploadedFiles();
+      document.getElementById('processBillBtn').disabled = false;
+    };
+    if (f.type.startsWith('image/')) reader.readAsDataURL(f);
+    else reader.readAsArrayBuffer(f);
+  });
+  e.target.value = '';
+}
+function renderUploadedFiles() {
+  const list = document.getElementById('uploadedFilesList');
+  if (STATE.currentAudit.files.length === 0) { list.innerHTML = ''; return; }
+  list.innerHTML = STATE.currentAudit.files.map((f, i) => `
+    <div class="flex items-center gap-2 p-2 bg-slate-50 rounded-lg">
+      <i class="fas ${f.type.startsWith('image') ? 'fa-image text-blue-500' : 'fa-file-pdf text-red-500'}"></i>
+      <div class="flex-1 text-xs truncate">${f.name}</div>
+      <button onclick="removeUploadedFile(${i})" class="text-red-500 hover:text-red-700"><i class="fas fa-times"></i></button>
+    </div>
+  `).join('');
+}
+function removeUploadedFile(i) {
+  STATE.currentAudit.files.splice(i, 1);
+  renderUploadedFiles();
+  if (STATE.currentAudit.files.length === 0) document.getElementById('processBillBtn').disabled = true;
+}
+
+['dropZone', 'masterDropZone'].forEach(id => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('dragover', e => { e.preventDefault(); el.classList.add('drag-over'); });
+  el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
+  el.addEventListener('drop', e => {
+    e.preventDefault(); el.classList.remove('drag-over');
+    const input = el.querySelector('input[type=file]');
+    if (input) {
+      const dt = new DataTransfer();
+      Array.from(e.dataTransfer.files).forEach(f => dt.items.add(f));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change'));
+    }
+  });
+});
+
+async function processBill() {
+  if (STATE.currentAudit.files.length === 0) { showToast('Upload a bill first', 'warning'); return; }
+  
+  const btn = document.getElementById('processBillBtn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner inline-block w-4 h-4 mr-2"></span>Extracting...';
+  
+  try {
+    let entries = [];
+    
+    if (STATE.config.openaiKey && STATE.config.openaiKey.startsWith('sk-')) {
+      try {
+        entries = await extractWithOpenAI();
+      } catch (err) {
+        console.warn('OpenAI extraction failed:', err);
+        showToast('AI failed, using demo data: ' + err.message, 'warning');
+        entries = generateDemoEntries();
+      }
+    } else {
+      await new Promise(r => setTimeout(r, 1500));
+      entries = generateDemoEntries();
+      showToast('Demo mode: Configure OpenAI key for real extraction.', 'info');
+    }
+    
+    STATE.currentAudit.entries = entries;
+    matchCghsCodesForAll();
+    recalcAllEntries();
+    renderAuditTable();
+    logAudit('BILL_EXTRACT', `Extracted ${entries.length} entries`);
+    
+  } catch (err) {
+    showToast('Extraction failed: ' + err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = '<i class="fas fa-magic mr-1"></i> Extract & Match with AI';
+  }
+}
+
+async function extractWithOpenAI() {
+  const file = STATE.currentAudit.files[0];
+  let content;
+  if (file.type.startsWith('image/')) {
+    content = [{ type: 'image_url', image_url: { url: file.data } }];
+  } else {
+    const b64 = btoa(String.fromCharCode(...new Uint8Array(file.data)));
+    content = [{ type: 'image_url', image_url: { url: `data:application/pdf;base64,${b64}` } }];
+  }
+  
+  const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${STATE.config.openaiKey}` },
+    body: JSON.stringify({
+      model: STATE.config.openaiModel,
+      messages: [
+        { role: 'system', content: 'Extract every line item from the medical bill as JSON array. Each: {srNo, date, treatment, qty, unitRate, amount, discount, netAmount}. Return ONLY JSON array.' },
+        { role: 'user', content: content }
+      ],
+      max_tokens: 4000
+    })
+  });
+  
+  if (!resp.ok) throw new Error('API error: ' + resp.status);
+  const data = await resp.json();
+  const text = data.choices[0].message.content;
+  const jsonMatch = text.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) throw new Error('Could not parse AI response');
+  const parsed = JSON.parse(jsonMatch[0]);
+  return parsed.map((it, i) => ({
+    srNo: it.srNo || (i + 1), date: it.date || '', treatment: it.treatment || '',
+    qty: Number(it.qty) || 1, billedRate: Number(it.unitRate) || 0,
+    billedAmount: Number(it.netAmount || it.amount) || 0, discount: Number(it.discount) || 0,
+    cghsCode: '', cghsName: '', cghsRate: null, confidence: '', status: 'Pending', remarks: 'AI extracted'
+  }));
+}
+
+function generateDemoEntries() {
+  const demo = [
+    { treatment: 'Consultation - Medicine', qty: 1, billedAmount: 800 },
+    { treatment: 'Complete Blood Count (CBC)', qty: 1, billedAmount: 450 },
+    { treatment: 'Blood Sugar Fasting', qty: 1, billedAmount: 180 },
+    { treatment: 'Liver Function Test', qty: 1, billedAmount: 950 },
+    { treatment: 'Kidney Function Test', qty: 1, billedAmount: 850 },
+    { treatment: 'X-Ray Chest PA View', qty: 1, billedAmount: 650 },
+    { treatment: 'ECG', qty: 1, billedAmount: 350 },
+    { treatment: 'Paracetamol 500mg Tablet', qty: 20, billedAmount: 120 },
+    { treatment: 'Amoxicillin 500mg Capsule', qty: 15, billedAmount: 225 },
+    { treatment: 'Pantoprazole 40mg Tablet', qty: 10, billedAmount: 180 },
+    { treatment: 'IV Normal Saline 500ml', qty: 3, billedAmount: 240 },
+    { treatment: 'Injection Vomikind 4mg', qty: 2, billedAmount: 280 },
+    { treatment: 'Dressing - Minor', qty: 2, billedAmount: 400 },
+    { treatment: 'Nursing Charges - General', qty: 1, billedAmount: 1500 },
+    { treatment: 'Bed Charges - General Ward', qty: 3, billedAmount: 4500 },
+    { treatment: 'Oxygen Administration', qty: 2, billedAmount: 600 },
+    { treatment: 'Nebulization', qty: 3, billedAmount: 450 },
+    { treatment: 'Ultrasound Whole Abdomen', qty: 1, billedAmount: 1800 },
+    { treatment: 'Thyroid Profile (T3 T4 TSH)', qty: 1, billedAmount: 750 },
+    { treatment: 'Urine Routine & Microscopy', qty: 1, billedAmount: 250 }
+  ];
+  return demo.map((d, i) => ({
+    srNo: i + 1, date: new Date().toISOString().slice(0, 10), treatment: d.treatment,
+    qty: d.qty, billedRate: d.billedAmount / d.qty, billedAmount: d.billedAmount, discount: 0,
+    cghsCode: '', cghsName: '', cghsRate: null, confidence: '', status: 'Pending', remarks: 'Demo entry'
+  }));
+}
+
+// ---------- CGHS CODE MATCHING ----------
+function matchCghsCodesForAll() {
+  const ward = getActiveWard();
+  const tier = document.getElementById('auditTier').value;
+  const facility = document.getElementById('auditFacility').value;
+  
+  STATE.currentAudit.entries.forEach(entry => {
+    const match = findBestCghsMatch(entry.treatment, tier, facility, ward);
+    if (match) {
+      entry.cghsCode = match.cghs_code;
+      entry.cghsName = match.procedure_name;
+      entry.cghsRate = match.rate;
+      entry.speciality = match.speciality_classification;
+      entry.confidence = 'High';
+      entry.status = 'Matched';
+      entry.remarks = `Matched: ${match.procedure_name}`;
+    } else {
+      entry.cghsCode = ''; entry.cghsName = ''; entry.cghsRate = null;
+      entry.confidence = 'None'; entry.status = 'Not Found';
+      entry.remarks = 'CGHS CODE NOT FOUND - Manual verification required';
+    }
+  });
+}
+
+function findBestCghsMatch(treatment, tier, facility, ward) {
+  if (!treatment) return null;
+  const t = treatment.toLowerCase().trim();
+  const tierAvailable = STATE.cghsMaster.some(r => r.tier === tier);
+  const facilityAvailable = STATE.cghsMaster.some(r => r.facility === facility);
+  if (!tierAvailable || !facilityAvailable) return null;
+  
+  let matches = STATE.cghsMaster.filter(r => 
+    r.tier === tier && r.facility === facility && r.ward === ward &&
+    r.procedure_name.toLowerCase().trim() === t
+  );
+  if (matches.length > 0) return matches[0];
+  
+  matches = STATE.cghsMaster.filter(r => 
+    r.tier === tier && r.facility === facility && r.ward === ward &&
+    (r.procedure_name.toLowerCase().includes(t) || t.includes(r.procedure_name.toLowerCase()))
+  );
+  if (matches.length > 0) return matches[0];
+  
+  const keywords = t.split(/\s+/).filter(w => w.length > 3);
+  if (keywords.length > 0) {
+    const scored = STATE.cghsMaster
+      .filter(r => r.tier === tier && r.facility === facility && r.ward === ward)
+      .map(r => {
+        const pname = r.procedure_name.toLowerCase();
+        const score = keywords.filter(k => pname.includes(k)).length;
+        return { r, score };
+      })
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+    if (scored.length > 0 && scored[0].score >= 2) return scored[0].r;
+  }
+  return null;
+}
+
+// ---------- AUDIT TABLE ----------
+function renderAuditTable() {
+  const tbody = document.getElementById('auditTableBody');
+  const entries = STATE.currentAudit.entries;
+  document.getElementById('entryCount').textContent = `(${entries.length} items)`;
+  
+  if (entries.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="13" class="px-4 py-12 text-center text-slate-400"><i class="fas fa-file-medical text-4xl mb-3 block opacity-50"></i>Upload a medical bill to begin audit</td></tr>';
+    updateAuditSummary();
+    return;
+  }
+  
+  tbody.innerHTML = entries.map((e, i) => {
+    const ceiling = calcCeiling(e);
+    const payable = calcPayable(e, ceiling);
+    const deduction = calcDeduction(e, ceiling);
+    const statusClass = {
+      'Matched': 'bg-green-100 text-green-700',
+      'Not Found': 'bg-red-100 text-red-700',
+      'Pending': 'bg-amber-100 text-amber-700',
+      'Unlisted': 'bg-orange-100 text-orange-700'
+    }[e.status] || 'bg-slate-100 text-slate-700';
+    
+    return `
+      <tr class="hover:bg-slate-50">
+        <td class="px-2 py-1">${i + 1}</td>
+        <td class="px-2 py-1"><input type="text" value="${e.date}" onchange="updateEntry(${i},'date',this.value)" class="w-24 px-1 py-0.5 border border-transparent hover:border-slate-300 rounded text-xs"/></td>
+        <td class="px-2 py-1"><div class="truncate max-w-[200px]" title="${e.treatment}">${e.treatment}</div></td>
+        <td class="px-2 py-1"><input type="text" value="${e.cghsName || ''}" onchange="updateEntry(${i},'cghsName',this.value)" class="w-full px-1 py-0.5 border border-transparent hover:border-slate-300 rounded text-xs"/></td>
+        <td class="px-2 py-1"><input type="number" value="${e.qty}" onchange="updateEntryNum(${i},'qty',this.value)" class="w-12 px-1 py-0.5 border border-transparent hover:border-slate-300 rounded text-xs text-center"/></td>
+        <td class="px-2 py-1 text-right">${inr(e.billedAmount)}</td>
+        <td class="px-2 py-1">
+          <div class="flex items-center gap-1">
+            <input type="text" value="${e.cghsCode || ''}" onchange="updateEntry(${i},'cghsCode',this.value)" class="w-20 px-1 py-0.5 border border-transparent hover:border-slate-300 rounded text-xs font-mono"/>
+            <button onclick="openCghsSelector(${i})" class="text-blue-600 hover:text-blue-800" title="Search"><i class="fas fa-search text-xs"></i></button>
+          </div>
+        </td>
+        <td class="px-2 py-1 text-right">${e.cghsRate !== null ? (typeof e.cghsRate === 'number' ? inr(e.cghsRate) : `<span class="text-orange-600 text-xs">${e.cghsRate}</span>`) : '—'}</td>
+        <td class="px-2 py-1 text-right text-blue-700">${ceiling !== null ? inr(ceiling) : '—'}</td>
+        <td class="px-2 py-1 text-right text-orange-700">${deduction > 0 ? inr(deduction) : '—'}</td>
+        <td class="px-2 py-1 text-right text-green-700 font-semibold">${payable !== null ? inr(payable) : '—'}</td>
+        <td class="px-2 py-1 text-center"><span class="badge ${statusClass}">${e.status}</span></td>
+        <td class="px-2 py-1 text-center">
+          <button onclick="deleteEntry(${i})" class="text-red-500 hover:text-red-700" title="Delete"><i class="fas fa-trash text-xs"></i></button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+  
+  updateAuditSummary();
+}
+
+function calcCeiling(e) {
+  if (e.cghsRate === null || e.cghsRate === undefined) return null;
+  if (typeof e.cghsRate === 'string') return null;
+  const r = parseFloat(e.cghsRate);
+  if (isNaN(r)) return null;
+  return Math.ceil(r * (Number(e.qty) || 1));
+}
+function calcPayable(e, ceiling) {
+  if (ceiling === null) return null;
+  return Math.min(e.billedAmount, ceiling);
+}
+function calcDeduction(e, ceiling) {
+  if (ceiling === null) return 0;
+  return Math.max(0, e.billedAmount - ceiling);
+}
+
+function updateEntry(i, field, val) {
+  STATE.currentAudit.entries[i][field] = val;
+  if (field === 'cghsCode') {
+    const ward = getActiveWard();
+    const tier = document.getElementById('auditTier').value;
+    const facility = document.getElementById('auditFacility').value;
+    const match = STATE.cghsMaster.find(r => r.cghs_code === val && r.tier === tier && r.facility === facility && r.ward === ward);
+    if (match) {
+      STATE.currentAudit.entries[i].cghsName = match.procedure_name;
+      STATE.currentAudit.entries[i].cghsRate = match.rate;
+      STATE.currentAudit.entries[i].status = 'Matched';
+    }
+  }
+  renderAuditTable();
+}
+function updateEntryNum(i, field, val) {
+  STATE.currentAudit.entries[i][field] = parseFloat(val) || 0;
+  renderAuditTable();
+}
+function deleteEntry(i) {
+  if (!confirm('Delete this entry?')) return;
+  STATE.currentAudit.entries.splice(i, 1);
+  renderAuditTable();
+}
+function addManualEntry() {
+  STATE.currentAudit.entries.push({
+    srNo: STATE.currentAudit.entries.length + 1, date: new Date().toISOString().slice(0, 10),
+    treatment: 'Manual Entry', qty: 1, billedRate: 0, billedAmount: 0, discount: 0,
+    cghsCode: '', cghsName: '', cghsRate: null, confidence: '', status: 'Pending', remarks: 'Manually added'
+  });
+  renderAuditTable();
+}
+function recalcAllEntries() {
+  matchCghsCodesForAll();
+  renderAuditTable();
+}
+
+function updateAuditSummary() {
+  const entries = STATE.currentAudit.entries;
+  let billed = 0, ceiling = 0, deduction = 0, payable = 0;
+  entries.forEach(e => {
+    billed += Number(e.billedAmount) || 0;
+    const c = calcCeiling(e);
+    const p = calcPayable(e, c);
+    const d = calcDeduction(e, c);
+    if (c !== null) ceiling += c;
+    if (p !== null) payable += p;
+    deduction += d;
+  });
+  document.getElementById('sumBilled').textContent = inr(billed);
+  document.getElementById('sumCeiling').textContent = inr(ceiling);
+  document.getElementById('sumDeduction').textContent = inr(deduction);
+  document.getElementById('sumPayable').textContent = inr(payable);
+  document.getElementById('footBilled').textContent = inr(billed);
+  document.getElementById('footCeiling').textContent = inr(ceiling);
+  document.getElementById('footDeduct').textContent = inr(deduction);
+  document.getElementById('footPayable').textContent = inr(payable);
+}
+
+// ---------- CGHS CODE SELECTOR ----------
+function openCghsSelector(idx) {
+  STATE.selectedEntryIdx = idx;
+  document.getElementById('cghsCodeSearch').value = STATE.currentAudit.entries[idx].treatment;
+  openModal('cghsCodeModal');
+  searchCghsCodes();
+}
+function searchCghsCodes() {
+  const q = document.getElementById('cghsCodeSearch').value.toLowerCase();
+  const ward = getActiveWard();
+  const tier = document.getElementById('auditTier').value;
+  const facility = document.getElementById('auditFacility').value;
+  
+  let results = STATE.cghsMaster.filter(r => 
+    r.tier === tier && r.facility === facility && r.ward === ward &&
+    (r.procedure_name.toLowerCase().includes(q) || r.cghs_code.toLowerCase().includes(q))
+  ).slice(0, 100);
+  
+  const tbody = document.getElementById('cghsCodeResults');
+  if (results.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="px-4 py-6 text-center text-slate-400">No matches</td></tr>';
+    return;
+  }
+  tbody.innerHTML = results.map(r => `
+    <tr class="hover:bg-slate-50 cursor-pointer" onclick='selectCghsCode(${JSON.stringify(r).replace(/'/g, "&apos;")})'>
+      <td class="px-2 py-2 font-mono text-xs">${r.cghs_code}</td>
+      <td class="px-2 py-2 text-xs">${r.procedure_name}</td>
+      <td class="px-2 py-2 text-xs">${r.speciality_classification || ''}</td>
+      <td class="px-2 py-2 text-xs">${r.ward}</td>
+      <td class="px-2 py-2 text-right font-semibold text-green-700">${formatRate(r.rate)}</td>
+      <td class="px-2 py-2 text-center"><button class="text-blue-600 hover:underline text-xs">Select</button></td>
+    </tr>
+  `).join('');
+}
+function selectCghsCode(r) {
+  const i = STATE.selectedEntryIdx;
+  STATE.currentAudit.entries[i].cghsCode = r.cghs_code;
+  STATE.currentAudit.entries[i].cghsName = r.procedure_name;
+  STATE.currentAudit.entries[i].cghsRate = r.rate;
+  STATE.currentAudit.entries[i].status = 'Matched';
+  STATE.currentAudit.entries[i].confidence = 'Manual Select';
+  closeModal('cghsCodeModal');
+  renderAuditTable();
+  logAudit('CGHS_MANUAL_MATCH', `Entry ${i+1}: ${r.cghs_code}`);
+}
+
+// ---------- SAVE BILL ----------
+function saveBill() {
+  if (STATE.currentAudit.entries.length === 0) { showToast('No entries to save', 'warning'); return; }
+  
+  const empName = document.getElementById('auditEmpName').value || 'Unknown';
+  const cisfNo = document.getElementById('auditCisfNo').value || '';
+  const hospital = document.getElementById('auditHospital').value || 'Unknown';
+  const city = document.getElementById('auditCity').value || '';
+  const basicPay = document.getElementById('auditBasicPay').value || 0;
+  const ward = getActiveWard();
+  const tier = document.getElementById('auditTier').value;
+  const facility = document.getElementById('auditFacility').value;
+  const cityClass = document.getElementById('auditCityClass').value;
+  
+  let totalBilled = 0, totalPayable = 0, totalDeduction = 0;
+  STATE.currentAudit.entries.forEach(e => {
+    totalBilled += Number(e.billedAmount) || 0;
+    const c = calcCeiling(e);
+    const p = calcPayable(e, c);
+    const d = calcDeduction(e, c);
+    if (p !== null) totalPayable += p;
+    totalDeduction += d;
+  });
+  
+  const billRef = document.getElementById('auditBillRef').value || ('BILL-' + Date.now());
+  
+  const bill = {
+    id: 'bill-' + Date.now(),
+    billRef, empName, cisfNo, hospital, city, cityClass, tier, facility, ward, basicPay,
+    entries: JSON.parse(JSON.stringify(STATE.currentAudit.entries)),
+    totalBilled, totalPayable, totalDeduction,
+    status: 'Finalized',
+    auditDate: new Date().toISOString(),
+    auditedBy: STATE.currentUser.username
+  };
+  
+  const existingIdx = STATE.bills.findIndex(b => b.billRef === billRef);
+  if (existingIdx >= 0) {
+    STATE.bills[existingIdx] = bill;
+    showToast('Bill updated', 'success');
+  } else {
+    STATE.bills.push(bill);
+    showToast('Bill saved', 'success');
+  }
+  
+  saveState();
+  logAudit('BILL_SAVE', `Saved bill ${billRef}: ${inr(totalPayable)} admissible`);
+  refreshDashboard();
+  renderBillHistory();
+  renderAllBills();
+  
+  STATE.currentAudit.entries = [];
+  STATE.currentAudit.files = [];
+  renderUploadedFiles();
+  renderAuditTable();
+  document.getElementById('processBillBtn').disabled = true;
+  ['auditEmpName', 'auditCisfNo', 'auditBillRef', 'auditBasicPay', 'auditHospital', 'auditCity'].forEach(id => document.getElementById(id).value = '');
+}
+
+function loadBillForEdit(id) {
+  const bill = STATE.bills.find(b => b.id === id);
+  if (!bill) return;
+  // Users can only edit their own bills (unless admin)
+  if (STATE.currentUser.role !== 'admin' && bill.auditedBy !== STATE.currentUser.username) {
+    showToast('Access denied', 'error');
+    return;
+  }
+  document.getElementById('auditEmpName').value = bill.empName;
+  document.getElementById('auditCisfNo').value = bill.cisfNo;
+  document.getElementById('auditBillRef').value = bill.billRef;
+  document.getElementById('auditBasicPay').value = bill.basicPay;
+  document.getElementById('auditHospital').value = bill.hospital;
+  document.getElementById('auditCity').value = bill.city;
+  document.getElementById('auditCityClass').value = bill.cityClass;
+  document.getElementById('auditTier').value = bill.tier;
+  document.getElementById('auditFacility').value = bill.facility;
+  STATE.currentAudit.entries = JSON.parse(JSON.stringify(bill.entries));
+  updateWardEntitlement('audit');
+  renderAuditTable();
+  showPage('newAudit');
+  showToast('Bill loaded for editing', 'info');
+}
+
+function deleteBill(id) {
+  if (!confirm('Delete this bill permanently?')) return;
+  const bill = STATE.bills.find(b => b.id === id);
+  if (STATE.currentUser.role !== 'admin' && bill?.auditedBy !== STATE.currentUser.username) {
+    showToast('Access denied', 'error');
+    return;
+  }
+  STATE.bills = STATE.bills.filter(b => b.id !== id);
+  saveState();
+  logAudit('BILL_DELETE', `Deleted bill ${bill?.billRef}`);
+  refreshDashboard();
+  renderBillHistory();
+  renderAllBills();
+  showToast('Bill deleted', 'info');
+}
+
+// ---------- BILL HISTORY (User's own) ----------
+function renderBillHistory() {
+  const search = (document.getElementById('historySearch')?.value || '').toLowerCase();
+  const from = document.getElementById('historyDateFrom')?.value;
+  const to = document.getElementById('historyDateTo')?.value;
+  
+  let filtered = STATE.bills.filter(b => {
+    if (STATE.currentUser.role !== 'admin' && b.auditedBy !== STATE.currentUser.username) return false;
+    if (search && !(`${b.empName} ${b.cisfNo} ${b.hospital} ${b.billRef}`.toLowerCase().includes(search))) return false;
+    if (from && b.auditDate.slice(0, 10) < from) return false;
+    if (to && b.auditDate.slice(0, 10) > to) return false;
+    return true;
+  });
+  
+  const tbody = document.getElementById('billHistoryBody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="9" class="px-4 py-8 text-center text-slate-400">No bills found</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.slice().reverse().map(b => `
+    <tr class="hover:bg-slate-50">
+      <td class="px-4 py-3 text-xs">${new Date(b.auditDate).toLocaleDateString('en-IN')}</td>
+      <td class="px-4 py-3 font-mono text-xs">${b.billRef}</td>
+      <td class="px-4 py-3">${b.empName}</td>
+      <td class="px-4 py-3">${b.hospital}</td>
+      <td class="px-4 py-3 text-xs"><span class="badge bg-blue-100 text-blue-700">${b.ward}</span></td>
+      <td class="px-4 py-3 text-right">${inr(b.totalBilled)}</td>
+      <td class="px-4 py-3 text-right text-green-700 font-semibold">${inr(b.totalPayable)}</td>
+      <td class="px-4 py-3 text-right text-orange-700">${inr(b.totalDeduction)}</td>
+      <td class="px-4 py-3 text-center">
+        <button onclick="loadBillForEdit('${b.id}')" class="text-blue-600 hover:underline text-xs mr-2" title="Edit"><i class="fas fa-edit"></i></button>
+        <button onclick="exportSingleBillPDF('${b.id}')" class="text-green-600 hover:underline text-xs mr-2" title="PDF"><i class="fas fa-file-pdf"></i></button>
+        <button onclick="deleteBill('${b.id}')" class="text-red-600 hover:underline text-xs" title="Delete"><i class="fas fa-trash"></i></button>
+      </td>
+    </tr>
+  `).join('');
+}
+
+// ---------- ALL BILLS (Admin) ----------
+function renderAllBills() {
+  if (STATE.currentUser?.role !== 'admin') return;
+  const search = (document.getElementById('allBillsSearch')?.value || '').toLowerCase();
+  const user = (document.getElementById('allBillsUser')?.value || '').toLowerCase();
+  const from = document.getElementById('allBillsFrom')?.value;
+  const to = document.getElementById('allBillsTo')?.value;
+  
+  let filtered = STATE.bills.filter(b => {
+    if (search && !(`${b.empName} ${b.cisfNo} ${b.hospital} ${b.billRef}`.toLowerCase().includes(search))) return false;
+    if (user && !b.auditedBy.toLowerCase().includes(user)) return false;
+    if (from && b.auditDate.slice(0, 10) < from) return false;
+    if (to && b.auditDate.slice(0, 10) > to) return false;
+    return true;
+  });
+  
+  const tbody = document.getElementById('allBillsBody');
+  if (!tbody) return;
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="9" class="px-4 py-8 text-center text-slate-400">No bills found</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.slice().reverse().map(b => `
+    <tr class="hover:bg-slate-50">
+      <td class="px-4 py-3 text-xs">${new Date(b.auditDate).toLocaleDateString('en-IN')}</td>
+      <td class="px-4 py-3 font-mono text-xs">${b.billRef}</td>
+      <td class="px-4 py-3">${b.empName}</td>
+      <td class="px-4 py-3 text-xs font-mono">${b.auditedBy}</td>
+      <td class="px-4 py-3">${b.hospital}</td>
+      <td class="px-4 py-3 text-right">${inr(b.totalBilled)}</td>
+      <td class="px-4 py-3 text-right text-green-700 font-semibold">${inr(b.totalPayable)}</td>
+      <td class="px-4 py-3 text-right text-orange-700">${inr(b.totalDeduction)}</td>
+      <td class="px-4 py-3 text-center">
+        <button onclick="loadBillForEdit('${b.id}')" class="text-blue-600 hover:underline text-xs mr-2" title="View"><i class="fas fa-eye"></i></button>
+        <button onclick="exportSingleBillPDF('${b.id}')" class="text-green-600 hover:underline text-xs mr-2" title="PDF"><i class="fas fa-file-pdf"></i></button>
+        <button onclick="deleteBill('${b.id}')" class="text-red-600 hover:underline text-xs" title="Delete"><i class="fas fa-trash"></i></button>
+      </td>
+    </tr>
+  `).join('');
+}
+
+// ---------- EXPORT EXCEL ----------
+function exportExcel() {
+  if (STATE.currentAudit.entries.length === 0) { showToast('No data', 'warning'); return; }
+  
+  const sheet1 = STATE.currentAudit.entries.map((e, i) => {
+    const c = calcCeiling(e);
+    const p = calcPayable(e, c);
+    const d = calcDeduction(e, c);
+    return {
+      'Sr. No.': i + 1, 'Date': e.date, 'Nature of Treatment': e.treatment,
+      'Standardized CGHS Name': e.cghsName || '', 'Qty': e.qty, 'Billed Rate': e.billedRate,
+      'Billed Amount': e.billedAmount, 'CGHS Code': e.cghsCode || '',
+      'CGHS Rate': e.cghsRate !== null ? e.cghsRate : '', 'CGHS Ceiling': c !== null ? c : '',
+      'Deduction': d, 'Net Payable': p !== null ? p : '', 'Status': e.status, 'Remarks': e.remarks || ''
+    };
+  });
+  
+  const empName = document.getElementById('auditEmpName').value;
+  const hospital = document.getElementById('auditHospital').value;
+  const ward = getActiveWard();
+  let totalBilled = 0, totalCeiling = 0, totalDeduction = 0, totalPayable = 0;
+  STATE.currentAudit.entries.forEach(e => {
+    totalBilled += Number(e.billedAmount) || 0;
+    const c = calcCeiling(e);
+    const p = calcPayable(e, c);
+    const d = calcDeduction(e, c);
+    if (c !== null) totalCeiling += c;
+    if (p !== null) totalPayable += p;
+    totalDeduction += d;
+  });
+  const sheet2 = [
+    { Field: 'Employee Name', Value: empName },
+    { Field: 'Hospital', Value: hospital },
+    { Field: 'Ward Entitlement', Value: ward },
+    { Field: 'Total Entries', Value: STATE.currentAudit.entries.length },
+    { Field: 'Total Billed Amount', Value: totalBilled.toFixed(2) },
+    { Field: 'Total CGHS Ceiling', Value: totalCeiling.toFixed(2) },
+    { Field: 'Total Deduction', Value: totalDeduction.toFixed(2) },
+    { Field: 'Net Amount Payable', Value: totalPayable.toFixed(2) },
+    { Field: 'Audit Date', Value: new Date().toLocaleString('en-IN') },
+    { Field: 'Audited By', Value: STATE.currentUser?.username || '' }
+  ];
+  
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheet1), 'Audited Bill');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheet2), 'Audit Summary');
+  
+  const billRef = document.getElementById('auditBillRef').value || 'Bill';
+  XLSX.writeFile(wb, `CGHS_Audit_${billRef}_${new Date().toISOString().slice(0,10)}.xlsx`);
+  showToast('Excel exported', 'success');
+  logAudit('EXPORT_EXCEL', `Exported audit Excel for ${billRef}`);
+}
+
+// ---------- EXPORT PDF ----------
+function exportPDF() {
+  if (STATE.currentAudit.entries.length === 0) { showToast('No data', 'warning'); return; }
+  exportBillPDF(STATE.currentAudit.entries, {
+    empName: document.getElementById('auditEmpName').value,
+    cisfNo: document.getElementById('auditCisfNo').value,
+    hospital: document.getElementById('auditHospital').value,
+    ward: getActiveWard(),
+    billRef: document.getElementById('auditBillRef').value || 'Bill'
+  });
+}
+function exportSingleBillPDF(id) {
+  const bill = STATE.bills.find(b => b.id === id);
+  if (!bill) return;
+  exportBillPDF(bill.entries, bill);
+}
+function exportBillPDF(entries, meta) {
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF();
+  
+  doc.setFontSize(14);
+  doc.setFont('helvetica', 'bold');
+  doc.text('CISF CGHS MEDICAL BILL AUDIT REPORT', 105, 15, { align: 'center' });
+  doc.setFontSize(9);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Central Industrial Security Force • Medical Reimbursement Cell', 105, 21, { align: 'center' });
+  
+  doc.setFontSize(9);
+  let y = 30;
+  doc.text(`Bill Ref: ${meta.billRef}`, 14, y);
+  doc.text(`Date: ${new Date().toLocaleDateString('en-IN')}`, 140, y); y += 5;
+  doc.text(`Employee: ${meta.empName || 'N/A'}`, 14, y);
+  doc.text(`CISF No: ${meta.cisfNo || 'N/A'}`, 140, y); y += 5;
+  doc.text(`Hospital: ${meta.hospital || 'N/A'}`, 14, y);
+  doc.text(`Ward: ${meta.ward || 'N/A'}`, 140, y); y += 8;
+  
+  const rows = entries.map((e, i) => {
+    const c = calcCeiling(e);
+    const p = calcPayable(e, c);
+    const d = calcDeduction(e, c);
+    return [i + 1, e.date, (e.treatment || '').slice(0, 30), e.cghsCode || '-', e.qty,
+      e.billedAmount.toFixed(2), c !== null ? c.toFixed(2) : '-', d.toFixed(2), p !== null ? p.toFixed(2) : '-'];
+  });
+  
+  let totalBilled = 0, totalCeiling = 0, totalDed = 0, totalPay = 0;
+  entries.forEach(e => {
+    totalBilled += Number(e.billedAmount) || 0;
+    const c = calcCeiling(e);
+    const p = calcPayable(e, c);
+    const d = calcDeduction(e, c);
+    if (c !== null) totalCeiling += c;
+    if (p !== null) totalPay += p;
+    totalDed += d;
+  });
+  rows.push(['', '', '', 'TOTALS:', '', totalBilled.toFixed(2), totalCeiling.toFixed(2), totalDed.toFixed(2), totalPay.toFixed(2)]);
+  
+  doc.autoTable({
+    startY: y,
+    head: [['#', 'Date', 'Treatment', 'CGHS Code', 'Qty', 'Billed', 'Ceiling', 'Deduct', 'Payable']],
+    body: rows,
+    styles: { fontSize: 7, cellPadding: 1.5 },
+    headStyles: { fillColor: [30, 58, 138] },
+    didParseCell: function(data) {
+      if (data.row.index === rows.length - 1) data.cell.styles.fontStyle = 'bold';
+    }
+  });
+  
+  const finalY = doc.lastAutoTable.finalY + 10;
+  doc.setFontSize(8);
+  doc.text(`Audited By: ${STATE.currentUser?.username || ''}`, 14, finalY);
+  doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, 14, finalY + 5);
+  
+  doc.save(`CGHS_Audit_${meta.billRef}_${new Date().toISOString().slice(0,10)}.pdf`);
+  showToast('PDF exported', 'success');
+  logAudit('EXPORT_PDF', `Exported audit PDF for ${meta.billRef}`);
+}
+
+// ---------- USER MANAGEMENT ----------
+function renderUsers() {
+  const tbody = document.getElementById('usersTableBody');
+  if (!tbody) return;
+  tbody.innerHTML = STATE.users.map((u, i) => `
+    <tr class="hover:bg-slate-50">
+      <td class="px-4 py-3 font-mono text-sm">${u.username}</td>
+      <td class="px-4 py-3">${u.fullName}</td>
+      <td class="px-4 py-3 text-xs">${u.email || '-'}</td>
+      <td class="px-4 py-3"><span class="badge ${u.role === 'admin' ? 'bg-orange-100 text-orange-700' : 'bg-blue-100 text-blue-700'}">${u.role}</span></td>
+      <td class="px-4 py-3"><span class="badge ${u.status === 'active' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">${u.status}</span>
+        ${u.mustChangePassword ? '<span class="badge bg-amber-100 text-amber-700 ml-1">Must Change</span>' : ''}
+        ${u.lockedUntil && new Date(u.lockedUntil) > new Date() ? '<span class="badge bg-red-100 text-red-700 ml-1">Locked</span>' : ''}
+      </td>
+      <td class="px-4 py-3 text-xs">${u.lastLogin ? new Date(u.lastLogin).toLocaleString('en-IN') : 'Never'}</td>
+      <td class="px-4 py-3 text-center whitespace-nowrap">
+        <button onclick="openEditUserModal(${i})" class="text-blue-600 hover:underline text-xs mr-2" title="Edit"><i class="fas fa-edit"></i></button>
+        <button onclick="openResetPasswordModal(${i})" class="text-orange-600 hover:underline text-xs mr-2" title="Reset Password"><i class="fas fa-key"></i></button>
+        ${u.username !== STATE.currentUser.username ? `
+          <button onclick="toggleUserStatus(${i})" class="text-amber-600 hover:underline text-xs mr-2" title="${u.status === 'active' ? 'Deactivate' : 'Activate'}">
+            <i class="fas fa-${u.status === 'active' ? 'ban' : 'check'}"></i>
+          </button>
+          <button onclick="deleteUser(${i})" class="text-red-600 hover:underline text-xs" title="Delete"><i class="fas fa-trash"></i></button>
+        ` : '<span class="text-xs text-slate-400">(You)</span>'}
+      </td>
+    </tr>
+  `).join('');
+}
+
+function openAddUserModal() {
+  document.getElementById('userModalTitle').textContent = 'Add New User';
+  document.getElementById('editUserIdx').value = -1;
+  document.getElementById('newUserName').value = '';
+  document.getElementById('newUserName').disabled = false;
+  document.getElementById('newUserFullName').value = '';
+  document.getElementById('newUserEmail').value = '';
+  document.getElementById('newUserPassword').value = '';
+  document.getElementById('newUserPassword').required = true;
+  document.getElementById('newUserRole').value = 'user';
+  document.getElementById('newUserStatus').value = 'active';
+  document.getElementById('forcePasswordChange').checked = true;
+  openModal('addUserModal');
+}
+
+function openEditUserModal(idx) {
+  const u = STATE.users[idx];
+  document.getElementById('userModalTitle').textContent = 'Edit User';
+  document.getElementById('editUserIdx').value = idx;
+  document.getElementById('newUserName').value = u.username;
+  document.getElementById('newUserName').disabled = u.username === 'admin';
+  document.getElementById('newUserFullName').value = u.fullName;
+  document.getElementById('newUserEmail').value = u.email || '';
+  document.getElementById('newUserPassword').value = '';
+  document.getElementById('newUserPassword').required = false;
+  document.getElementById('newUserRole').value = u.role;
+  document.getElementById('newUserStatus').value = u.status;
+  document.getElementById('forcePasswordChange').checked = false;
+  openModal('addUserModal');
+}
+
+async function handleSaveUser(e) {
+  e.preventDefault();
+  const idx = parseInt(document.getElementById('editUserIdx').value);
+  const username = document.getElementById('newUserName').value.trim();
+  const fullName = document.getElementById('newUserFullName').value.trim();
+  const email = document.getElementById('newUserEmail').value.trim();
+  const password = document.getElementById('newUserPassword').value;
+  const role = document.getElementById('newUserRole').value;
+  const status = document.getElementById('newUserStatus').value;
+  const forceChange = document.getElementById('forcePasswordChange').checked;
+  
+  if (idx === -1) {
+    // Add new
+    if (!password) { showToast('Password required for new user', 'error'); return; }
+    if (STATE.users.some(u => u.username === username)) {
+      showToast('Username already exists', 'error'); return;
+    }
+    const errors = validatePassword(password);
+    if (errors.length > 0) { showToast('Password: ' + errors.join(', '), 'error'); return; }
+    
+    STATE.users.push({
+      username, fullName, email,
+      passwordHash: await hashPassword(password),
+      role, status,
+      mustChangePassword: forceChange,
+      failedAttempts: 0, lockedUntil: null, lastLogin: null,
+      createdAt: new Date().toISOString()
+    });
+    logAudit('USER_CREATE', `Created user ${username} (${role})`);
+    showToast('User created', 'success');
+  } else {
+    // Edit existing
+    const u = STATE.users[idx];
+    if (u.username === 'admin' && role !== 'admin') {
+      showToast('Cannot change admin role of default admin', 'error'); return;
+    }
+    u.fullName = fullName;
+    u.email = email;
+    u.role = role;
+    u.status = status;
+    if (password) {
+      const errors = validatePassword(password);
+      if (errors.length > 0) { showToast('Password: ' + errors.join(', '), 'error'); return; }
+      u.passwordHash = await hashPassword(password);
+      u.mustChangePassword = forceChange;
+    }
+    logAudit('USER_EDIT', `Edited user ${username}`);
+    showToast('User updated', 'success');
+  }
+  
+  saveState();
+  renderUsers();
+  closeModal('addUserModal');
+  e.target.reset();
+}
+
+function toggleUserStatus(i) {
+  const u = STATE.users[i];
+  if (u.username === STATE.currentUser.username) { showToast('Cannot deactivate yourself', 'error'); return; }
+  u.status = u.status === 'active' ? 'inactive' : 'active';
+  saveState();
+  renderUsers();
+  logAudit('USER_STATUS', `Toggled ${u.username} to ${u.status}`);
+  showToast(`User ${u.status}`, 'info');
+}
+
+function deleteUser(i) {
+  const u = STATE.users[i];
+  if (u.username === STATE.currentUser.username) { showToast('Cannot delete yourself', 'error'); return; }
+  if (u.username === 'admin') { showToast('Cannot delete default admin', 'error'); return; }
+  if (!confirm(`Delete user "${u.username}"?`)) return;
+  STATE.users.splice(i, 1);
+  saveState();
+  renderUsers();
+  logAudit('USER_DELETE', `Deleted user ${u.username}`);
+  showToast('User deleted', 'info');
+}
+
+function openResetPasswordModal(idx) {
+  const u = STATE.users[idx];
+  document.getElementById('resetUserIdx').value = idx;
+  document.getElementById('resetUserName').value = u.username;
+  document.getElementById('resetNewPassword').value = '';
+  openModal('resetPasswordModal');
+}
+
+function generateTempPassword() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%';
+  let pwd = '';
+  for (let i = 0; i < 12; i++) pwd += chars.charAt(Math.floor(Math.random() * chars.length));
+  document.getElementById('resetNewPassword').value = pwd;
+}
+
+async function handleAdminResetPassword(e) {
+  e.preventDefault();
+  const idx = parseInt(document.getElementById('resetUserIdx').value);
+  const newPwd = document.getElementById('resetNewPassword').value;
+  
+  const errors = validatePassword(newPwd);
+  if (errors.length > 0) { showToast('Password: ' + errors.join(', '), 'error'); return; }
+  
+  const u = STATE.users[idx];
+  u.passwordHash = await hashPassword(newPwd);
+  u.mustChangePassword = true;
+  u.failedAttempts = 0;
+  u.lockedUntil = null;
+  saveState();
+  
+  closeModal('resetPasswordModal');
+  renderUsers();
+  showToast(`Password reset for ${u.username}. Must change on next login.`, 'success');
+  logAudit('PASSWORD_RESET_BY_ADMIN', `Admin reset password for ${u.username}`);
+}
+
+// ---------- AUDIT LOG ----------
+function renderAuditLog() {
+  const tbody = document.getElementById('auditLogBody');
+  if (!tbody) return;
+  if (STATE.auditLog.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="px-4 py-6 text-center text-slate-400">No activity yet</td></tr>';
+    return;
+  }
+  tbody.innerHTML = STATE.auditLog.slice(0, 300).map(l => `
+    <tr class="hover:bg-slate-50">
+      <td class="px-4 py-2 text-xs">${new Date(l.timestamp).toLocaleString('en-IN')}</td>
+      <td class="px-4 py-2 text-xs font-mono">${l.user}</td>
+      <td class="px-4 py-2 text-xs"><span class="badge bg-blue-100 text-blue-700">${l.action}</span></td>
+      <td class="px-4 py-2 text-xs">${l.details}</td>
+      <td class="px-4 py-2 text-xs font-mono text-slate-500">${l.device || '-'}</td>
+    </tr>
+  `).join('');
+}
+function clearAuditLog() {
+  if (!confirm('Clear all audit logs?')) return;
+  STATE.auditLog = [];
+  saveState();
+  renderAuditLog();
+  showToast('Audit log cleared', 'info');
+}
+
+// ---------- LOGIN HISTORY ----------
+function renderLoginHistory() {
+  const tbody = document.getElementById('loginHistoryBody');
+  if (!tbody) return;
+  if (STATE.loginHistory.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="px-4 py-6 text-center text-slate-400">No login history</td></tr>';
+    return;
+  }
+  tbody.innerHTML = STATE.loginHistory.slice(0, 300).map(l => `
+    <tr class="hover:bg-slate-50">
+      <td class="px-4 py-2 text-xs">${new Date(l.timestamp).toLocaleString('en-IN')}</td>
+      <td class="px-4 py-2 text-xs font-mono">${l.username}</td>
+      <td class="px-4 py-2 text-center">
+        <span class="badge ${l.success ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}">
+          ${l.success ? 'SUCCESS' : 'FAILED'}
+        </span>
+      </td>
+      <td class="px-4 py-2 text-xs">${l.reason}</td>
+      <td class="px-4 py-2 text-xs font-mono text-slate-500">${l.device || '-'}</td>
+    </tr>
+  `).join('');
+}
+
+// ---------- ADMIN CONFIG ----------
+function loadApiConfigUI() {
+  document.getElementById('cfgOpenAIKey').value = STATE.config.openaiKey || '';
+  document.getElementById('cfgOpenAIModel').value = STATE.config.openaiModel || 'gpt-4o';
+  document.getElementById('cfgGoogleKey').value = STATE.config.googleKey || '';
+  document.getElementById('cfgSlab1').value = STATE.config.slab1;
+  document.getElementById('cfgSlab2').value = STATE.config.slab2;
+  document.getElementById('cfgSessionTimeout').value = STATE.config.sessionTimeout || 30;
+  document.getElementById('cfgMaxAttempts').value = STATE.config.maxAttempts || 5;
+  document.getElementById('cfgLockoutDuration').value = STATE.config.lockoutDuration || 15;
+}
+function saveApiConfig() {
+  STATE.config.openaiKey = document.getElementById('cfgOpenAIKey').value.trim();
+  STATE.config.openaiModel = document.getElementById('cfgOpenAIModel').value;
+  STATE.config.googleKey = document.getElementById('cfgGoogleKey').value.trim();
+  saveState();
+  showToast('API configuration saved', 'success');
+  logAudit('CONFIG_UPDATE', 'Updated API configuration');
+}
+function saveSlabConfig() {
+  STATE.config.slab1 = Number(document.getElementById('cfgSlab1').value) || 47600;
+  STATE.config.slab2 = Number(document.getElementById('cfgSlab2').value) || 63100;
+  saveState();
+  showToast('Ward slabs updated', 'success');
+  logAudit('CONFIG_UPDATE', `Updated slabs: ${STATE.config.slab1}, ${STATE.config.slab2}`);
+  updateWardEntitlement('dash');
+  updateWardEntitlement('audit');
+}
+function saveSecurityConfig() {
+  STATE.config.sessionTimeout = Number(document.getElementById('cfgSessionTimeout').value) || 30;
+  STATE.config.maxAttempts = Number(document.getElementById('cfgMaxAttempts').value) || 5;
+  STATE.config.lockoutDuration = Number(document.getElementById('cfgLockoutDuration').value) || 15;
+  saveState();
+  showToast('Security settings saved', 'success');
+  logAudit('CONFIG_UPDATE', `Security: timeout=${STATE.config.sessionTimeout}, maxAttempts=${STATE.config.maxAttempts}`);
+  startSessionTimer();
+}
+
+function exportAllData() {
+  const data = {
+    users: STATE.users, bills: STATE.bills, cghsMaster: STATE.cghsMaster,
+    config: STATE.config, auditLog: STATE.auditLog,
+    loginHistory: STATE.loginHistory, importHistory: STATE.importHistory,
+    exportDate: new Date().toISOString()
+  };
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `CGHS_Full_Backup_${new Date().toISOString().slice(0,10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast('Full backup exported', 'success');
+}
+function restoreData(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (!confirm('Restore from backup? This will overwrite current data.')) return;
+  const reader = new FileReader();
+  reader.onload = (evt) => {
+    try {
+      const data = JSON.parse(evt.target.result);
+      if (data.users) STATE.users = data.users;
+      if (data.bills) STATE.bills = data.bills;
+      if (data.cghsMaster) STATE.cghsMaster = data.cghsMaster;
+      if (data.config) STATE.config = { ...STATE.config, ...data.config };
+      if (data.auditLog) STATE.auditLog = data.auditLog;
+      if (data.loginHistory) STATE.loginHistory = data.loginHistory;
+      if (data.importHistory) STATE.importHistory = data.importHistory;
+      saveState();
+      showToast('Backup restored', 'success');
+      logAudit('DATA_RESTORE', 'Restored from backup file');
+      setTimeout(() => location.reload(), 1000);
+    } catch (err) {
+      showToast('Invalid backup file', 'error');
+    }
+  };
+  reader.readAsText(file);
+}
+
+// ---------- INIT ----------
+document.addEventListener('DOMContentLoaded', async () => {
+  await loadState();
+  document.getElementById('todayDate').textContent = new Date().toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  updateWardEntitlement('dash');
+  getDeviceId();
+  
+  // Auto-login if "Remember Me" was checked
+  const savedUser = localStorage.getItem('cghs_session_user');
+  const savedToken = localStorage.getItem('cghs_session_token');
+  if (savedUser && savedToken) {
+    const user = STATE.users.find(u => u.username === savedUser && u.status === 'active');
+    if (user) {
+      STATE.currentUser = user;
+      user.lastLogin = new Date().toISOString();
+      saveState();
+      logAudit('AUTO_LOGIN', `Auto-login for ${savedUser}`);
+      enterApp();
+      return;
+    }
+  }
+});
+</script>
+</body>
+</html>
+(login admin,Admin@123 password, initial process is not supported with this code kindly fix the same)

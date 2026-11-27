@@ -1,0 +1,2109 @@
+import crypto from 'node:crypto';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { Express, NextFunction, Request, Response } from 'express';
+
+export interface SupabaseAuthContext {
+  uid: string;
+  email: string;
+  accessToken: string;
+  profile: {
+    id: string;
+    username: string;
+    fullName: string;
+    email: string;
+    mobile?: string;
+    role: 'admin' | 'user';
+    status: 'active' | 'inactive';
+    registeredVia: 'self' | 'admin';
+    lastLogin: string | null;
+    createdAt: string;
+  };
+  client: SupabaseClient;
+}
+
+interface AuthedRequest extends Request {
+  sbAuth?: SupabaseAuthContext;
+}
+
+function getSupabaseEnv() {
+  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const anonKey = String(
+    process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || ''
+  ).trim();
+  const serviceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const initialAdminEmail = String(process.env.INITIAL_ADMIN_EMAIL || '').trim().toLowerCase();
+  return { url, anonKey, serviceRoleKey, initialAdminEmail };
+}
+
+function createAnonClient(url: string, anonKey: string): SupabaseClient {
+  return createClient(url, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function createUserClient(url: string, anonKey: string, accessToken: string): SupabaseClient {
+  return createClient(url, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+  });
+}
+
+function createAdminClient(url: string, serviceRoleKey: string): SupabaseClient | null {
+  if (!url || !serviceRoleKey) return null;
+  return createClient(url, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function getBearer(req: Request): string {
+  const header = req.headers.authorization || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}
+
+function mapProfileRow(row: Record<string, unknown>, fallbackMobile?: string) {
+  const rowMobile = typeof row.mobile === 'string' && row.mobile.trim() ? row.mobile.trim() : '';
+  const mobile = rowMobile || fallbackMobile || '';
+  return {
+    id: String(row.id || ''),
+    username: String(row.username || ''),
+    fullName: String(row.full_name || row.username || 'User'),
+    email: String(row.email || ''),
+    ...(mobile ? { mobile } : {}),
+    role: (row.role === 'admin' ? 'admin' : 'user') as 'admin' | 'user',
+    status: (row.status === 'inactive' ? 'inactive' : 'active') as 'active' | 'inactive',
+    registeredVia: (row.registered_via === 'admin' ? 'admin' : 'self') as 'self' | 'admin',
+    lastLogin: typeof row.last_login === 'string' ? row.last_login : null,
+    createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
+  };
+}
+
+function normalizeMobileNumber(raw: string): string | null {
+  const cleaned = String(raw || '').replace(/[\s\-().]/g, '');
+  if (!cleaned) return null;
+  if (/^[6-9]\d{9}$/.test(cleaned)) return `+91${cleaned}`;
+  if (/^0[6-9]\d{9}$/.test(cleaned)) return `+91${cleaned.slice(1)}`;
+  if (/^91[6-9]\d{9}$/.test(cleaned)) return `+${cleaned}`;
+  if (/^\+[1-9]\d{7,14}$/.test(cleaned)) return cleaned;
+  return null;
+}
+
+function getSmsConfig() {
+  const textbeeKey = String(process.env.TEXTBEE_API_KEY || '').trim();
+  const textbeeDeviceId = String(process.env.TEXTBEE_DEVICE_ID || '').trim();
+  const authkeyKey = String(process.env.AUTHKEY_API_KEY || '').trim();
+  const authkeySid = String(process.env.AUTHKEY_SID || '').trim();
+  const fast2smsKey = String(process.env.FAST2SMS_API_KEY || '').trim();
+  const twilioSid = String(process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const twilioToken = String(process.env.TWILIO_AUTH_TOKEN || '').trim();
+  const twilioFrom = String(process.env.TWILIO_FROM_NUMBER || '').trim();
+  const webhookUrl = String(process.env.SMS_WEBHOOK_URL || '').trim();
+  const webhookSecret = String(process.env.SMS_WEBHOOK_SECRET || '').trim();
+
+  if (textbeeKey) {
+    return {
+      configured: true,
+      provider: 'textbee' as const,
+      textbeeKey,
+      textbeeDeviceId,
+    };
+  }
+  if (authkeyKey) {
+    return {
+      configured: true,
+      provider: 'authkey' as const,
+      authkeyKey,
+      authkeySid,
+    };
+  }
+  if (fast2smsKey) {
+    return { configured: true, provider: 'fast2sms' as const, fast2smsKey };
+  }
+  if (twilioSid && twilioToken && twilioFrom) {
+    return {
+      configured: true,
+      provider: 'twilio' as const,
+      twilioSid,
+      twilioToken,
+      twilioFrom,
+    };
+  }
+  if (webhookUrl) {
+    return {
+      configured: true,
+      provider: 'webhook' as const,
+      webhookUrl,
+      webhookSecret,
+    };
+  }
+  return { configured: false, provider: null };
+}
+
+function getBrevoConfig() {
+  const apiKey = String(process.env.BREVO_API_KEY || '').trim();
+  const senderEmail = String(process.env.BREVO_SENDER_EMAIL || '').trim();
+  if (apiKey && senderEmail) {
+    return { configured: true, apiKey, senderEmail };
+  }
+  return { configured: false, apiKey: '', senderEmail: '' };
+}
+
+function isBlockedPrivateWebhookHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower === 'localhost' || lower === '127.0.0.1' || lower === '::1') return true;
+  if (/^10\./.test(lower) || /^192\.168\./.test(lower) || /^169\.254\./.test(lower)) return true;
+  const m = lower.match(/^172\.(\d+)\./);
+  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+  return false;
+}
+
+async function sendOtpSms(normalizedMobile: string, otp: string): Promise<void> {
+  const cfg = getSmsConfig();
+  const textMessage = `Your CISF CGHS Rate Verifier password reset OTP is ${otp}. Valid for 5 minutes. Do not share this code.`;
+
+  if (cfg.provider === 'textbee') {
+    const endpoint = cfg.textbeeDeviceId
+      ? `https://api.textbee.dev/api/v1/gateway/devices/${encodeURIComponent(cfg.textbeeDeviceId)}/send-sms`
+      : 'https://api.textbee.dev/api/v1/gateway/send-sms';
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'x-api-key': cfg.textbeeKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        recipients: [normalizedMobile],
+        message: textMessage,
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error('TextBee SMS gateway rejected the OTP request.');
+    }
+    return;
+  }
+
+  if (cfg.provider === 'authkey') {
+    const tenDigit = normalizedMobile.replace(/^\+91/, '').replace(/^\+/, '');
+    const params = new URLSearchParams({
+      authkey: cfg.authkeyKey,
+      mobile: tenDigit,
+      country_code: '91',
+      ...(cfg.authkeySid ? { sid: cfg.authkeySid, otp } : { sms: textMessage }),
+    });
+    const resp = await fetch(`https://api.authkey.io/request?${params.toString()}`, {
+      method: 'GET',
+    });
+    if (!resp.ok) {
+      throw new Error('Authkey SMS gateway rejected the OTP request.');
+    }
+    return;
+  }
+
+  if (cfg.provider === 'fast2sms') {
+    const tenDigit = normalizedMobile.replace(/^\+91/, '');
+    const resp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+      method: 'POST',
+      headers: {
+        authorization: cfg.fast2smsKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        route: 'otp',
+        variables_values: otp,
+        numbers: tenDigit,
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error('SMS provider rejected the OTP request.');
+    }
+    return;
+  }
+
+  if (cfg.provider === 'twilio') {
+    const authHeader = Buffer.from(`${cfg.twilioSid}:${cfg.twilioToken}`).toString('base64');
+    const params = new URLSearchParams({
+      To: normalizedMobile,
+      From: cfg.twilioFrom,
+      Body: textMessage,
+    });
+    const resp = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(cfg.twilioSid)}/Messages.json`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${authHeader}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      }
+    );
+    if (!resp.ok) {
+      throw new Error('Twilio SMS delivery failed.');
+    }
+    return;
+  }
+
+  if (cfg.provider === 'webhook') {
+    const parsed = new URL(cfg.webhookUrl);
+    if (parsed.protocol !== 'https:' || isBlockedPrivateWebhookHost(parsed.hostname)) {
+      throw new Error('Invalid SMS webhook URL configuration.');
+    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (cfg.webhookSecret) {
+      headers.Authorization = `Bearer ${cfg.webhookSecret}`;
+    }
+    const resp = await fetch(parsed.toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        mobile: normalizedMobile,
+        otp,
+        message: textMessage,
+      }),
+    });
+    if (!resp.ok) {
+      throw new Error('SMS webhook delivery failed.');
+    }
+    return;
+  }
+
+  throw new Error('No SMS OTP gateway is configured on the server.');
+}
+
+async function sendOtpEmailBrevo(recipientEmail: string, fullName: string, otp: string): Promise<void> {
+  const brevo = getBrevoConfig();
+  if (!brevo.configured) {
+    throw new Error('Brevo email OTP gateway is not configured.');
+  }
+  const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      'api-key': brevo.apiKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      sender: { name: 'CISF CGHS Rate Verifier', email: brevo.senderEmail },
+      to: [{ email: recipientEmail, name: fullName || recipientEmail }],
+      subject: 'Password Reset OTP - CISF CGHS Rate Verifier',
+      textContent: `Your 6-digit password reset OTP is: ${otp}. It expires in 5 minutes. Do not share this code with anyone.`,
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error('Brevo email OTP delivery failed.');
+  }
+}
+
+function getSafeAppRedirectUrl(req: Request): string | undefined {
+  const envUrl = String(process.env.APP_URL || '').trim();
+  if (envUrl) {
+    try {
+      const parsed = new URL(envUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  const host = String(req.get('host') || '').trim();
+  if (host && /^[a-zA-Z0-9.-]+(:\d+)?$/.test(host)) {
+    const proto = host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https';
+    return `${proto}://${host}`;
+  }
+  return undefined;
+}
+
+async function findActiveAccountByRegisteredMobile(
+  admin: SupabaseClient,
+  normalizedMobile: string,
+  optionalIdentifier?: string
+): Promise<{ uid: string; username: string; fullName: string; email: string; mobile: string } | null> {
+  const cleanId = String(optionalIdentifier || '').trim();
+  const { data: authUsersData } = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+  const matchedUsers = (authUsersData?.users || []).filter((u) => {
+    const metaMob = normalizeMobileNumber(String(u.user_metadata?.mobile || u.phone || ''));
+    return metaMob === normalizedMobile;
+  });
+
+  let candidateUid = matchedUsers[0]?.id || '';
+  let candidateMetaMob = candidateUid ? normalizedMobile : '';
+  let candidateEmail = matchedUsers[0]?.email ? String(matchedUsers[0].email).toLowerCase() : '';
+
+  if (!candidateUid) {
+    try {
+      const { data: profByMob } = await admin
+        .from('profiles')
+        .select('*')
+        .eq('mobile', normalizedMobile)
+        .maybeSingle();
+      if (profByMob?.id) {
+        candidateUid = String(profByMob.id);
+        candidateMetaMob = normalizedMobile;
+        candidateEmail = String(profByMob.email || '').toLowerCase();
+      }
+    } catch {
+      // ignore if mobile column does not exist yet on profiles
+    }
+  }
+
+  if (!candidateUid) return null;
+
+  const { data: profRow } = await admin
+    .from('profiles')
+    .select('*')
+    .eq('id', candidateUid)
+    .maybeSingle();
+
+  if (!profRow || profRow.status !== 'active') return null;
+
+  const profUsername = String(profRow.username || '');
+  const profEmail = String(profRow.email || candidateEmail || '').toLowerCase();
+  if (cleanId) {
+    const lowerId = cleanId.toLowerCase();
+    if (profUsername.toLowerCase() !== lowerId && profEmail !== lowerId) {
+      return null;
+    }
+  }
+
+  return {
+    uid: candidateUid,
+    username: profUsername,
+    fullName: String(profRow.full_name || profUsername || 'User'),
+    email: profEmail,
+    mobile: candidateMetaMob,
+  };
+}
+
+async function setProfileMobileBestEffort(
+  admin: SupabaseClient | null,
+  uid: string,
+  normalizedMobile: string
+) {
+  if (!admin || !normalizedMobile) return;
+  try {
+    await admin.from('profiles').update({ mobile: normalizedMobile }).eq('id', uid);
+  } catch {
+    // profiles.mobile column may not be added yet; user_metadata.mobile still holds the verified number
+  }
+}
+
+const OTP_SIGNING_SECRET =
+  String(process.env.OTP_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+
+function hashOtpChallenge(uid: string, mobile: string, otp: string): string {
+  return crypto
+    .createHmac('sha256', OTP_SIGNING_SECRET)
+    .update(`${uid}:${mobile}:${otp}`)
+    .digest('hex');
+}
+
+interface PendingOtpChallenge {
+  uid: string;
+  username: string;
+  mobile: string;
+  digest: string;
+  expiresAt: number;
+  attempts: number;
+  lastSentAt: number;
+}
+
+const pendingPasswordOtps = new Map<string, PendingOtpChallenge>();
+const otpIpRateWindow = new Map<string, { count: number; resetAt: number }>();
+
+interface PendingMobileResetToken {
+  uid: string;
+  username: string;
+  mobile: string;
+  digest: string;
+  expiresAt: number;
+}
+
+const pendingMobileResetTokens = new Map<string, PendingMobileResetToken>();
+const resetIpRateWindow = new Map<string, { count: number; resetAt: number }>();
+
+function hashMobileResetToken(uid: string, mobile: string, token: string): string {
+  return crypto
+    .createHmac('sha256', OTP_SIGNING_SECRET)
+    .update(`mobile-reset:${uid}:${mobile}:${token}`)
+    .digest('hex');
+}
+
+function isStrongPassword(password: string): string | null {
+  if (password.length < 8) return 'Password must be at least 8 characters.';
+  if (!/[A-Z]/.test(password)) return 'Password must include an uppercase letter.';
+  if (!/[a-z]/.test(password)) return 'Password must include a lowercase letter.';
+  if (!/[0-9]/.test(password)) return 'Password must include a number.';
+  if (!/[!@#$%^&*(),.?":{}|<>_\-+=[\]\\/~`;]/.test(password)) {
+    return 'Password must include a special character.';
+  }
+  return null;
+}
+
+export function attachSupabaseServer(app: Express) {
+  app.get('/api/supabase/status', (_req: Request, res: Response) => {
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    const sms = getSmsConfig();
+    const brevo = getBrevoConfig();
+    const otpChannel = sms.configured
+      ? 'sms'
+      : brevo.configured
+        ? 'email_otp'
+        : 'supabase_recovery';
+    res.json({
+      enabled: Boolean(url && anonKey),
+      hasServiceRole: Boolean(serviceRoleKey),
+      smsConfigured: sms.configured,
+      otpChannel,
+    });
+  });
+
+  app.get('/api/supabase/health', async (_req: Request, res: Response) => {
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    if (!url || !anonKey) {
+      res.status(503).json({
+        connected: false,
+        error: 'Supabase secrets are not configured.',
+      });
+      return;
+    }
+
+    const client = createAdminClient(url, serviceRoleKey) || createAnonClient(url, anonKey);
+    const tableNames = [
+      'profiles',
+      'cghs_rates',
+      'bills',
+      'user_drafts',
+      'import_history',
+      'system_config',
+      'audit_logs',
+      'login_history',
+    ] as const;
+
+    const tables: Record<string, { ok: boolean; count?: number | null; error?: string }> = {};
+    for (const table of tableNames) {
+      try {
+        const { count, error } = await client
+          .from(table)
+          .select('*', { count: 'exact', head: true });
+        if (error) {
+          tables[table] = { ok: false, error: error.message };
+        } else {
+          tables[table] = { ok: true, count: count ?? 0 };
+        }
+      } catch (err) {
+        tables[table] = { ok: false, error: err instanceof Error ? err.message : 'Query failed' };
+      }
+    }
+
+    let resolveEmailRpcOk = false;
+    let resolveEmailRpcError: string | undefined;
+    try {
+      const { error } = await createAnonClient(url, anonKey).rpc('resolve_login_email', {
+        p_identifier: '__healthcheck_probe__',
+      });
+      if (error) {
+        resolveEmailRpcError = error.message;
+      } else {
+        resolveEmailRpcOk = true;
+      }
+    } catch (err) {
+      resolveEmailRpcError = err instanceof Error ? err.message : 'RPC failed';
+    }
+
+    const allTablesOk = Object.values(tables).every((t) => t.ok);
+    res.status(allTablesOk ? 200 : 500).json({
+      connected: allTablesOk,
+      hasServiceRole: Boolean(serviceRoleKey),
+      tables,
+      resolveEmailRpc: { ok: resolveEmailRpcOk, ...(resolveEmailRpcError ? { error: resolveEmailRpcError } : {}) },
+    });
+  });
+
+  const requireSupabaseConfigured = (_req: Request, res: Response, next: NextFunction) => {
+    const { url, anonKey } = getSupabaseEnv();
+    if (!url || !anonKey) {
+      res.status(503).json({
+        error:
+          'Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+    next();
+  };
+
+  const requireSupabaseAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    if (!url || !anonKey) {
+      res.status(503).json({ error: 'Supabase is not configured.' });
+      return;
+    }
+
+    const token = getBearer(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+
+    try {
+      const anon = createAnonClient(url, anonKey);
+      const { data: userData, error: userErr } = await anon.auth.getUser(token);
+      if (userErr || !userData.user) {
+        res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+        return;
+      }
+
+      const userClient = createUserClient(url, anonKey, token);
+      const adminClient = createAdminClient(url, serviceRoleKey);
+      const reader = adminClient || userClient;
+
+      const { data: profileRow, error: profErr } = await reader
+        .from('profiles')
+        .select('*')
+        .eq('id', userData.user.id)
+        .maybeSingle();
+
+      if (profErr || !profileRow) {
+        res.status(403).json({ error: 'User profile not found. Please register first.' });
+        return;
+      }
+
+      const profile = mapProfileRow(profileRow as Record<string, unknown>);
+      if (profile.status !== 'active') {
+        res.status(403).json({
+          error: 'Account is inactive or awaiting Administrator approval.',
+        });
+        return;
+      }
+
+      req.sbAuth = {
+        uid: userData.user.id,
+        email: String(userData.user.email || profile.email),
+        accessToken: token,
+        profile,
+        client: userClient,
+      };
+      next();
+    } catch {
+      res.status(401).json({ error: 'Unable to verify authentication session.' });
+    }
+  };
+
+  const requireAdminRole = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.sbAuth || req.sbAuth.profile.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return;
+    }
+    next();
+  };
+
+  // ---------- AUTH ROUTES ----------
+  app.post('/api/supabase/auth/register', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, anonKey, serviceRoleKey, initialAdminEmail } = getSupabaseEnv();
+    const { fullName, username, email, mobile, password } = req.body as {
+      fullName?: string;
+      username?: string;
+      email?: string;
+      mobile?: string;
+      password?: string;
+    };
+
+    const cleanName = String(fullName || '').trim();
+    const cleanUsername = String(username || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+    const rawPassword = String(password || '');
+
+    if (!cleanName || !cleanUsername || !cleanEmail || !mobile || !rawPassword) {
+      res.status(400).json({
+        error: 'Full name, username, email, mobile number, and password are required.',
+      });
+      return;
+    }
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanUsername)) {
+      res.status(400).json({
+        error: 'Username must be 3-32 characters (letters, numbers, ., _, -).',
+      });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (!normalizedMobile) {
+      res.status(400).json({
+        error: 'Enter a valid 10-digit Indian mobile number (or E.164 format like +919876543210).',
+      });
+      return;
+    }
+    const pwdErr = isStrongPassword(rawPassword);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+
+    const anon = createAnonClient(url, anonKey);
+    const admin = createAdminClient(url, serviceRoleKey);
+
+    try {
+      if (admin) {
+        const { data: existingUsername } = await admin
+          .from('profiles')
+          .select('id')
+          .ilike('username', cleanUsername)
+          .maybeSingle();
+        if (existingUsername) {
+          res.status(409).json({ error: 'Username already exists. Choose a different username.' });
+          return;
+        }
+        const { data: authUsersData } = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+        const duplicateMobile = (authUsersData?.users || []).some((u) => {
+          const metaMob = normalizeMobileNumber(String(u.user_metadata?.mobile || u.phone || ''));
+          return metaMob === normalizedMobile;
+        });
+        if (duplicateMobile) {
+          res.status(409).json({
+            error: 'This mobile number is already registered with another account.',
+          });
+          return;
+        }
+      }
+
+      const { data: signUpData, error: signUpErr } = await anon.auth.signUp({
+        email: cleanEmail,
+        password: rawPassword,
+        options: {
+          data: {
+            username: cleanUsername,
+            full_name: cleanName,
+            mobile: normalizedMobile,
+          },
+        },
+      });
+
+      if (signUpErr) {
+        res.status(400).json({ error: signUpErr.message });
+        return;
+      }
+      if (!signUpData.user) {
+        res.status(400).json({ error: 'Unable to create account. Please try again.' });
+        return;
+      }
+      if (Array.isArray(signUpData.user.identities) && signUpData.user.identities.length === 0) {
+        res.status(409).json({
+          error: 'An account with this email already exists. Please sign in instead.',
+        });
+        return;
+      }
+
+      await setProfileMobileBestEffort(admin, signUpData.user.id, normalizedMobile);
+
+      // Promote to active admin if INITIAL_ADMIN_EMAIL matches, or if no admin exists yet and INITIAL_ADMIN_EMAIL is unset
+      if (admin) {
+        let shouldPromote = Boolean(initialAdminEmail && cleanEmail === initialAdminEmail);
+        if (!shouldPromote && !initialAdminEmail) {
+          const { count: adminCount } = await admin
+            .from('profiles')
+            .select('id', { count: 'exact', head: true })
+            .eq('role', 'admin');
+          if (adminCount === 0) {
+            shouldPromote = true;
+          }
+        }
+        if (shouldPromote) {
+          await admin
+            .from('profiles')
+            .upsert(
+              {
+                id: signUpData.user.id,
+                username: cleanUsername,
+                full_name: cleanName,
+                email: cleanEmail,
+                role: 'admin',
+                status: 'active',
+                registered_via: 'admin',
+              },
+              { onConflict: 'id' }
+            );
+          await setProfileMobileBestEffort(admin, signUpData.user.id, normalizedMobile);
+        }
+      }
+
+      // Check whether confirmation or admin approval is pending
+      let requireApproval = false;
+      if (admin) {
+        const { data: cfg } = await admin
+          .from('system_config')
+          .select('require_registration_approval')
+          .eq('id', 1)
+          .maybeSingle();
+        requireApproval = Boolean(cfg?.require_registration_approval);
+      }
+
+      const needsEmailConfirm = !signUpData.session;
+      res.json({
+        ok: true,
+        needsEmailConfirm,
+        requireApproval,
+        message: requireApproval
+          ? 'Account created. Administrator approval is required before signing in.'
+          : needsEmailConfirm
+            ? 'Account created! Please confirm your email address, then sign in.'
+            : 'Account registered successfully! You can now sign in.',
+      });
+    } catch (err) {
+      console.error('Supabase register error:', err);
+      res.status(500).json({ error: 'Failed to register user account.' });
+    }
+  });
+
+  app.post('/api/supabase/auth/login', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, anonKey, serviceRoleKey, initialAdminEmail } = getSupabaseEnv();
+    const { identifier, password, device } = req.body as {
+      identifier?: string;
+      password?: string;
+      device?: string;
+    };
+
+    const rawIdentifier = String(identifier || '').trim();
+    const rawPassword = String(password || '');
+    const cleanDevice = String(device || 'Web Browser').slice(0, 100);
+
+    if (!rawIdentifier || !rawPassword) {
+      res.status(400).json({ error: 'Email/username and password are required.' });
+      return;
+    }
+
+    const anon = createAnonClient(url, anonKey);
+    const admin = createAdminClient(url, serviceRoleKey);
+
+    try {
+      let loginEmail = rawIdentifier;
+
+      if (!rawIdentifier.includes('@')) {
+        if (admin) {
+          const { data: prof } = await admin
+            .from('profiles')
+            .select('email')
+            .ilike('username', rawIdentifier)
+            .maybeSingle();
+          if (!prof?.email) {
+            res.status(401).json({ error: 'Invalid username/email or password.' });
+            return;
+          }
+          loginEmail = String(prof.email);
+        } else {
+          const { data: resolvedEmail, error: rpcErr } = await anon.rpc('resolve_login_email', {
+            p_identifier: rawIdentifier,
+          });
+          if (rpcErr || !resolvedEmail) {
+            res.status(401).json({
+              error:
+                rpcErr
+                  ? 'Please sign in using your registered email address (or ask Admin to run latest SQL setup).'
+                  : 'Invalid username/email or password.',
+            });
+            return;
+          }
+          loginEmail = String(resolvedEmail);
+        }
+      }
+
+      const { data: authData, error: authErr } = await anon.auth.signInWithPassword({
+        email: loginEmail.toLowerCase(),
+        password: rawPassword,
+      });
+
+      if (authErr || !authData.session || !authData.user) {
+        if (admin) {
+          await admin.from('login_history').insert({
+            username: rawIdentifier,
+            success: false,
+            reason: authErr?.message || 'Invalid credentials',
+            device: cleanDevice,
+          });
+        }
+        const msg = (authErr?.message || '').toLowerCase();
+        if (msg.includes('email not confirmed')) {
+          res.status(403).json({
+            error: 'Please confirm your email address using the link sent to your inbox before signing in.',
+          });
+          return;
+        }
+        res.status(401).json({ error: 'Invalid email/username or password.' });
+        return;
+      }
+
+      const accessToken = authData.session.access_token;
+      const userClient = createUserClient(url, anonKey, accessToken);
+      const reader = admin || userClient;
+
+      let { data: profileRow, error: profErr } = await reader
+        .from('profiles')
+        .select('*')
+        .eq('id', authData.user.id)
+        .maybeSingle();
+
+      const userEmailLower = String(authData.user.email || '').trim().toLowerCase();
+      if (admin) {
+        let shouldEnsureAdmin = Boolean(initialAdminEmail && userEmailLower === initialAdminEmail);
+        if (!shouldEnsureAdmin && !initialAdminEmail) {
+          const { count: adminCount } = await admin
+            .from('profiles')
+            .select('id', { count: 'exact', head: true })
+            .eq('role', 'admin');
+          if (adminCount === 0) {
+            shouldEnsureAdmin = true;
+          }
+        }
+        if (shouldEnsureAdmin) {
+          if (!profileRow) {
+            const fallbackUsername =
+              String(authData.user.user_metadata?.username || '').trim() ||
+              userEmailLower.split('@')[0] ||
+              'admin';
+            const fallbackName =
+              String(authData.user.user_metadata?.full_name || '').trim() || 'Administrator';
+            const { data: createdAdmin } = await admin
+              .from('profiles')
+              .upsert(
+                {
+                  id: authData.user.id,
+                  username: fallbackUsername,
+                  full_name: fallbackName,
+                  email: userEmailLower,
+                  role: 'admin',
+                  status: 'active',
+                  registered_via: 'admin',
+                },
+                { onConflict: 'id' }
+              )
+              .select('*')
+              .maybeSingle();
+            if (createdAdmin) {
+              profileRow = createdAdmin;
+              profErr = null;
+            }
+          } else if (profileRow.role !== 'admin' || profileRow.status !== 'active') {
+            const { data: promotedAdmin } = await admin
+              .from('profiles')
+              .update({ role: 'admin', status: 'active' })
+              .eq('id', authData.user.id)
+              .select('*')
+              .maybeSingle();
+            if (promotedAdmin) {
+              profileRow = promotedAdmin;
+            }
+          }
+        }
+      }
+
+      if (profErr || !profileRow) {
+        res.status(403).json({
+          error: 'User account profile is missing. Please sign up first.',
+        });
+        return;
+      }
+
+      const metaMobile = normalizeMobileNumber(
+        String(authData.user.user_metadata?.mobile || authData.user.phone || '')
+      );
+      const profile = mapProfileRow(
+        profileRow as Record<string, unknown>,
+        metaMobile || undefined
+      );
+      if (profile.status !== 'active') {
+        await userClient.from('login_history').insert({
+          user_id: authData.user.id,
+          username: profile.username,
+          success: false,
+          reason: 'Account inactive / pending approval',
+          device: cleanDevice,
+        });
+        res.status(403).json({
+          error:
+            profile.registeredVia === 'self' && !profile.lastLogin
+              ? 'Your signup is pending Administrator approval.'
+              : 'Your account has been deactivated by an Administrator.',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      await (admin || userClient)
+        .from('profiles')
+        .update({ last_login: nowIso })
+        .eq('id', authData.user.id);
+
+      await userClient.from('login_history').insert({
+        user_id: authData.user.id,
+        username: profile.username,
+        success: true,
+        reason: 'Success',
+        device: cleanDevice,
+      });
+
+      await userClient.from('audit_logs').insert({
+        user_id: authData.user.id,
+        username: profile.username,
+        action: 'LOGIN_SUCCESS',
+        details: `User ${profile.username} signed in`,
+        device: cleanDevice,
+      });
+
+      res.json({
+        accessToken,
+        refreshToken: authData.session.refresh_token,
+        expiresAt: authData.session.expires_at,
+        user: {
+          ...profile,
+          lastLogin: nowIso,
+        },
+      });
+    } catch (err) {
+      console.error('Supabase login error:', err);
+      res.status(500).json({ error: 'Unable to sign in right now.' });
+    }
+  });
+
+  app.post('/api/supabase/auth/refresh', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, anonKey } = getSupabaseEnv();
+    const { refreshToken } = req.body as { refreshToken?: string };
+    if (!refreshToken) {
+      res.status(400).json({ error: 'Missing refresh token.' });
+      return;
+    }
+    try {
+      const anon = createAnonClient(url, anonKey);
+      const { data, error } = await anon.auth.refreshSession({ refresh_token: refreshToken });
+      if (error || !data.session) {
+        res.status(401).json({ error: 'Session refresh expired. Please sign in again.' });
+        return;
+      }
+      res.json({
+        accessToken: data.session.access_token,
+        refreshToken: data.session.refresh_token,
+        expiresAt: data.session.expires_at,
+      });
+    } catch {
+      res.status(401).json({ error: 'Session refresh failed.' });
+    }
+  });
+
+  app.post('/api/supabase/auth/change-password', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const { url, anonKey } = getSupabaseEnv();
+    const { currentPassword, newPassword } = req.body as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    if (!currentPassword || !newPassword) {
+      res.status(400).json({ error: 'Current and new passwords are required.' });
+      return;
+    }
+    const pwdErr = isStrongPassword(newPassword);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+
+    try {
+      const anon = createAnonClient(url, anonKey);
+      const { error: checkErr } = await anon.auth.signInWithPassword({
+        email: req.sbAuth!.email,
+        password: currentPassword,
+      });
+      if (checkErr) {
+        res.status(400).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+
+      const { error: updErr } = await req.sbAuth!.client.auth.updateUser({
+        password: newPassword,
+      });
+      if (updErr) {
+        res.status(400).json({ error: updErr.message });
+        return;
+      }
+
+      await req.sbAuth!.client.from('audit_logs').insert({
+        user_id: req.sbAuth!.uid,
+        username: req.sbAuth!.profile.username,
+        action: 'PASSWORD_CHANGE',
+        details: `User ${req.sbAuth!.profile.username} changed password`,
+        device: 'Web Browser',
+      });
+
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to update password.' });
+    }
+  });
+
+  // ---------- FORGOT PASSWORD VIA REGISTERED MOBILE MATCH (NO OTP REQUIRED) ----------
+  app.post('/api/supabase/auth/forgot/verify-mobile', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'Server admin credentials are required for mobile password recovery.',
+      });
+      return;
+    }
+
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const ipEntry = otpIpRateWindow.get(clientIp);
+    if (ipEntry && ipEntry.resetAt > now) {
+      if (ipEntry.count >= 8) {
+        res.status(429).json({ error: 'Too many verification attempts. Please try again in 15 minutes.' });
+        return;
+      }
+      ipEntry.count += 1;
+    } else {
+      otpIpRateWindow.set(clientIp, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    }
+
+    const { identifier, mobile } = req.body as { identifier?: string; mobile?: string };
+    const rawIdentifier = String(identifier || '').trim();
+    const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+
+    if (!normalizedMobile) {
+      res.status(400).json({
+        error: 'Enter the exact valid mobile number registered during signup (e.g. 9876543210).',
+      });
+      return;
+    }
+
+    try {
+      const matchedAccount = await findActiveAccountByRegisteredMobile(
+        admin,
+        normalizedMobile,
+        rawIdentifier || undefined
+      );
+
+      if (!matchedAccount) {
+        res.status(400).json({
+          error:
+            'No active account matches this registered mobile number. Only the mobile number given during registration can reset the password.',
+        });
+        return;
+      }
+
+      for (const [k, v] of pendingMobileResetTokens.entries()) {
+        if (v.expiresAt < now) pendingMobileResetTokens.delete(k);
+      }
+
+      const resetToken = crypto.randomBytes(24).toString('hex');
+      const digest = hashMobileResetToken(matchedAccount.uid, normalizedMobile, resetToken);
+
+      pendingMobileResetTokens.set(matchedAccount.uid, {
+        uid: matchedAccount.uid,
+        username: matchedAccount.username,
+        mobile: normalizedMobile,
+        digest,
+        expiresAt: now + 5 * 60 * 1000,
+      });
+
+      res.json({
+        ok: true,
+        resetToken,
+        username: matchedAccount.username,
+        message: `Mobile number matched for account "${matchedAccount.username}". Enter your new password below.`,
+      });
+    } catch (err) {
+      console.error('Mobile verification error:', err);
+      res.status(500).json({ error: 'Failed to verify registered mobile number.' });
+    }
+  });
+
+  app.post('/api/supabase/auth/forgot/reset-password', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'Server admin credentials are required for mobile password recovery.',
+      });
+      return;
+    }
+
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const ipEntry = resetIpRateWindow.get(clientIp);
+    if (ipEntry && ipEntry.resetAt > now) {
+      if (ipEntry.count >= 10) {
+        res.status(429).json({ error: 'Too many password reset attempts. Please try again in 15 minutes.' });
+        return;
+      }
+      ipEntry.count += 1;
+    } else {
+      resetIpRateWindow.set(clientIp, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    }
+
+    const { identifier, mobile, resetToken, newPassword } = req.body as {
+      identifier?: string;
+      mobile?: string;
+      resetToken?: string;
+      newPassword?: string;
+    };
+
+    const rawIdentifier = String(identifier || '').trim();
+    const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+    const cleanToken = String(resetToken || '').trim();
+    const rawNewPwd = String(newPassword || '');
+
+    if (!normalizedMobile || !/^[a-f0-9]{48}$/.test(cleanToken)) {
+      res.status(401).json({
+        error: 'Invalid or missing mobile verification session. Please verify your registered mobile number again.',
+      });
+      return;
+    }
+
+    const pwdErr = isStrongPassword(rawNewPwd);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+
+    try {
+      const matchedAccount = await findActiveAccountByRegisteredMobile(
+        admin,
+        normalizedMobile,
+        rawIdentifier || undefined
+      );
+
+      if (!matchedAccount) {
+        res.status(401).json({
+          error: 'No active account matches this registered mobile number.',
+        });
+        return;
+      }
+
+      const challenge = pendingMobileResetTokens.get(matchedAccount.uid);
+      if (!challenge || challenge.expiresAt < now || challenge.mobile !== normalizedMobile) {
+        pendingMobileResetTokens.delete(matchedAccount.uid);
+        res.status(401).json({
+          error: 'Mobile verification expired. Please verify your registered mobile number again.',
+        });
+        return;
+      }
+
+      const candidateDigest = hashMobileResetToken(challenge.uid, normalizedMobile, cleanToken);
+      const candBuf = Buffer.from(candidateDigest, 'hex');
+      const storedBuf = Buffer.from(challenge.digest, 'hex');
+      const valid = candBuf.length === storedBuf.length && crypto.timingSafeEqual(candBuf, storedBuf);
+
+      pendingMobileResetTokens.delete(matchedAccount.uid);
+
+      if (!valid) {
+        res.status(401).json({
+          error: 'Invalid mobile verification token. Please verify your registered mobile number again.',
+        });
+        return;
+      }
+
+      const { error: updErr } = await admin.auth.admin.updateUserById(challenge.uid, {
+        password: rawNewPwd,
+      });
+      if (updErr) {
+        res.status(400).json({ error: updErr.message });
+        return;
+      }
+
+      await admin.from('audit_logs').insert({
+        user_id: challenge.uid,
+        username: challenge.username,
+        action: 'PASSWORD_RESET_MOBILE',
+        details: `User ${challenge.username} reset password via registered mobile verification`,
+        device: 'Web Browser',
+      });
+
+      res.json({
+        ok: true,
+        message: 'Password reset successfully. You can now sign in with your new password.',
+      });
+    } catch (err) {
+      console.error('Mobile password reset error:', err);
+      res.status(500).json({ error: 'Failed to reset password.' });
+    }
+  });
+
+  // ---------- FORGOT PASSWORD VIA REGISTERED MOBILE VERIFICATION + FREE OTP ----------
+  app.post('/api/supabase/auth/forgot/request-otp', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'Server admin credentials are required for OTP password recovery.',
+      });
+      return;
+    }
+
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const ipEntry = otpIpRateWindow.get(clientIp);
+    if (ipEntry && ipEntry.resetAt > now) {
+      if (ipEntry.count >= 8) {
+        res.status(429).json({ error: 'Too many OTP requests. Please try again in 15 minutes.' });
+        return;
+      }
+      ipEntry.count += 1;
+    } else {
+      otpIpRateWindow.set(clientIp, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    }
+
+    const { identifier, mobile } = req.body as { identifier?: string; mobile?: string };
+    const rawIdentifier = String(identifier || '').trim();
+    const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+
+    if (!normalizedMobile) {
+      res.status(400).json({
+        error: 'Enter the exact valid mobile number registered during signup (e.g. 9876543210).',
+      });
+      return;
+    }
+
+    try {
+      const matchedAccount = await findActiveAccountByRegisteredMobile(
+        admin,
+        normalizedMobile,
+        rawIdentifier || undefined
+      );
+
+      if (!matchedAccount) {
+        res.status(400).json({
+          error:
+            'No active account matches this registered mobile number. Only the mobile number given during registration can reset the password.',
+        });
+        return;
+      }
+
+      const challengeKey = `${matchedAccount.uid}:${normalizedMobile}`;
+      const existingChallenge = pendingPasswordOtps.get(challengeKey);
+      if (existingChallenge && now - existingChallenge.lastSentAt < 60_000) {
+        const waitSec = Math.ceil((60_000 - (now - existingChallenge.lastSentAt)) / 1000);
+        res.status(429).json({
+          error: `Please wait ${waitSec}s before requesting another reset.`,
+        });
+        return;
+      }
+
+      const smsCfg = getSmsConfig();
+      const brevoCfg = getBrevoConfig();
+
+      if (smsCfg.configured) {
+        const otp = String(crypto.randomInt(100000, 1000000));
+        const digest = hashOtpChallenge(matchedAccount.uid, normalizedMobile, otp);
+        await sendOtpSms(normalizedMobile, otp);
+
+        pendingPasswordOtps.set(challengeKey, {
+          uid: matchedAccount.uid,
+          username: matchedAccount.username,
+          mobile: normalizedMobile,
+          digest,
+          expiresAt: now + 5 * 60 * 1000,
+          attempts: 0,
+          lastSentAt: now,
+        });
+
+        const maskedMobile = `${normalizedMobile.slice(0, 3)}******${normalizedMobile.slice(-4)}`;
+        res.json({
+          ok: true,
+          mode: 'otp',
+          channel: 'sms',
+          message: `Registered mobile verified! A 6-digit OTP has been sent via SMS to ${maskedMobile}. Valid for 5 minutes.`,
+        });
+        return;
+      }
+
+      if (brevoCfg.configured && matchedAccount.email) {
+        const otp = String(crypto.randomInt(100000, 1000000));
+        const digest = hashOtpChallenge(matchedAccount.uid, normalizedMobile, otp);
+        await sendOtpEmailBrevo(matchedAccount.email, matchedAccount.fullName, otp);
+
+        pendingPasswordOtps.set(challengeKey, {
+          uid: matchedAccount.uid,
+          username: matchedAccount.username,
+          mobile: normalizedMobile,
+          digest,
+          expiresAt: now + 5 * 60 * 1000,
+          attempts: 0,
+          lastSentAt: now,
+        });
+
+        const [localPart, domainPart] = matchedAccount.email.split('@');
+        const maskedEmail = `${localPart.slice(0, 2)}***@${domainPart || '***'}`;
+        res.json({
+          ok: true,
+          mode: 'otp',
+          channel: 'email',
+          message: `Registered mobile verified! A 6-digit OTP has been sent to your registered email (${maskedEmail}). Valid for 5 minutes.`,
+        });
+        return;
+      }
+
+      // Free built-in Supabase Auth recovery after strictly verifying the registered mobile number
+      if (!matchedAccount.email) {
+        res.status(400).json({
+          error: 'This account has no registered email for free recovery delivery.',
+        });
+        return;
+      }
+
+      const anon = createAnonClient(url, anonKey);
+      const redirectTo = getSafeAppRedirectUrl(req);
+      const { error: resetErr } = await anon.auth.resetPasswordForEmail(
+        matchedAccount.email,
+        redirectTo ? { redirectTo } : undefined
+      );
+      if (resetErr) {
+        res.status(502).json({ error: resetErr.message });
+        return;
+      }
+
+      pendingPasswordOtps.set(challengeKey, {
+        uid: matchedAccount.uid,
+        username: matchedAccount.username,
+        mobile: normalizedMobile,
+        digest: '',
+        expiresAt: now + 5 * 60 * 1000,
+        attempts: 0,
+        lastSentAt: now,
+      });
+
+      const [localPart, domainPart] = matchedAccount.email.split('@');
+      const maskedEmail = `${localPart.slice(0, 2)}***@${domainPart || '***'}`;
+      res.json({
+        ok: true,
+        mode: 'recovery_link',
+        channel: 'supabase',
+        message: `Registered mobile number verified! A free password reset link has been sent to your registered email (${maskedEmail}). Click the link in your email to set your new password.`,
+      });
+    } catch (err) {
+      console.error('OTP request error:', err);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to send reset verification.',
+      });
+    }
+  });
+
+  app.post('/api/supabase/auth/forgot/verify-otp', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'Server admin credentials are required for OTP password recovery.',
+      });
+      return;
+    }
+
+    const { identifier, mobile, otp, newPassword } = req.body as {
+      identifier?: string;
+      mobile?: string;
+      otp?: string;
+      newPassword?: string;
+    };
+
+    const rawIdentifier = String(identifier || '').trim();
+    const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+    const cleanOtp = String(otp || '').trim();
+    const rawNewPwd = String(newPassword || '');
+
+    if (!normalizedMobile || !/^\d{6}$/.test(cleanOtp)) {
+      res.status(400).json({ error: 'Valid registered mobile number and 6-digit OTP are required.' });
+      return;
+    }
+    const pwdErr = isStrongPassword(rawNewPwd);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+
+    try {
+      const matchedAccount = await findActiveAccountByRegisteredMobile(
+        admin,
+        normalizedMobile,
+        rawIdentifier || undefined
+      );
+
+      if (!matchedAccount) {
+        res.status(400).json({ error: 'Invalid or expired OTP challenge.' });
+        return;
+      }
+
+      const challengeKey = `${matchedAccount.uid}:${normalizedMobile}`;
+      const challenge = pendingPasswordOtps.get(challengeKey);
+      if (!challenge || !challenge.digest || challenge.expiresAt < Date.now()) {
+        pendingPasswordOtps.delete(challengeKey);
+        res.status(400).json({ error: 'OTP expired or not requested. Please request a new OTP.' });
+        return;
+      }
+
+      if (challenge.attempts >= 5) {
+        pendingPasswordOtps.delete(challengeKey);
+        res.status(429).json({ error: 'Too many invalid OTP attempts. Please request a new OTP.' });
+        return;
+      }
+
+      const candidateDigest = hashOtpChallenge(challenge.uid, normalizedMobile, cleanOtp);
+      const valid = crypto.timingSafeEqual(
+        Buffer.from(candidateDigest, 'hex'),
+        Buffer.from(challenge.digest, 'hex')
+      );
+
+      if (!valid) {
+        challenge.attempts += 1;
+        res.status(400).json({
+          error: `Incorrect OTP. ${Math.max(0, 5 - challenge.attempts)} attempt(s) remaining.`,
+        });
+        return;
+      }
+
+      const { error: updErr } = await admin.auth.admin.updateUserById(challenge.uid, {
+        password: rawNewPwd,
+      });
+      if (updErr) {
+        res.status(400).json({ error: updErr.message });
+        return;
+      }
+
+      pendingPasswordOtps.delete(challengeKey);
+
+      await admin.from('audit_logs').insert({
+        user_id: challenge.uid,
+        username: challenge.username,
+        action: 'PASSWORD_RESET_OTP',
+        details: `User ${challenge.username} reset password via verified registered mobile OTP`,
+        device: 'Web Browser',
+      });
+
+      res.json({ ok: true, message: 'Password reset successfully. You can now sign in.' });
+    } catch (err) {
+      console.error('OTP verify error:', err);
+      res.status(500).json({ error: 'Failed to reset password.' });
+    }
+  });
+
+  app.post('/api/supabase/auth/recovery-update-password', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const { newPassword } = req.body as { newPassword?: string };
+    const rawNewPwd = String(newPassword || '');
+    const pwdErr = isStrongPassword(rawNewPwd);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+
+    try {
+      if (admin) {
+        const { error } = await admin.auth.admin.updateUserById(req.sbAuth!.uid, {
+          password: rawNewPwd,
+        });
+        if (error) {
+          res.status(400).json({ error: error.message });
+          return;
+        }
+      } else {
+        const { error } = await req.sbAuth!.client.auth.updateUser({ password: rawNewPwd });
+        if (error) {
+          res.status(400).json({ error: error.message });
+          return;
+        }
+      }
+
+      await req.sbAuth!.client.from('audit_logs').insert({
+        user_id: req.sbAuth!.uid,
+        username: req.sbAuth!.profile.username,
+        action: 'PASSWORD_RESET_RECOVERY',
+        details: `User ${req.sbAuth!.profile.username} completed mobile-verified password recovery`,
+        device: 'Web Browser',
+      });
+
+      res.json({ ok: true, message: 'Password updated successfully. You can now sign in.' });
+    } catch {
+      res.status(500).json({ error: 'Failed to update password.' });
+    }
+  });
+
+  // ---------- BOOTSTRAP ALL PERSISTED WORKSPACE DATA ----------
+  app.get('/api/supabase/bootstrap', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const client = auth.client;
+    const isAdmin = auth.profile.role === 'admin';
+
+    try {
+      // Paginate cghs_rates in chunks of 1000 so large Excel master lists load completely
+      const cghsMaster: Array<Record<string, unknown>> = [];
+      let offset = 0;
+      const pageSize = 1000;
+      while (offset < 20000) {
+        const { data: rateBatch, error: rateErr } = await client
+          .from('cghs_rates')
+          .select('*')
+          .range(offset, offset + pageSize - 1);
+        if (rateErr) throw rateErr;
+        if (!rateBatch || rateBatch.length === 0) break;
+        for (const r of rateBatch) {
+          const numRate =
+            r.rate !== null && r.rate !== undefined && r.rate !== '' && !Number.isNaN(Number(r.rate))
+              ? Number(r.rate)
+              : r.rate ?? null;
+          cghsMaster.push({
+            id: r.id,
+            sno: r.sno || '',
+            procedure_name: r.procedure_name || '',
+            speciality_classification: r.speciality_classification || '',
+            tier: r.tier || '',
+            facility: r.facility || '',
+            ward: r.ward || '',
+            cghs_code: r.cghs_code || '',
+            rate: numRate,
+            source_file: r.source_file || undefined,
+            import_date: r.import_date || undefined,
+          });
+        }
+        if (rateBatch.length < pageSize) break;
+        offset += pageSize;
+      }
+
+      const [billsRes, cfgRes, draftRes, importRes] = await Promise.all([
+        client.from('bills').select('*').order('audit_date', { ascending: false }),
+        client.from('system_config').select('*').eq('id', 1).maybeSingle(),
+        client.from('user_drafts').select('*').eq('user_id', auth.uid).maybeSingle(),
+        client.from('import_history').select('*').order('created_at', { ascending: false }).limit(50),
+      ]);
+
+      if (billsRes.error) throw billsRes.error;
+      if (cfgRes.error) throw cfgRes.error;
+
+      const bills = (billsRes.data || []).map((b: Record<string, unknown>) => ({
+        id: String(b.id),
+        billRef: String(b.bill_ref || ''),
+        empName: String(b.emp_name || ''),
+        cisfNo: String(b.cisf_no || ''),
+        hospital: String(b.hospital || ''),
+        city: String(b.city || ''),
+        cityClass: String(b.city_class || 'Y-City'),
+        tier: String(b.tier || 'TIER II'),
+        facility: String(b.facility || 'NABH'),
+        ward: String(b.ward || 'GENERAL WARD'),
+        basicPay: Number(b.basic_pay) || 0,
+        entries: Array.isArray(b.entries) ? b.entries : [],
+        totalBilled: Number(b.total_billed) || 0,
+        totalPayable: Number(b.total_payable) || 0,
+        totalDeduction: Number(b.total_deduction) || 0,
+        status: b.status === 'Draft' ? 'Draft' : 'Finalized',
+        auditDate: String(b.audit_date || new Date().toISOString()),
+        auditedBy: String(b.audited_by || ''),
+      }));
+
+      const configRow = cfgRes.data as Record<string, unknown> | null;
+      const config = configRow
+        ? {
+            slab1: Number(configRow.slab1) || 47600,
+            slab2: Number(configRow.slab2) || 63100,
+            sessionTimeout: Number(configRow.session_timeout) || 30,
+            maxAttempts: Number(configRow.max_attempts) || 5,
+            lockoutDuration: Number(configRow.lockout_duration) || 15,
+            requireRegistrationApproval: Boolean(configRow.require_registration_approval),
+          }
+        : null;
+
+      const importHistory = (importRes.data || []).map((h: Record<string, unknown>) => ({
+        date: String(h.created_at || new Date().toISOString()),
+        fileName: String(h.file_name || ''),
+        records: Number(h.records) || 0,
+        user: String(h.imported_by || ''),
+        status: String(h.status || 'Success'),
+      }));
+
+      let users: Array<Record<string, unknown>> = [auth.profile];
+      let auditLog: Array<Record<string, unknown>> = [];
+      let loginHistory: Array<Record<string, unknown>> = [];
+
+      if (isAdmin) {
+        const { url, serviceRoleKey } = getSupabaseEnv();
+        const adminClient = createAdminClient(url, serviceRoleKey);
+        const [usersRes, auditRes, loginRes, authListRes] = await Promise.all([
+          client.from('profiles').select('*').order('created_at', { ascending: false }),
+          client.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(500),
+          client.from('login_history').select('*').order('created_at', { ascending: false }).limit(500),
+          adminClient
+            ? adminClient.auth.admin.listUsers({ page: 1, perPage: 1000 })
+            : Promise.resolve({ data: null }),
+        ]);
+        const mobileByUid = new Map<string, string>();
+        for (const au of authListRes?.data?.users || []) {
+          const mob = normalizeMobileNumber(String(au.user_metadata?.mobile || au.phone || ''));
+          if (mob) mobileByUid.set(au.id, mob);
+        }
+        if (usersRes.data) {
+          users = usersRes.data.map((u: Record<string, unknown>) =>
+            mapProfileRow(u, mobileByUid.get(String(u.id || '')))
+          );
+        }
+        if (auditRes.data) {
+          auditLog = auditRes.data.map((a: Record<string, unknown>) => ({
+            timestamp: String(a.created_at || ''),
+            user: String(a.username || ''),
+            action: String(a.action || ''),
+            details: String(a.details || ''),
+            device: String(a.device || ''),
+          }));
+        }
+        if (loginRes.data) {
+          loginHistory = loginRes.data.map((l: Record<string, unknown>) => ({
+            timestamp: String(l.created_at || ''),
+            username: String(l.username || ''),
+            success: Boolean(l.success),
+            reason: String(l.reason || ''),
+            device: String(l.device || ''),
+          }));
+        }
+      }
+
+      const draftRow = draftRes.data as Record<string, unknown> | null;
+      const savedDraft = draftRow
+        ? {
+            ...(typeof draftRow.draft_data === 'object' && draftRow.draft_data
+              ? (draftRow.draft_data as Record<string, unknown>)
+              : {}),
+            files: Array.isArray(draftRow.files_data) ? draftRow.files_data : [],
+          }
+        : null;
+
+      res.json({
+        profile: auth.profile,
+        bills,
+        cghsMaster,
+        config,
+        importHistory,
+        users,
+        auditLog,
+        loginHistory,
+        savedDraft,
+      });
+    } catch (err) {
+      console.error('Supabase bootstrap error:', err);
+      res.status(500).json({ error: 'Failed to load workspace data from Supabase.' });
+    }
+  });
+
+  // ---------- USER IN-PROGRESS WORK / DRAFT & UPLOADED FILES SYNC ----------
+  app.put('/api/supabase/draft', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const { draft } = req.body as { draft?: Record<string, unknown> };
+    if (!draft || typeof draft !== 'object') {
+      res.status(400).json({ error: 'Invalid draft payload.' });
+      return;
+    }
+
+    try {
+      const files = Array.isArray(draft.files) ? draft.files : [];
+      const draftWithoutFiles = { ...draft };
+      delete draftWithoutFiles.files;
+
+      const { error } = await auth.client.from('user_drafts').upsert(
+        {
+          user_id: auth.uid,
+          draft_data: draftWithoutFiles,
+          files_data: files,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      );
+      if (error) throw error;
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Supabase draft save error:', err);
+      res.status(500).json({ error: 'Failed to save work draft to Supabase.' });
+    }
+  });
+
+  // ---------- BILLS CRUD ----------
+  app.post('/api/supabase/bills', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const { bill } = req.body as { bill?: Record<string, unknown> };
+    if (!bill || !bill.id || !bill.billRef) {
+      res.status(400).json({ error: 'Valid bill record is required.' });
+      return;
+    }
+
+    try {
+      const row = {
+        id: String(bill.id),
+        user_id: auth.uid,
+        bill_ref: String(bill.billRef),
+        emp_name: String(bill.empName || 'Unknown'),
+        cisf_no: String(bill.cisfNo || ''),
+        hospital: String(bill.hospital || 'Unknown'),
+        city: String(bill.city || ''),
+        city_class: String(bill.cityClass || 'Y-City'),
+        tier: String(bill.tier || 'TIER II'),
+        facility: String(bill.facility || 'NABH'),
+        ward: String(bill.ward || 'GENERAL WARD'),
+        basic_pay: Number(bill.basicPay) || 0,
+        entries: Array.isArray(bill.entries) ? bill.entries : [],
+        total_billed: Number(bill.totalBilled) || 0,
+        total_payable: Number(bill.totalPayable) || 0,
+        total_deduction: Number(bill.totalDeduction) || 0,
+        status: bill.status === 'Draft' ? 'Draft' : 'Finalized',
+        audit_date: String(bill.auditDate || new Date().toISOString()),
+        audited_by: String(bill.auditedBy || auth.profile.username),
+      };
+
+      const { error } = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
+      if (error) throw error;
+
+      // Clear saved active draft after saving bill
+      await auth.client.from('user_drafts').delete().eq('user_id', auth.uid);
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Supabase save bill error:', err);
+      res.status(500).json({ error: 'Failed to save bill to Supabase.' });
+    }
+  });
+
+  app.delete('/api/supabase/bills/:id', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const billId = String(req.params.id || '').trim();
+    if (!billId) {
+      res.status(400).json({ error: 'Bill ID is required.' });
+      return;
+    }
+    try {
+      const { error } = await auth.client.from('bills').delete().eq('id', billId);
+      if (error) throw error;
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Supabase delete bill error:', err);
+      res.status(500).json({ error: 'Failed to delete bill.' });
+    }
+  });
+
+  // ---------- EXCEL MASTER IMPORT & HISTORY (ADMIN) ----------
+  app.post('/api/supabase/master-import', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const { records, fileName } = req.body as {
+      records?: Array<Record<string, unknown>>;
+      fileName?: string;
+    };
+
+    if (!Array.isArray(records) || records.length === 0) {
+      res.status(400).json({ error: 'No CGHS rate records provided.' });
+      return;
+    }
+
+    try {
+      // Clear existing master list cleanly and insert fresh Excel records in 500-row batches
+      const { error: delErr } = await auth.client.from('cghs_rates').delete().neq('id', '');
+      if (delErr) throw delErr;
+
+      const chunkSize = 500;
+      for (let i = 0; i < records.length; i += chunkSize) {
+        const batch = records.slice(i, i + chunkSize).map((r, idx) => ({
+          id: String(r.id || `rate-${i + idx + 1}`),
+          sno: String(r.sno || ''),
+          procedure_name: String(r.procedure_name || ''),
+          speciality_classification: String(r.speciality_classification || ''),
+          tier: String(r.tier || ''),
+          facility: String(r.facility || ''),
+          ward: String(r.ward || ''),
+          cghs_code: String(r.cghs_code || ''),
+          rate: r.rate !== null && r.rate !== undefined ? String(r.rate) : null,
+          source_file: String(fileName || r.source_file || 'MASTER LIST.xlsx'),
+          import_date: String(r.import_date || new Date().toISOString()),
+        }));
+        const { error: insErr } = await auth.client.from('cghs_rates').upsert(batch, { onConflict: 'id' });
+        if (insErr) throw insErr;
+      }
+
+      await auth.client.from('import_history').insert({
+        file_name: String(fileName || 'MASTER LIST.xlsx'),
+        records: records.length,
+        imported_by: auth.profile.username,
+        status: 'Success',
+      });
+
+      res.json({ ok: true, count: records.length });
+    } catch (err) {
+      console.error('Supabase master import error:', err);
+      res.status(500).json({ error: 'Failed to save Excel master rates to Supabase.' });
+    }
+  });
+
+  app.delete('/api/supabase/master', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    try {
+      const { error } = await req.sbAuth!.client.from('cghs_rates').delete().neq('id', '');
+      if (error) throw error;
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to clear CGHS master rates.' });
+    }
+  });
+
+  // ---------- SYSTEM CONFIG & AUDIT LOGS ----------
+  app.put('/api/supabase/config', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const { config } = req.body as { config?: Record<string, unknown> };
+    if (!config) {
+      res.status(400).json({ error: 'Missing config payload.' });
+      return;
+    }
+    try {
+      const { error } = await req.sbAuth!.client
+        .from('system_config')
+        .upsert(
+          {
+            id: 1,
+            slab1: Number(config.slab1) || 47600,
+            slab2: Number(config.slab2) || 63100,
+            session_timeout: Number(config.sessionTimeout) || 30,
+            max_attempts: Number(config.maxAttempts) || 5,
+            lockout_duration: Number(config.lockoutDuration) || 15,
+            require_registration_approval: Boolean(config.requireRegistrationApproval),
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'id' }
+        );
+      if (error) throw error;
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to update system configuration.' });
+    }
+  });
+
+  app.post('/api/supabase/audit-log', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const { action, details, device } = req.body as {
+      action?: string;
+      details?: string;
+      device?: string;
+    };
+    if (!action) {
+      res.status(400).json({ error: 'Action is required.' });
+      return;
+    }
+    try {
+      await auth.client.from('audit_logs').insert({
+        user_id: auth.uid,
+        username: auth.profile.username,
+        action: String(action).slice(0, 80),
+        details: String(details || '').slice(0, 500),
+        device: String(device || 'Web Browser').slice(0, 100),
+      });
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to write audit log.' });
+    }
+  });
+
+  // ---------- ADMIN USER MANAGEMENT ----------
+  app.post('/api/supabase/admin/users', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required for Administrator user creation.',
+      });
+      return;
+    }
+
+    const { username, fullName, email, mobile, password, role, status } = req.body as {
+      username?: string;
+      fullName?: string;
+      email?: string;
+      mobile?: string;
+      password?: string;
+      role?: 'admin' | 'user';
+      status?: 'active' | 'inactive';
+    };
+
+    const cleanUsername = String(username || '').trim();
+    const cleanName = String(fullName || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+    const rawPassword = String(password || '');
+
+    if (!cleanUsername || !cleanName || !cleanEmail || !normalizedMobile || !rawPassword) {
+      res.status(400).json({
+        error: 'Username, full name, email, valid mobile number, and password are required.',
+      });
+      return;
+    }
+    const pwdErr = isStrongPassword(rawPassword);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+
+    try {
+      const { data: created, error: createErr } = await admin.auth.admin.createUser({
+        email: cleanEmail,
+        password: rawPassword,
+        email_confirm: true,
+        user_metadata: {
+          username: cleanUsername,
+          full_name: cleanName,
+          mobile: normalizedMobile,
+        },
+      });
+      if (createErr || !created.user) {
+        res.status(400).json({ error: createErr?.message || 'Unable to create user account.' });
+        return;
+      }
+
+      const { error: profErr } = await admin.from('profiles').upsert(
+        {
+          id: created.user.id,
+          username: cleanUsername,
+          full_name: cleanName,
+          email: cleanEmail,
+          role: role === 'admin' ? 'admin' : 'user',
+          status: status === 'inactive' ? 'inactive' : 'active',
+          registered_via: 'admin',
+        },
+        { onConflict: 'id' }
+      );
+      if (profErr) throw profErr;
+      await setProfileMobileBestEffort(admin, created.user.id, normalizedMobile);
+
+      res.json({ ok: true, id: created.user.id });
+    } catch (err) {
+      console.error('Admin create user error:', err);
+      res.status(500).json({ error: 'Failed to create user in Supabase.' });
+    }
+  });
+
+  app.put('/api/supabase/admin/users/:username', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const targetUsername = String(req.params.username || '').trim();
+    const { role, status, fullName, email, mobile } = req.body as {
+      role?: 'admin' | 'user';
+      status?: 'active' | 'inactive';
+      fullName?: string;
+      email?: string;
+      mobile?: string;
+    };
+    if (!targetUsername) {
+      res.status(400).json({ error: 'Target username is required.' });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const writer = admin || req.sbAuth!.client;
+
+    try {
+      const updates: Record<string, unknown> = {};
+      if (role === 'admin' || role === 'user') updates.role = role;
+      if (status === 'active' || status === 'inactive') updates.status = status;
+      if (typeof fullName === 'string' && fullName.trim()) updates.full_name = fullName.trim();
+      if (typeof email === 'string' && email.trim()) updates.email = email.trim().toLowerCase();
+
+      const { data: updatedProf, error } = await writer
+        .from('profiles')
+        .update(updates)
+        .eq('username', targetUsername)
+        .select('id')
+        .maybeSingle();
+      if (error) throw error;
+
+      const normalizedMobile = typeof mobile === 'string' ? normalizeMobileNumber(mobile) : null;
+      if (admin && updatedProf?.id && normalizedMobile) {
+        const { data: existingAuth } = await admin.auth.admin.getUserById(String(updatedProf.id));
+        await admin.auth.admin.updateUserById(String(updatedProf.id), {
+          user_metadata: {
+            ...(existingAuth?.user?.user_metadata || {}),
+            mobile: normalizedMobile,
+          },
+        });
+        await setProfileMobileBestEffort(admin, String(updatedProf.id), normalizedMobile);
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Admin update user error:', err);
+      res.status(500).json({ error: 'Failed to update user account.' });
+    }
+  });
+
+  app.put('/api/supabase/admin/users/:username/password', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const targetUsername = String(req.params.username || '').trim();
+    const { newPassword } = req.body as { newPassword?: string };
+    const rawPwd = String(newPassword || '');
+    const pwdErr = isStrongPassword(rawPwd);
+    if (!targetUsername || pwdErr) {
+      res.status(400).json({ error: pwdErr || 'Valid username and password are required.' });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required to reset user passwords.',
+      });
+      return;
+    }
+
+    try {
+      const { data: prof } = await admin
+        .from('profiles')
+        .select('id')
+        .eq('username', targetUsername)
+        .maybeSingle();
+      if (!prof?.id) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      const { error: updErr } = await admin.auth.admin.updateUserById(String(prof.id), {
+        password: rawPwd,
+      });
+      if (updErr) {
+        res.status(400).json({ error: updErr.message });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Admin password reset error:', err);
+      res.status(500).json({ error: 'Failed to reset user password.' });
+    }
+  });
+
+  app.delete('/api/supabase/admin/users/:username', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const targetUsername = String(req.params.username || '').trim();
+    if (!targetUsername || targetUsername === req.sbAuth!.profile.username) {
+      res.status(400).json({ error: 'Cannot delete this user.' });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required to delete user accounts.',
+      });
+      return;
+    }
+
+    try {
+      const { data: prof } = await admin
+        .from('profiles')
+        .select('id')
+        .eq('username', targetUsername)
+        .maybeSingle();
+
+      if (prof?.id) {
+        await admin.from('profiles').delete().eq('id', String(prof.id));
+        await admin.auth.admin.deleteUser(String(prof.id));
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Admin delete user error:', err);
+      res.status(500).json({ error: 'Failed to delete user account.' });
+    }
+  });
+}

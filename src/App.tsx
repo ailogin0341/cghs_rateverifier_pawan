@@ -1,0 +1,1604 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ClipboardList,
+  Clock,
+  Cog,
+  FileSpreadsheet,
+  FolderOpen,
+  History,
+  KeyRound,
+  LayoutDashboard,
+  LogIn,
+  LogOut,
+  Menu,
+  Plus,
+  Search,
+  Shield,
+  Stethoscope,
+  User as UserIcon,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  AdminSettingsPage,
+  AuditLogPage,
+  LoginHistoryPage,
+  UserManagementPage,
+} from './components/AdminPages';
+import {
+  ChangePasswordModal,
+  FirstLoginModal,
+  ForgotPasswordModal,
+  RecoveryPasswordModal,
+  RegisterUserModal,
+  SessionWarningModal,
+} from './components/AuthModals';
+import { BillHistoryPage } from './components/BillHistoryPage';
+import { DashboardPage } from './components/DashboardPage';
+import { LoginScreen } from './components/LoginScreen';
+import { MasterImportPage } from './components/MasterImportPage';
+import { MobileScannerPage } from './components/MobileScannerPage';
+import { AuditDraft, NewAuditPage } from './components/NewAuditPage';
+import { RateMasterPage } from './components/RateMasterPage';
+import { ToastContainer } from './components/ToastContainer';
+import {
+  AppPage,
+  AuditLogEntry,
+  BillRecord,
+  CghsRate,
+  ImportHistoryEntry,
+  LoginHistoryEntry,
+  SystemConfig,
+  ToastMessage,
+  ToastType,
+  User,
+} from './types/cghs';
+import { getDeviceId, hashPassword, verifyPassword } from './utils/crypto';
+import {
+  clearRememberedSession,
+  DEFAULT_CONFIG,
+  getRememberedUsername,
+  loadPersistedState,
+  PersistedState,
+  savePersistedState,
+  saveRememberedSession,
+} from './utils/storage';
+
+const INITIAL_DRAFT: AuditDraft = {
+  empName: '',
+  cisfNo: '',
+  billRef: '',
+  basicPay: '',
+  wardOverride: '',
+  hospital: '',
+  city: '',
+  cityClass: 'Y-City',
+  tier: 'TIER II',
+  facility: 'NABH',
+  entries: [],
+  files: [],
+};
+
+const PAGE_META: Record<AppPage, { title: string; subtitle: string }> = {
+  dashboard: { title: 'Dashboard', subtitle: 'Overview of audit activities' },
+  newAudit: { title: 'New Bill Audit', subtitle: 'Upload and audit medical bills' },
+  billHistory: { title: 'My Bill History', subtitle: 'Your past audit records' },
+  allBills: { title: 'All Audit Records', subtitle: 'View all audited bills across users' },
+  rateMaster: { title: 'CGHS Rate Master', subtitle: 'Search and browse CGHS rates' },
+  masterImport: { title: 'Import Master Data', subtitle: 'Upload CGHS master Excel' },
+  adminSettings: { title: 'Admin Settings', subtitle: 'Configure APIs, slabs, and security' },
+  userMgmt: { title: 'User Management', subtitle: 'Manage system users and roles' },
+  auditLog: { title: 'Audit Log', subtitle: 'System activity trail' },
+  loginHistory: { title: 'Login History', subtitle: 'All authentication attempts' },
+};
+
+const ADMIN_ONLY_PAGES: AppPage[] = [
+  'masterImport',
+  'allBills',
+  'adminSettings',
+  'userMgmt',
+  'auditLog',
+  'loginHistory',
+];
+
+export default function App() {
+  const [persisted, setPersisted] = useState<PersistedState>(() => loadPersistedState());
+  const [supabaseEnabled, setSupabaseEnabled] = useState(false);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [pendingRememberMe, setPendingRememberMe] = useState(false);
+  const [activePage, setActivePage] = useState<AppPage>('dashboard');
+  const [draft, setDraft] = useState<AuditDraft>(INITIAL_DRAFT);
+  const [draftSessionId, setDraftSessionId] = useState(1);
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [registerOpen, setRegisterOpen] = useState(false);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sessionWarningOpen, setSessionWarningOpen] = useState(false);
+  const [sessionRemainingStr, setSessionRemainingStr] = useState('30:00');
+  const [warningCountdown, setWarningCountdown] = useState(60);
+
+  const lastActivityRef = useRef<number>(Date.now());
+  const warningShownRef = useRef<boolean>(false);
+  const sbAccessTokenRef = useRef<string>('');
+  const sbRefreshTokenRef = useRef<string>('');
+  const sbExpiresAtRef = useRef<number>(0);
+  const recoveryTokenRef = useRef<string>('');
+  const draftHydratedRef = useRef<boolean>(false);
+
+  const addToast = useCallback((message: string, type: ToastType = 'success') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev, { id, message, type }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3800);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const sbFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    if (
+      sbRefreshTokenRef.current &&
+      sbExpiresAtRef.current > 0 &&
+      Date.now() / 1000 > sbExpiresAtRef.current - 60
+    ) {
+      try {
+        const refResp = await fetch('/api/supabase/auth/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: sbRefreshTokenRef.current }),
+        });
+        if (refResp.ok) {
+          const refData = (await refResp.json()) as {
+            accessToken?: string;
+            refreshToken?: string;
+            expiresAt?: number;
+          };
+          if (refData.accessToken) sbAccessTokenRef.current = refData.accessToken;
+          if (refData.refreshToken) sbRefreshTokenRef.current = refData.refreshToken;
+          if (refData.expiresAt) sbExpiresAtRef.current = refData.expiresAt;
+        }
+      } catch {
+        // continue with existing token
+      }
+    }
+
+    const headers = new Headers(init.headers || {});
+    if (sbAccessTokenRef.current) {
+      headers.set('Authorization', `Bearer ${sbAccessTokenRef.current}`);
+    }
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(url, { ...init, headers });
+  }, []);
+
+  const appendAudit = useCallback(
+    (action: string, details: string, actorUsername?: string) => {
+      const entry: AuditLogEntry = {
+        timestamp: new Date().toISOString(),
+        user: actorUsername || currentUser?.username || 'system',
+        action,
+        details,
+        device: getDeviceId(),
+      };
+      setPersisted((prev) => {
+        const nextLog = [entry, ...prev.auditLog].slice(0, 1000);
+        if (!supabaseEnabled) savePersistedState({ auditLog: nextLog });
+        return { ...prev, auditLog: nextLog };
+      });
+      if (supabaseEnabled && sbAccessTokenRef.current) {
+        void sbFetch('/api/supabase/audit-log', {
+          method: 'POST',
+          body: JSON.stringify({ action, details, device: getDeviceId() }),
+        }).catch(() => {});
+      }
+    },
+    [currentUser?.username, supabaseEnabled, sbFetch]
+  );
+
+  const appendLoginHistory = useCallback(
+    (username: string, success: boolean, reason: string) => {
+      const entry: LoginHistoryEntry = {
+        timestamp: new Date().toISOString(),
+        username,
+        success,
+        reason,
+        device: getDeviceId(),
+      };
+      setPersisted((prev) => {
+        const nextHistory = [entry, ...prev.loginHistory].slice(0, 500);
+        if (!supabaseEnabled) savePersistedState({ loginHistory: nextHistory });
+        return { ...prev, loginHistory: nextHistory };
+      });
+    },
+    [supabaseEnabled]
+  );
+
+  // Detect Supabase backend status; only allow local auto-login when Supabase is not enabled
+  useEffect(() => {
+    getDeviceId();
+    if (typeof window !== 'undefined' && window.location.hash) {
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const hashType = hashParams.get('type');
+      const hashToken = hashParams.get('access_token');
+      if (hashType === 'recovery' && hashToken) {
+        recoveryTokenRef.current = hashToken;
+        setRecoveryOpen(true);
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+    let active = true;
+    const initBackendMode = async () => {
+      try {
+        const resp = await fetch('/api/supabase/status');
+        if (resp.ok) {
+          const status = (await resp.json()) as {
+            enabled?: boolean;
+          };
+          if (active && status.enabled) {
+            setSupabaseEnabled(true);
+            clearRememberedSession();
+            return;
+          }
+        }
+      } catch {
+        // keep local fallback when backend status unavailable
+      }
+      if (!active) return;
+      const remembered = getRememberedUsername();
+      if (!remembered) return;
+      const found = persisted.users.find(
+        (u) => u.username.toLowerCase() === remembered.toLowerCase() && u.status === 'active'
+      );
+      if (found) {
+        const updatedUser: User = { ...found, lastLogin: new Date().toISOString() };
+        setPersisted((prev) => {
+          const nextUsers = prev.users.map((u) =>
+            u.username === found.username ? updatedUser : u
+          );
+          savePersistedState({ users: nextUsers });
+          return { ...prev, users: nextUsers };
+        });
+        setCurrentUser(updatedUser);
+        lastActivityRef.current = Date.now();
+        appendAudit('AUTO_LOGIN', `Auto-login for ${found.username}`, found.username);
+      } else {
+        clearRememberedSession();
+      }
+    };
+    void initBackendMode();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const performLogout = useCallback(
+    (forced = false) => {
+      if (currentUser) {
+        appendAudit(
+          'LOGOUT',
+          `User ${currentUser.username} signed out${forced ? ' (session expired)' : ''}`,
+          currentUser.username
+        );
+        if (!supabaseEnabled) {
+          appendLoginHistory(
+            currentUser.username,
+            true,
+            forced ? 'Session expired' : 'User logout'
+          );
+        }
+      }
+      sbAccessTokenRef.current = '';
+      sbRefreshTokenRef.current = '';
+      sbExpiresAtRef.current = 0;
+      draftHydratedRef.current = false;
+      clearRememberedSession();
+      setCurrentUser(null);
+      setDraft(INITIAL_DRAFT);
+      setDraftSessionId((n) => n + 1);
+      setPendingRememberMe(false);
+      setSessionWarningOpen(false);
+      setChangePwdOpen(false);
+      setForgotOpen(false);
+      warningShownRef.current = false;
+      setActivePage('dashboard');
+      addToast(
+        forced ? 'Session expired due to inactivity.' : 'Signed out successfully.',
+        forced ? 'warning' : 'info'
+      );
+    },
+    [currentUser, supabaseEnabled, appendAudit, appendLoginHistory, addToast]
+  );
+
+  // Auto-save active work draft & uploaded bill documents to Supabase across sessions
+  useEffect(() => {
+    if (!supabaseEnabled || !currentUser || !draftHydratedRef.current || !sbAccessTokenRef.current) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void sbFetch('/api/supabase/draft', {
+        method: 'PUT',
+        body: JSON.stringify({ draft }),
+      }).catch(() => {});
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [draft, supabaseEnabled, currentUser, sbFetch]);
+
+  // Activity listeners and session expiry timer
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const resetActivity = () => {
+      if (!warningShownRef.current) {
+        lastActivityRef.current = Date.now();
+      }
+    };
+
+    const events = ['click', 'keydown', 'mousemove', 'scroll'] as const;
+    events.forEach((evt) => window.addEventListener(evt, resetActivity));
+
+    const timeoutMs = Math.max(5, persisted.config.sessionTimeout || 30) * 60 * 1000;
+    const interval = window.setInterval(() => {
+      const elapsed = Date.now() - lastActivityRef.current;
+      const remaining = Math.max(0, timeoutMs - elapsed);
+      const mins = Math.floor(remaining / 60000);
+      const secs = Math.floor((remaining % 60000) / 1000);
+      setSessionRemainingStr(`${mins}:${secs.toString().padStart(2, '0')}`);
+
+      if (remaining <= 60000 && remaining > 0) {
+        warningShownRef.current = true;
+        setSessionWarningOpen(true);
+        setWarningCountdown(Math.ceil(remaining / 1000));
+      }
+
+      if (remaining <= 0) {
+        window.clearInterval(interval);
+        performLogout(true);
+      }
+    }, 1000);
+
+    return () => {
+      events.forEach((evt) => window.removeEventListener(evt, resetActivity));
+      window.clearInterval(interval);
+    };
+  }, [currentUser, persisted.config.sessionTimeout, performLogout]);
+
+  const extendSession = () => {
+    lastActivityRef.current = Date.now();
+    warningShownRef.current = false;
+    setSessionWarningOpen(false);
+    addToast('Session extended.', 'success');
+  };
+
+  // ---------- AUTH HANDLERS ----------
+  const handleLogin = async (
+    username: string,
+    password: string,
+    rememberMe: boolean
+  ): Promise<{ ok: boolean; error?: string; lockedMessage?: string }> => {
+    if (supabaseEnabled) {
+      try {
+        const resp = await fetch('/api/supabase/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            identifier: username.trim(),
+            password,
+            device: getDeviceId(),
+          }),
+        });
+        const data = (await resp.json()) as {
+          accessToken?: string;
+          refreshToken?: string;
+          expiresAt?: number;
+          user?: {
+            username: string;
+            fullName: string;
+            email: string;
+            mobile?: string;
+            role: 'admin' | 'user';
+            status: 'active' | 'inactive';
+            registeredVia: 'self' | 'admin';
+            lastLogin: string | null;
+            createdAt: string;
+          };
+          error?: string;
+        };
+        if (!resp.ok || !data.accessToken || !data.user) {
+          return { ok: false, error: data.error || 'Invalid email/username or password.' };
+        }
+
+        sbAccessTokenRef.current = data.accessToken;
+        sbRefreshTokenRef.current = data.refreshToken || '';
+        sbExpiresAtRef.current = data.expiresAt || 0;
+
+        // Hydrate saved Excel rates, bills, drafts, config, and admin logs from Supabase
+        const bootResp = await sbFetch('/api/supabase/bootstrap');
+        if (bootResp.ok) {
+          const boot = (await bootResp.json()) as {
+            bills?: BillRecord[];
+            cghsMaster?: CghsRate[];
+            config?: Partial<SystemConfig> | null;
+            importHistory?: ImportHistoryEntry[];
+            users?: Array<{
+              username: string;
+              fullName: string;
+              email: string;
+              mobile?: string;
+              role: 'admin' | 'user';
+              status: 'active' | 'inactive';
+              registeredVia: 'self' | 'admin';
+              lastLogin: string | null;
+              createdAt: string;
+            }>;
+            auditLog?: AuditLogEntry[];
+            loginHistory?: LoginHistoryEntry[];
+            savedDraft?: Partial<AuditDraft> | null;
+          };
+
+          setPersisted((prev) => ({
+            ...prev,
+            bills: Array.isArray(boot.bills) ? boot.bills : [],
+            cghsMaster: Array.isArray(boot.cghsMaster) ? boot.cghsMaster : [],
+            config: boot.config ? { ...prev.config, ...boot.config } : prev.config,
+            importHistory: Array.isArray(boot.importHistory) ? boot.importHistory : [],
+            users: Array.isArray(boot.users)
+              ? boot.users.map((u) => ({
+                  ...u,
+                  passwordHash: '',
+                  mustChangePassword: false,
+                  failedAttempts: 0,
+                  lockedUntil: null,
+                }))
+              : prev.users,
+            auditLog: Array.isArray(boot.auditLog) ? boot.auditLog : [],
+            loginHistory: Array.isArray(boot.loginHistory) ? boot.loginHistory : [],
+          }));
+
+          if (boot.savedDraft) {
+            setDraft({ ...INITIAL_DRAFT, ...boot.savedDraft });
+            setDraftSessionId((n) => n + 1);
+          } else {
+            setDraft(INITIAL_DRAFT);
+          }
+          draftHydratedRef.current = true;
+        }
+
+        const loggedUser: User = {
+          username: data.user.username,
+          passwordHash: '',
+          fullName: data.user.fullName,
+          email: data.user.email,
+          mobile: data.user.mobile,
+          role: data.user.role,
+          status: data.user.status,
+          mustChangePassword: false,
+          failedAttempts: 0,
+          lockedUntil: null,
+          lastLogin: data.user.lastLogin,
+          registeredVia: data.user.registeredVia,
+          createdAt: data.user.createdAt,
+        };
+
+        lastActivityRef.current = Date.now();
+        warningShownRef.current = false;
+        setCurrentUser(loggedUser);
+        setActivePage('dashboard');
+        addToast(`Welcome back, ${loggedUser.fullName}! Saved data restored.`, 'success');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Unable to connect to authentication server.' };
+      }
+    }
+    const user = persisted.users.find(
+      (u) => u.username.toLowerCase() === username.toLowerCase()
+    );
+
+    if (!user) {
+      appendLoginHistory(username, false, 'User not found');
+      return { ok: false, error: 'Invalid username or password.' };
+    }
+
+    if (user.status !== 'active') {
+      appendLoginHistory(username, false, 'Account inactive');
+      const isPendingApproval = user.registeredVia === 'self' && !user.lastLogin;
+      return {
+        ok: false,
+        error: isPendingApproval
+          ? 'Your registration is pending Administrator activation. Contact admin.'
+          : 'Account is deactivated. Contact administrator.',
+      };
+    }
+
+    if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
+      const remainingMins = Math.ceil(
+        (new Date(user.lockedUntil).getTime() - Date.now()) / 60000
+      );
+      appendLoginHistory(username, false, 'Account locked');
+      return {
+        ok: false,
+        lockedMessage: `Account locked due to too many failed attempts. Try again in ${remainingMins} minute(s).`,
+      };
+    }
+
+    const valid = await verifyPassword(password, user.passwordHash);
+    if (!valid) {
+      const nextAttempts = (user.failedAttempts || 0) + 1;
+      const maxAttempts = persisted.config.maxAttempts || 5;
+      const lockoutMins = persisted.config.lockoutDuration || 15;
+
+      if (nextAttempts >= maxAttempts) {
+        const lockedUntil = new Date(Date.now() + lockoutMins * 60000).toISOString();
+        setPersisted((prev) => {
+          const nextUsers = prev.users.map((u) =>
+            u.username === user.username
+              ? { ...u, failedAttempts: 0, lockedUntil }
+              : u
+          );
+          savePersistedState({ users: nextUsers });
+          return { ...prev, users: nextUsers };
+        });
+        appendLoginHistory(
+          username,
+          false,
+          `Account locked (${maxAttempts} failed attempts)`
+        );
+        return {
+          ok: false,
+          lockedMessage: `Account locked for ${lockoutMins} minutes due to ${maxAttempts} failed attempts.`,
+        };
+      } else {
+        setPersisted((prev) => {
+          const nextUsers = prev.users.map((u) =>
+            u.username === user.username ? { ...u, failedAttempts: nextAttempts } : u
+          );
+          savePersistedState({ users: nextUsers });
+          return { ...prev, users: nextUsers };
+        });
+        appendLoginHistory(username, false, `Wrong password (attempt ${nextAttempts})`);
+        return {
+          ok: false,
+          error: `Invalid password. ${maxAttempts - nextAttempts} attempt(s) remaining.`,
+        };
+      }
+    }
+
+    const loggedInUser: User = {
+      ...user,
+      failedAttempts: 0,
+      lockedUntil: null,
+      lastLogin: new Date().toISOString(),
+    };
+
+    setPersisted((prev) => {
+      const nextUsers = prev.users.map((u) =>
+        u.username === user.username ? loggedInUser : u
+      );
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+
+    appendLoginHistory(user.username, true, 'Success');
+    appendAudit('LOGIN_SUCCESS', `User ${user.username} signed in`, user.username);
+
+    lastActivityRef.current = Date.now();
+    warningShownRef.current = false;
+    setCurrentUser(loggedInUser);
+    setActivePage('dashboard');
+
+    if (loggedInUser.mustChangePassword) {
+      setPendingRememberMe(rememberMe);
+    } else if (rememberMe) {
+      saveRememberedSession(loggedInUser.username);
+    }
+
+    addToast(`Welcome, ${loggedInUser.fullName}!`, 'success');
+    return { ok: true };
+  };
+
+  const handleFirstPasswordChange = async (
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser) return { ok: false, error: 'No active session.' };
+    const newHash = await hashPassword(newPassword);
+    const updatedUser: User = {
+      ...currentUser,
+      passwordHash: newHash,
+      mustChangePassword: false,
+      lastPasswordChange: new Date().toISOString(),
+    };
+
+    setPersisted((prev) => {
+      const nextUsers = prev.users.map((u) =>
+        u.username === currentUser.username ? updatedUser : u
+      );
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+
+    setCurrentUser(updatedUser);
+    if (pendingRememberMe) {
+      saveRememberedSession(updatedUser.username);
+      setPendingRememberMe(false);
+    }
+    appendAudit(
+      'PASSWORD_CHANGE',
+      `User ${updatedUser.username} completed initial password change`,
+      updatedUser.username
+    );
+    addToast('Password updated successfully.', 'success');
+    return { ok: true };
+  };
+
+  const handleChangeOwnPassword = async (
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser) return { ok: false, error: 'No active session.' };
+    if (supabaseEnabled) {
+      try {
+        const resp = await sbFetch('/api/supabase/auth/change-password', {
+          method: 'POST',
+          body: JSON.stringify({ currentPassword, newPassword }),
+        });
+        const data = (await resp.json()) as { ok?: boolean; error?: string };
+        if (!resp.ok) {
+          return { ok: false, error: data.error || 'Could not update password.' };
+        }
+        addToast('Password updated successfully.', 'success');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error while updating password.' };
+      }
+    }
+    const valid = await verifyPassword(currentPassword, currentUser.passwordHash);
+    if (!valid) {
+      return { ok: false, error: 'Current password is incorrect.' };
+    }
+    const newHash = await hashPassword(newPassword);
+    const updatedUser: User = {
+      ...currentUser,
+      passwordHash: newHash,
+      mustChangePassword: false,
+      lastPasswordChange: new Date().toISOString(),
+    };
+
+    setPersisted((prev) => {
+      const nextUsers = prev.users.map((u) =>
+        u.username === currentUser.username ? updatedUser : u
+      );
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+    setCurrentUser(updatedUser);
+    appendAudit(
+      'PASSWORD_CHANGE',
+      `User ${updatedUser.username} changed password`,
+      updatedUser.username
+    );
+    addToast('Password updated successfully.', 'success');
+    return { ok: true };
+  };
+
+  const handleForgotPassword = async (
+    username: string,
+    adminKey: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (adminKey !== persisted.config.adminSecretKey) {
+      return { ok: false, error: 'Invalid admin secret key.' };
+    }
+    const target = persisted.users.find(
+      (u) => u.username.toLowerCase() === username.toLowerCase()
+    );
+    if (!target) {
+      return { ok: false, error: 'Username not found.' };
+    }
+    const newHash = await hashPassword(newPassword);
+    setPersisted((prev) => {
+      const nextUsers = prev.users.map((u) =>
+        u.username === target.username
+          ? {
+              ...u,
+              passwordHash: newHash,
+              mustChangePassword: false,
+              failedAttempts: 0,
+              lockedUntil: null,
+              lastPasswordChange: new Date().toISOString(),
+            }
+          : u
+      );
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+    appendAudit('PASSWORD_RESET', `Password reset via secret key for ${target.username}`);
+    addToast('Password reset successfully. You can now sign in.', 'success');
+    return { ok: true };
+  };
+
+  const handleVerifyForgotMobile = async (
+    identifier: string,
+    mobile: string
+  ): Promise<{
+    ok: boolean;
+    resetToken?: string;
+    username?: string;
+    message?: string;
+    error?: string;
+  }> => {
+    try {
+      const resp = await fetch('/api/supabase/auth/forgot/verify-mobile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, mobile }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        resetToken?: string;
+        username?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.resetToken) {
+        return { ok: false, error: data.error || 'Could not verify registered mobile number.' };
+      }
+      addToast(data.message || 'Registered mobile verified.', 'success');
+      return {
+        ok: true,
+        resetToken: data.resetToken,
+        username: data.username,
+        message: data.message,
+      };
+    } catch {
+      return { ok: false, error: 'Network error while verifying mobile number.' };
+    }
+  };
+
+  const handleRecoveryUpdatePassword = async (
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const token = recoveryTokenRef.current;
+    if (!token) {
+      return { ok: false, error: 'Recovery link expired. Please request a new reset.' };
+    }
+    try {
+      const resp = await fetch('/api/supabase/auth/recovery-update-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ newPassword }),
+      });
+      const data = (await resp.json()) as { message?: string; error?: string };
+      if (!resp.ok) {
+        return { ok: false, error: data.error || 'Failed to update password.' };
+      }
+      recoveryTokenRef.current = '';
+      addToast(data.message || 'Password updated successfully. You can now sign in.', 'success');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while updating password.' };
+    }
+  };
+
+  const handleResetForgotPassword = async (payload: {
+    identifier: string;
+    mobile: string;
+    resetToken: string;
+    newPassword: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const resp = await fetch('/api/supabase/auth/forgot/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!resp.ok) {
+        return { ok: false, error: data.error || 'Password reset failed.' };
+      }
+      addToast(data.message || 'Password reset successfully. You can now sign in.', 'success');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while resetting password.' };
+    }
+  };
+
+  const handleRegisterUser = async (payload: {
+    fullName: string;
+    username: string;
+    email: string;
+    mobile: string;
+    password: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (supabaseEnabled) {
+      try {
+        const resp = await fetch('/api/supabase/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+        };
+        if (!resp.ok) {
+          return { ok: false, error: data.error || 'Registration failed.' };
+        }
+        addToast(data.message || 'Account registered! You can now sign in.', 'success');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error while creating account.' };
+      }
+    }
+    const trimmedUser = payload.username.trim();
+    const trimmedEmail = payload.email.trim();
+    const trimmedMobile = payload.mobile.trim();
+    const duplicateUser = persisted.users.some(
+      (u) => u.username.toLowerCase() === trimmedUser.toLowerCase()
+    );
+    if (duplicateUser) {
+      return { ok: false, error: 'Username already exists. Choose a different username.' };
+    }
+    if (
+      trimmedEmail &&
+      persisted.users.some((u) => u.email.toLowerCase() === trimmedEmail.toLowerCase())
+    ) {
+      return { ok: false, error: 'An account with this email already exists.' };
+    }
+
+    const requireApproval = Boolean(persisted.config.requireRegistrationApproval);
+    const passwordHash = await hashPassword(payload.password);
+    const newUser: User = {
+      username: trimmedUser,
+      passwordHash,
+      fullName: payload.fullName.trim(),
+      email: trimmedEmail,
+      mobile: trimmedMobile,
+      role: 'user',
+      status: requireApproval ? 'inactive' : 'active',
+      mustChangePassword: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+      lastLogin: null,
+      registeredVia: 'self',
+      createdAt: new Date().toISOString(),
+    };
+
+    setPersisted((prev) => {
+      const nextUsers = [...prev.users, newUser];
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+
+    appendAudit(
+      'USER_REGISTER',
+      `New user ${trimmedUser} registered (${requireApproval ? 'pending approval' : 'active'})`,
+      trimmedUser
+    );
+    addToast(
+      requireApproval
+        ? 'Registration submitted. Administrator approval is required before sign-in.'
+        : 'Account registered successfully! You can now sign in.',
+      'success'
+    );
+    return { ok: true };
+  };
+
+  // ---------- APP NAVIGATION & DATA HANDLERS ----------
+  const handleNavigate = (page: AppPage) => {
+    if (ADMIN_ONLY_PAGES.includes(page) && currentUser?.role !== 'admin') {
+      addToast('Access denied. Administrator privileges required.', 'error');
+      appendAudit('ACCESS_DENIED', `Attempted access to ${page}`);
+      return;
+    }
+    setActivePage(page);
+    setSidebarOpen(false);
+  };
+
+  const handleSaveBill = (bill: BillRecord) => {
+    let wasUpdated = false;
+    setPersisted((prev) => {
+      const existingIdx = prev.bills.findIndex((b) => b.billRef === bill.billRef);
+      wasUpdated = existingIdx >= 0;
+      const nextBills =
+        existingIdx >= 0
+          ? prev.bills.map((b, i) => (i === existingIdx ? bill : b))
+          : [...prev.bills, bill];
+      if (!supabaseEnabled) savePersistedState({ bills: nextBills });
+      return { ...prev, bills: nextBills };
+    });
+    if (supabaseEnabled) {
+      void sbFetch('/api/supabase/bills', {
+        method: 'POST',
+        body: JSON.stringify({ bill }),
+      }).then(async (r) => {
+        if (!r.ok) addToast('Warning: Could not sync bill to Supabase.', 'warning');
+      });
+    }
+    appendAudit('BILL_SAVE', `Saved bill ${bill.billRef}`);
+    addToast(
+      wasUpdated
+        ? 'Bill updated. Ready for new bill entry.'
+        : 'Bill saved. Ready for new bill entry.',
+      'success'
+    );
+    setDraft(INITIAL_DRAFT);
+    setDraftSessionId((n) => n + 1);
+    setActivePage('newAudit');
+  };
+
+  const handleLoadBillForEdit = (billId: string) => {
+    const bill = persisted.bills.find((b) => b.id === billId);
+    if (!bill) return;
+    if (currentUser?.role !== 'admin' && bill.auditedBy !== currentUser?.username) {
+      addToast('Access denied.', 'error');
+      return;
+    }
+    setDraft({
+      empName: bill.empName,
+      cisfNo: bill.cisfNo,
+      billRef: bill.billRef,
+      basicPay: String(bill.basicPay || ''),
+      wardOverride: bill.ward || '',
+      hospital: bill.hospital,
+      city: bill.city,
+      cityClass: bill.cityClass,
+      tier: bill.tier,
+      facility: bill.facility,
+      entries: bill.entries,
+      files: [],
+    });
+    setDraftSessionId((n) => n + 1);
+    setActivePage('newAudit');
+    addToast(`Loaded bill ${bill.billRef} for editing.`, 'info');
+  };
+
+  const handleDeleteBill = (billId: string) => {
+    const bill = persisted.bills.find((b) => b.id === billId);
+    if (!bill) return;
+    if (currentUser?.role !== 'admin' && bill.auditedBy !== currentUser?.username) {
+      addToast('Access denied.', 'error');
+      return;
+    }
+    const nextBills = persisted.bills.filter((b) => b.id !== billId);
+    setPersisted((prev) => {
+      if (!supabaseEnabled) savePersistedState({ bills: nextBills });
+      return { ...prev, bills: nextBills };
+    });
+    if (supabaseEnabled) {
+      void sbFetch(`/api/supabase/bills/${encodeURIComponent(billId)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+    }
+    appendAudit('BILL_DELETE', `Deleted bill ${bill.billRef}`);
+    addToast(`Deleted bill ${bill.billRef}.`, 'info');
+  };
+
+  const handleImportMaster = (
+    records: CghsRate[],
+    fileName: string,
+    _skippedHeaders: number
+  ) => {
+    const historyEntry: ImportHistoryEntry = {
+      date: new Date().toISOString(),
+      fileName,
+      records: records.length,
+      user: currentUser?.username || 'system',
+      status: 'Success',
+    };
+    setPersisted((prev) => {
+      const nextHistory = [historyEntry, ...prev.importHistory];
+      if (!supabaseEnabled) {
+        savePersistedState({ cghsMaster: records, importHistory: nextHistory });
+      }
+      return { ...prev, cghsMaster: records, importHistory: nextHistory };
+    });
+    if (supabaseEnabled) {
+      void sbFetch('/api/supabase/master-import', {
+        method: 'POST',
+        body: JSON.stringify({ records, fileName }),
+      }).then(async (r) => {
+        if (!r.ok) {
+          addToast('Failed to sync Excel Master rates to Supabase.', 'error');
+        } else {
+          addToast('Excel Master rates saved to Supabase database.', 'success');
+        }
+      });
+    }
+    appendAudit('MASTER_IMPORT', `Imported ${records.length} records from ${fileName}`);
+    addToast(`${records.length.toLocaleString('en-IN')} CGHS rates imported.`, 'success');
+  };
+
+  const handleClearMaster = () => {
+    setPersisted((prev) => {
+      if (!supabaseEnabled) savePersistedState({ cghsMaster: [] });
+      return { ...prev, cghsMaster: [] };
+    });
+    if (supabaseEnabled) {
+      void sbFetch('/api/supabase/master', { method: 'DELETE' }).catch(() => {});
+    }
+    appendAudit('MASTER_CLEAR', 'Cleared CGHS master database');
+    addToast('Master database cleared.', 'info');
+  };
+
+  const handleSaveConfig = (nextConfig: SystemConfig, message: string) => {
+    setPersisted((prev) => {
+      if (!supabaseEnabled) savePersistedState({ config: nextConfig });
+      return { ...prev, config: nextConfig };
+    });
+    if (supabaseEnabled) {
+      void sbFetch('/api/supabase/config', {
+        method: 'PUT',
+        body: JSON.stringify({ config: nextConfig }),
+      }).catch(() => {});
+    }
+    appendAudit('CONFIG_UPDATE', message);
+    addToast(message, 'success');
+  };
+
+  const handleExportAllData = () => {
+    const payload = {
+      ...persisted,
+      exportDate: new Date().toISOString(),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `CGHS_Full_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    addToast('Full backup exported.', 'success');
+  };
+
+  const handleRestoreBackup = (jsonText: string) => {
+    try {
+      const data = JSON.parse(jsonText) as Partial<PersistedState>;
+      const next: PersistedState = {
+        users: Array.isArray(data.users) && data.users.length > 0 ? data.users : persisted.users,
+        bills: Array.isArray(data.bills) ? data.bills : persisted.bills,
+        cghsMaster: Array.isArray(data.cghsMaster) ? data.cghsMaster : persisted.cghsMaster,
+        config: data.config ? { ...DEFAULT_CONFIG, ...data.config } : persisted.config,
+        auditLog: Array.isArray(data.auditLog) ? data.auditLog : persisted.auditLog,
+        loginHistory: Array.isArray(data.loginHistory)
+          ? data.loginHistory
+          : persisted.loginHistory,
+        importHistory: Array.isArray(data.importHistory)
+          ? data.importHistory
+          : persisted.importHistory,
+      };
+      savePersistedState(next);
+      setPersisted(next);
+      appendAudit('DATA_RESTORE', 'Restored system data from backup JSON');
+      addToast('Backup restored successfully.', 'success');
+    } catch {
+      addToast('Invalid backup JSON file.', 'error');
+    }
+  };
+
+  // ---------- MOBILE CAMERA QR & UPLOAD PORTAL ROUTE ----------
+  const mobileParams = React.useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+    if (
+      pathname === '/mobile' ||
+      params.get('mobile') === '1' ||
+      params.get('mobileScan') === '1'
+    ) {
+      return {
+        sessionId: params.get('sid') || '',
+        token: params.get('t') || '',
+      };
+    }
+    return null;
+  }, []);
+
+  if (mobileParams) {
+    return <MobileScannerPage sessionId={mobileParams.sessionId} token={mobileParams.token} />;
+  }
+
+  // ---------- RENDER ----------
+  if (!currentUser) {
+    return (
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <LoginScreen
+          onLogin={handleLogin}
+          onOpenForgot={() => setForgotOpen(true)}
+          onOpenRegister={() => setRegisterOpen(true)}
+        />
+        <ForgotPasswordModal
+          open={forgotOpen}
+          supabaseEnabled={supabaseEnabled}
+          onClose={() => setForgotOpen(false)}
+          onVerifyMobile={handleVerifyForgotMobile}
+          onDirectMobileReset={handleResetForgotPassword}
+          onSubmit={handleForgotPassword}
+        />
+        <RecoveryPasswordModal
+          open={recoveryOpen}
+          onClose={() => {
+            recoveryTokenRef.current = '';
+            setRecoveryOpen(false);
+          }}
+          onSubmit={handleRecoveryUpdatePassword}
+        />
+        <RegisterUserModal
+          open={registerOpen}
+          requireApproval={Boolean(persisted.config.requireRegistrationApproval)}
+          onClose={() => setRegisterOpen(false)}
+          onSubmit={handleRegisterUser}
+        />
+      </>
+    );
+  }
+
+  const isAdmin = currentUser.role === 'admin';
+  const todayLabel = new Date().toLocaleDateString('en-IN', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+
+  const navItemClass = (page: AppPage) =>
+    `w-full flex items-center gap-3 px-4 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
+      activePage === page
+        ? 'bg-blue-700 text-white'
+        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+    }`;
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex">
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+
+      {/* Mobile/Narrow Window Backdrop */}
+      {sidebarOpen && (
+        <div
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 bg-slate-900/60 z-20 md:hidden"
+        />
+      )}
+
+      {/* Sidebar */}
+      <aside
+        className={`w-64 bg-slate-900 text-white flex flex-col fixed inset-y-0 left-0 z-30 border-r border-slate-800 transition-transform md:translate-x-0 ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 bg-blue-700 rounded-lg flex items-center justify-center shrink-0">
+              <Shield className="w-5 h-5 text-white" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-display font-bold text-sm truncate">CISF CGHS Audit</div>
+              <div className="text-xs text-slate-400 truncate">Reimbursement Cell</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close navigation menu"
+            className="md:hidden p-1 text-slate-400 hover:text-white rounded"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+          <div className="px-3 pt-2 pb-1 text-[11px] font-semibold text-slate-500">
+            Workspace
+          </div>
+          <button
+            type="button"
+            onClick={() => handleNavigate('dashboard')}
+            className={navItemClass('dashboard')}
+          >
+            <LayoutDashboard className="w-4 h-4 shrink-0" />
+            <span>Dashboard</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleNavigate('newAudit')}
+            className={navItemClass('newAudit')}
+          >
+            <Stethoscope className="w-4 h-4 shrink-0" />
+            <span>New Bill Audit</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleNavigate('billHistory')}
+            className={navItemClass('billHistory')}
+          >
+            <History className="w-4 h-4 shrink-0" />
+            <span>My Bill History</span>
+          </button>
+
+          <div className="px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500">
+            Rate Master
+          </div>
+          <button
+            type="button"
+            onClick={() => handleNavigate('rateMaster')}
+            className={navItemClass('rateMaster')}
+          >
+            <Search className="w-4 h-4 shrink-0" />
+            <span>CGHS Rate Master</span>
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => handleNavigate('masterImport')}
+              className={navItemClass('masterImport')}
+            >
+              <FileSpreadsheet className="w-4 h-4 shrink-0" />
+              <span>Import Master</span>
+            </button>
+          )}
+
+          {isAdmin && (
+            <>
+              <div className="px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500">
+                Administration
+              </div>
+              <button
+                type="button"
+                onClick={() => handleNavigate('allBills')}
+                className={navItemClass('allBills')}
+              >
+                <FolderOpen className="w-4 h-4 shrink-0" />
+                <span>All Audit Records</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNavigate('adminSettings')}
+                className={navItemClass('adminSettings')}
+              >
+                <Cog className="w-4 h-4 shrink-0" />
+                <span>Admin Settings</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNavigate('userMgmt')}
+                className={navItemClass('userMgmt')}
+              >
+                <Users className="w-4 h-4 shrink-0" />
+                <span>User Management</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNavigate('auditLog')}
+                className={navItemClass('auditLog')}
+              >
+                <ClipboardList className="w-4 h-4 shrink-0" />
+                <span>Audit Log</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNavigate('loginHistory')}
+                className={navItemClass('loginHistory')}
+              >
+                <LogIn className="w-4 h-4 shrink-0" />
+                <span>Login History</span>
+              </button>
+            </>
+          )}
+        </nav>
+
+        {/* User Footer */}
+        <div className="p-3 border-t border-slate-800 space-y-2.5">
+          <div className="flex items-center gap-2.5 px-1">
+            <div className="w-8 h-8 bg-slate-800 border border-slate-700 rounded-full flex items-center justify-center shrink-0">
+              <UserIcon className="w-4 h-4 text-slate-300" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-white truncate">
+                {currentUser.fullName}
+              </div>
+              <div className="text-xs text-slate-400 truncate">
+                {isAdmin ? 'Administrator' : 'Auditor'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between px-1 text-xs text-slate-400 tabular-nums">
+            <span className="flex items-center gap-1">
+              <Clock className="w-3.5 h-3.5" />
+              <span>Session</span>
+            </span>
+            <span className="font-mono">{sessionRemainingStr}</span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => setChangePwdOpen(true)}
+              className="flex items-center justify-center gap-1 py-1.5 px-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium whitespace-nowrap"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Password</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => performLogout(false)}
+              className="flex items-center justify-center gap-1 py-1.5 px-2 bg-slate-800 hover:bg-red-700 text-slate-200 rounded-lg text-xs font-medium whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 md:ml-64 min-w-0 flex flex-col">
+        <header className="bg-white border-b border-slate-200 sticky top-0 z-20 px-4 sm:px-6 py-3 flex items-center justify-between flex-wrap gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open navigation menu"
+              className="md:hidden p-2 border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-100 shrink-0"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <div className="min-w-0">
+              <h2 className="font-display text-lg font-bold text-slate-900 truncate">
+                {PAGE_META[activePage].title}
+              </h2>
+              <p className="text-xs text-slate-500 truncate">
+                {PAGE_META[activePage].subtitle}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0 flex-wrap">
+            <span className="hidden lg:inline text-xs text-slate-500 tabular-nums whitespace-nowrap">
+              {todayLabel}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleNavigate('newAudit')}
+              className="bg-blue-700 hover:bg-blue-800 text-white px-3 sm:px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>New Audit</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => performLogout(false)}
+              className="border border-slate-300 hover:bg-slate-100 text-slate-700 px-3 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="p-6 flex-1">
+          {activePage === 'dashboard' && (
+            <DashboardPage
+              currentUser={currentUser}
+              bills={persisted.bills}
+              masterCount={persisted.cghsMaster.length}
+              config={persisted.config}
+              onNavigate={handleNavigate}
+              onLoadBillForEdit={handleLoadBillForEdit}
+              onLogAudit={appendAudit}
+            />
+          )}
+
+          {activePage === 'newAudit' && (
+            <NewAuditPage
+              key={draftSessionId}
+              draft={draft}
+              draftSessionId={draftSessionId}
+              onChangeDraft={setDraft}
+              cghsMaster={persisted.cghsMaster}
+              config={persisted.config}
+              currentUser={currentUser}
+              onSaveBill={handleSaveBill}
+              onLogAudit={appendAudit}
+              onToast={addToast}
+            />
+          )}
+
+          {activePage === 'billHistory' && (
+            <BillHistoryPage
+              mode="mine"
+              currentUser={currentUser}
+              bills={persisted.bills}
+              onLoadBillForEdit={handleLoadBillForEdit}
+              onDeleteBill={handleDeleteBill}
+              onLogAudit={appendAudit}
+              onToast={addToast}
+            />
+          )}
+
+          {activePage === 'allBills' && isAdmin && (
+            <BillHistoryPage
+              mode="all"
+              currentUser={currentUser}
+              bills={persisted.bills}
+              onLoadBillForEdit={handleLoadBillForEdit}
+              onDeleteBill={handleDeleteBill}
+              onLogAudit={appendAudit}
+              onToast={addToast}
+            />
+          )}
+
+          {activePage === 'rateMaster' && (
+            <RateMasterPage cghsMaster={persisted.cghsMaster} />
+          )}
+
+          {activePage === 'masterImport' && isAdmin && (
+            <MasterImportPage
+              cghsMaster={persisted.cghsMaster}
+              importHistory={persisted.importHistory}
+              currentUsername={currentUser.username}
+              onImportMaster={handleImportMaster}
+              onClearMaster={handleClearMaster}
+              onLogAudit={appendAudit}
+              onToast={addToast}
+            />
+          )}
+
+          {activePage === 'adminSettings' && isAdmin && (
+            <AdminSettingsPage
+              config={persisted.config}
+              cghsMaster={persisted.cghsMaster}
+              onSaveConfig={handleSaveConfig}
+              onExportAllData={handleExportAllData}
+              onRestoreBackup={handleRestoreBackup}
+              onLogAudit={appendAudit}
+              onToast={addToast}
+            />
+          )}
+
+          {activePage === 'userMgmt' && isAdmin && (
+            <UserManagementPage
+              users={persisted.users}
+              currentUser={currentUser}
+              onCreateSupabaseUser={
+                supabaseEnabled
+                  ? async (payload) => {
+                      try {
+                        const resp = await sbFetch('/api/supabase/admin/users', {
+                          method: 'POST',
+                          body: JSON.stringify(payload),
+                        });
+                        const data = (await resp.json()) as { error?: string };
+                        if (!resp.ok) {
+                          return { ok: false, error: data.error || 'Failed to create user.' };
+                        }
+                        return { ok: true };
+                      } catch {
+                        return { ok: false, error: 'Unable to reach Supabase backend.' };
+                      }
+                    }
+                  : undefined
+              }
+              onResetSupabasePassword={
+                supabaseEnabled
+                  ? async (username, newPassword) => {
+                      try {
+                        const resp = await sbFetch(
+                          `/api/supabase/admin/users/${encodeURIComponent(username)}/password`,
+                          {
+                            method: 'PUT',
+                            body: JSON.stringify({ newPassword }),
+                          }
+                        );
+                        const data = (await resp.json()) as { error?: string };
+                        if (!resp.ok) {
+                          return { ok: false, error: data.error || 'Failed to reset password.' };
+                        }
+                        return { ok: true };
+                      } catch {
+                        return { ok: false, error: 'Unable to reach Supabase backend.' };
+                      }
+                    }
+                  : undefined
+              }
+              onUpdateUsers={(nextUsers, action, details, toastMsg) => {
+                if (supabaseEnabled) {
+                  for (const nextU of nextUsers) {
+                    const prevU = persisted.users.find((u) => u.username === nextU.username);
+                    if (
+                      prevU &&
+                      (prevU.role !== nextU.role ||
+                        prevU.status !== nextU.status ||
+                        prevU.fullName !== nextU.fullName ||
+                        prevU.email !== nextU.email ||
+                        prevU.mobile !== nextU.mobile)
+                    ) {
+                      void sbFetch(
+                        `/api/supabase/admin/users/${encodeURIComponent(nextU.username)}`,
+                        {
+                          method: 'PUT',
+                          body: JSON.stringify({
+                            role: nextU.role,
+                            status: nextU.status,
+                            fullName: nextU.fullName,
+                            email: nextU.email,
+                            mobile: nextU.mobile,
+                          }),
+                        }
+                      ).catch(() => {});
+                    }
+                  }
+                  for (const prevU of persisted.users) {
+                    if (!nextUsers.some((u) => u.username === prevU.username)) {
+                      void sbFetch(
+                        `/api/supabase/admin/users/${encodeURIComponent(prevU.username)}`,
+                        { method: 'DELETE' }
+                      ).catch(() => {});
+                    }
+                  }
+                }
+                setPersisted((prev) => {
+                  if (!supabaseEnabled) savePersistedState({ users: nextUsers });
+                  return { ...prev, users: nextUsers };
+                });
+                appendAudit(action, details);
+                addToast(toastMsg, 'success');
+              }}
+              onToast={addToast}
+            />
+          )}
+
+          {activePage === 'auditLog' && isAdmin && (
+            <AuditLogPage
+              auditLog={persisted.auditLog}
+              onClear={() => {
+                setPersisted((prev) => {
+                  savePersistedState({ auditLog: [] });
+                  return { ...prev, auditLog: [] };
+                });
+                addToast('Audit log cleared.', 'info');
+              }}
+            />
+          )}
+
+          {activePage === 'loginHistory' && isAdmin && (
+            <LoginHistoryPage loginHistory={persisted.loginHistory} />
+          )}
+        </main>
+      </div>
+
+      {/* Auth & Session Modals */}
+      <FirstLoginModal
+        open={Boolean(currentUser.mustChangePassword)}
+        username={currentUser.username}
+        onSubmit={handleFirstPasswordChange}
+        onLogout={() => performLogout(true)}
+      />
+
+      <ChangePasswordModal
+        open={changePwdOpen}
+        onClose={() => setChangePwdOpen(false)}
+        onSubmit={handleChangeOwnPassword}
+      />
+
+      <SessionWarningModal
+        open={sessionWarningOpen}
+        countdownSeconds={warningCountdown}
+        onExtend={extendSession}
+        onLogout={() => performLogout(true)}
+      />
+    </div>
+  );
+}
