@@ -14,6 +14,7 @@ export interface SupabaseAuthContext {
     mobile?: string;
     role: 'admin' | 'user';
     status: 'active' | 'inactive';
+    mustChangePassword: boolean;
     registeredVia: 'self' | 'admin';
     lastLogin: string | null;
     createdAt: string;
@@ -76,10 +77,58 @@ function mapProfileRow(row: Record<string, unknown>, fallbackMobile?: string) {
     ...(mobile ? { mobile } : {}),
     role: (row.role === 'admin' ? 'admin' : 'user') as 'admin' | 'user',
     status: (row.status === 'inactive' ? 'inactive' : 'active') as 'active' | 'inactive',
+    mustChangePassword: Boolean(row.must_change_password),
     registeredVia: (row.registered_via === 'admin' ? 'admin' : 'self') as 'self' | 'admin',
     lastLogin: typeof row.last_login === 'string' ? row.last_login : null,
     createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
   };
+}
+
+async function hasAnyAdmin(admin: SupabaseClient | null): Promise<{ known: boolean; exists: boolean }> {
+  if (!admin) return { known: false, exists: true };
+  try {
+    const { count: roleCount, error: roleErr } = await admin
+      .from('admin_roles')
+      .select('id', { count: 'exact' })
+      .limit(1);
+    if (!roleErr) {
+      if ((roleCount ?? 0) > 0) return { known: true, exists: true };
+    }
+  } catch {
+    // admin_roles table may not be created yet
+  }
+  try {
+    const { count: profCount, error: profErr } = await admin
+      .from('profiles')
+      .select('id', { count: 'exact' })
+      .eq('role', 'admin')
+      .limit(1);
+    if (!profErr) {
+      return { known: true, exists: (profCount ?? 0) > 0 };
+    }
+  } catch {
+    // ignore
+  }
+  return { known: false, exists: true };
+}
+
+async function syncAdminRoleBestEffort(
+  admin: SupabaseClient | null,
+  uid: string,
+  isAdmin: boolean
+) {
+  if (!admin || !uid) return;
+  try {
+    if (isAdmin) {
+      await admin
+        .from('admin_roles')
+        .upsert({ user_id: uid, role: 'admin' }, { onConflict: 'user_id' });
+    } else {
+      await admin.from('admin_roles').delete().eq('user_id', uid);
+    }
+  } catch {
+    // ignore if admin_roles table has not been migrated yet
+  }
 }
 
 function normalizeMobileNumber(raw: string): string | null {
@@ -443,8 +492,24 @@ function isStrongPassword(password: string): string | null {
   return null;
 }
 
+function isSecretKeyFormat(key: string): boolean {
+  if (!key) return false;
+  if (key.startsWith('sb_secret_')) return true;
+  if (key.split('.').length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8')) as {
+        role?: string;
+      };
+      return payload.role === 'service_role';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function attachSupabaseServer(app: Express) {
-  app.get('/api/supabase/status', (_req: Request, res: Response) => {
+  app.get('/api/supabase/status', async (_req: Request, res: Response) => {
     const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
     const sms = getSmsConfig();
     const brevo = getBrevoConfig();
@@ -453,9 +518,22 @@ export function attachSupabaseServer(app: Express) {
       : brevo.configured
         ? 'email_otp'
         : 'supabase_recovery';
+
+    const anonIsSecret = isSecretKeyFormat(anonKey);
+    const serviceIsPublishable = serviceRoleKey.startsWith('sb_publishable_');
+    const safeAnonKey = anonIsSecret ? '' : anonKey;
+    const enabled = Boolean(url && safeAnonKey);
+    const effectiveServiceKey = anonIsSecret && serviceIsPublishable ? '' : serviceRoleKey;
+    const admin = enabled && effectiveServiceKey ? createAdminClient(url, effectiveServiceKey) : null;
+    const adminCheck = enabled && admin ? await hasAnyAdmin(admin) : { known: false, exists: true };
+
     res.json({
-      enabled: Boolean(url && anonKey),
+      enabled,
       hasServiceRole: Boolean(serviceRoleKey),
+      keysSwapped: Boolean(anonIsSecret && serviceIsPublishable),
+      url: enabled ? url : '',
+      anonKey: enabled ? safeAnonKey : '',
+      needsInitialAdmin: Boolean(enabled && admin && adminCheck.known && !adminCheck.exists),
       smsConfigured: sms.configured,
       otpChannel,
     });
@@ -471,9 +549,63 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
 
-    const client = createAdminClient(url, serviceRoleKey) || createAnonClient(url, anonKey);
+    const adminClient = createAdminClient(url, serviceRoleKey);
+    const anonClient = createAnonClient(url, anonKey);
+    const inspectKeyMeta = (key: string) => {
+      if (!key) return { present: false };
+      const isJwt = key.split('.').length === 3;
+      if (isJwt) {
+        try {
+          const payload = JSON.parse(Buffer.from(key.split('.')[1], 'base64url').toString('utf8')) as {
+            role?: string;
+            ref?: string;
+          };
+          const urlRef = (() => {
+            try {
+              return new URL(url).hostname.split('.')[0] || '';
+            } catch {
+              return '';
+            }
+          })();
+          return {
+            present: true,
+            format: 'jwt',
+            role: payload.role || 'unknown',
+            refMatchesUrl: Boolean(urlRef && payload.ref === urlRef),
+          };
+        } catch {
+          return { present: true, format: 'jwt_invalid' };
+        }
+      }
+      if (key.startsWith('sb_secret_')) return { present: true, format: 'sb_secret' };
+      if (key.startsWith('sb_publishable_')) return { present: true, format: 'sb_publishable' };
+      return { present: true, format: 'other' };
+    };
+
+    const anonIsSecret = isSecretKeyFormat(anonKey);
+    const serviceIsPublishable = serviceRoleKey.startsWith('sb_publishable_');
+    const keysSwapped = Boolean(anonIsSecret && serviceIsPublishable);
+
+    let serviceRoleValid = false;
+    let serviceRoleError: string | undefined;
+    if (adminClient) {
+      try {
+        const { error: listErr } = await adminClient.auth.admin.listUsers({ page: 1, perPage: 1 });
+        serviceRoleValid = !listErr;
+        if (listErr) {
+          serviceRoleError = listErr.message || 'Service role key verification failed.';
+        }
+      } catch (err) {
+        serviceRoleValid = false;
+        serviceRoleError = err instanceof Error ? err.message : 'Service role check failed.';
+      }
+    }
+
+    const client = serviceRoleValid && adminClient ? adminClient : anonClient;
     const tableNames = [
       'profiles',
+      'admin_roles',
+      'user_work',
       'cghs_rates',
       'bills',
       'user_drafts',
@@ -488,9 +620,10 @@ export function attachSupabaseServer(app: Express) {
       try {
         const { count, error } = await client
           .from(table)
-          .select('*', { count: 'exact', head: true });
+          .select('*', { count: 'exact' })
+          .limit(0);
         if (error) {
-          tables[table] = { ok: false, error: error.message };
+          tables[table] = { ok: false, error: error.message || `Error code: ${error.code || 'unknown'}` };
         } else {
           tables[table] = { ok: true, count: count ?? 0 };
         }
@@ -502,7 +635,7 @@ export function attachSupabaseServer(app: Express) {
     let resolveEmailRpcOk = false;
     let resolveEmailRpcError: string | undefined;
     try {
-      const { error } = await createAnonClient(url, anonKey).rpc('resolve_login_email', {
+      const { error } = await anonClient.rpc('resolve_login_email', {
         p_identifier: '__healthcheck_probe__',
       });
       if (error) {
@@ -514,10 +647,20 @@ export function attachSupabaseServer(app: Express) {
       resolveEmailRpcError = err instanceof Error ? err.message : 'RPC failed';
     }
 
-    const allTablesOk = Object.values(tables).every((t) => t.ok);
-    res.status(allTablesOk ? 200 : 500).json({
-      connected: allTablesOk,
+    const coreTablesOk = (
+      ['profiles', 'cghs_rates', 'bills', 'user_drafts', 'import_history', 'system_config', 'audit_logs', 'login_history'] as const
+    ).every((t) => tables[t]?.ok);
+
+    res.status(coreTablesOk ? 200 : 500).json({
+      connected: coreTablesOk,
       hasServiceRole: Boolean(serviceRoleKey),
+      serviceRoleValid,
+      keysSwapped,
+      ...(serviceRoleError ? { serviceRoleError } : {}),
+      keyDiagnostics: {
+        anonKey: inspectKeyMeta(anonKey),
+        serviceRoleKey: inspectKeyMeta(serviceRoleKey),
+      },
       tables,
       resolveEmailRpc: { ok: resolveEmailRpcOk, ...(resolveEmailRpcError ? { error: resolveEmailRpcError } : {}) },
     });
@@ -571,7 +714,27 @@ export function attachSupabaseServer(app: Express) {
         return;
       }
 
-      const profile = mapProfileRow(profileRow as Record<string, unknown>);
+      const metaMobile = normalizeMobileNumber(
+        String(userData.user.user_metadata?.mobile || userData.user.phone || '')
+      );
+      const profile = mapProfileRow(profileRow as Record<string, unknown>, metaMobile || undefined);
+
+      // Verify admin_roles table if available
+      if (adminClient && profile.role === 'admin') {
+        try {
+          const { data: arRow } = await adminClient
+            .from('admin_roles')
+            .select('role')
+            .eq('user_id', userData.user.id)
+            .maybeSingle();
+          if (arRow?.role === 'admin') {
+            profile.role = 'admin';
+          }
+        } catch {
+          // ignore if admin_roles table is not migrated yet
+        }
+      }
+
       if (profile.status !== 'active') {
         res.status(403).json({
           error: 'Account is inactive or awaiting Administrator approval.',
@@ -599,6 +762,135 @@ export function attachSupabaseServer(app: Express) {
     }
     next();
   };
+
+  // ---------- ONE-TIME INITIAL ADMIN SETUP ----------
+  app.post('/api/supabase/auth/setup-admin', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required for initial Administrator setup.',
+      });
+      return;
+    }
+
+    try {
+      const adminCheck = await hasAnyAdmin(admin);
+      if (!adminCheck.known) {
+        res.status(503).json({
+          error: 'Could not verify database status. Run supabase_schema.sql and verify SUPABASE_SERVICE_ROLE_KEY first.',
+        });
+        return;
+      }
+      if (adminCheck.exists) {
+        res.status(403).json({
+          error: 'Initial Administrator account already exists. Unauthorized admin creation is blocked.',
+        });
+        return;
+      }
+
+      const { fullName, username, email, mobile, password } = req.body as {
+        fullName?: string;
+        username?: string;
+        email?: string;
+        mobile?: string;
+        password?: string;
+      };
+
+      const cleanName = String(fullName || '').trim();
+      const cleanUsername = String(username || '').trim();
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+      const rawPassword = String(password || '');
+
+      if (!cleanName || !cleanUsername || !cleanEmail || !normalizedMobile || !rawPassword) {
+        res.status(400).json({
+          error: 'Full name, username, email, mobile number, and password are required.',
+        });
+        return;
+      }
+      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanUsername)) {
+        res.status(400).json({
+          error: 'Username must be 3-32 characters (letters, numbers, ., _, -).',
+        });
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+      const pwdErr = isStrongPassword(rawPassword);
+      if (pwdErr) {
+        res.status(400).json({ error: pwdErr });
+        return;
+      }
+
+      const { data: created, error: createErr } = await admin.auth.admin.createUser({
+        email: cleanEmail,
+        password: rawPassword,
+        email_confirm: true,
+        user_metadata: {
+          username: cleanUsername,
+          full_name: cleanName,
+          mobile: normalizedMobile,
+        },
+      });
+      if (createErr || !created.user) {
+        res.status(400).json({ error: createErr?.message || 'Unable to create Administrator account.' });
+        return;
+      }
+
+      const { data: profileRow, error: profErr } = await admin
+        .from('profiles')
+        .upsert(
+          {
+            id: created.user.id,
+            username: cleanUsername,
+            full_name: cleanName,
+            email: cleanEmail,
+            role: 'admin',
+            status: 'active',
+            registered_via: 'admin',
+          },
+          { onConflict: 'id' }
+        )
+        .select('*')
+        .maybeSingle();
+
+      if (profErr || !profileRow) {
+        res.status(500).json({ error: profErr?.message || 'Failed to save admin profile.' });
+        return;
+      }
+
+      await setProfileMobileBestEffort(admin, created.user.id, normalizedMobile);
+      await syncAdminRoleBestEffort(admin, created.user.id, true);
+
+      const anon = createAnonClient(url, anonKey);
+      const { data: loginData } = await anon.auth.signInWithPassword({
+        email: cleanEmail,
+        password: rawPassword,
+      });
+
+      await admin.from('audit_logs').insert({
+        user_id: created.user.id,
+        username: cleanUsername,
+        action: 'ADMIN_INITIAL_SETUP',
+        details: `One-time initial Administrator account ${cleanUsername} created`,
+        device: 'Web Browser',
+      });
+
+      res.json({
+        ok: true,
+        accessToken: loginData.session?.access_token || '',
+        refreshToken: loginData.session?.refresh_token || '',
+        expiresAt: loginData.session?.expires_at || 0,
+        user: mapProfileRow(profileRow as Record<string, unknown>, normalizedMobile),
+      });
+    } catch (err) {
+      console.error('Initial admin setup error:', err);
+      res.status(500).json({ error: 'Failed to complete initial Administrator setup.' });
+    }
+  });
 
   // ---------- AUTH ROUTES ----------
   app.post('/api/supabase/auth/register', requireSupabaseConfigured, async (req: Request, res: Response) => {
@@ -649,6 +941,9 @@ export function attachSupabaseServer(app: Express) {
     const admin = createAdminClient(url, serviceRoleKey);
 
     try {
+      let createdUserId = '';
+      let needsEmailConfirm = false;
+
       if (admin) {
         const { data: existingUsername } = await admin
           .from('profiles')
@@ -660,6 +955,15 @@ export function attachSupabaseServer(app: Express) {
           return;
         }
         const { data: authUsersData } = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+        const existingEmail = (authUsersData?.users || []).some(
+          (u) => String(u.email || '').toLowerCase() === cleanEmail
+        );
+        if (existingEmail) {
+          res.status(409).json({
+            error: 'An account with this email already exists. Please sign in instead.',
+          });
+          return;
+        }
         const duplicateMobile = (authUsersData?.users || []).some((u) => {
           const metaMob = normalizeMobileNumber(String(u.user_metadata?.mobile || u.phone || ''));
           return metaMob === normalizedMobile;
@@ -670,55 +974,65 @@ export function attachSupabaseServer(app: Express) {
           });
           return;
         }
-      }
 
-      const { data: signUpData, error: signUpErr } = await anon.auth.signUp({
-        email: cleanEmail,
-        password: rawPassword,
-        options: {
-          data: {
+        const { data: created, error: createErr } = await admin.auth.admin.createUser({
+          email: cleanEmail,
+          password: rawPassword,
+          email_confirm: true,
+          user_metadata: {
             username: cleanUsername,
             full_name: cleanName,
             mobile: normalizedMobile,
           },
-        },
-      });
-
-      if (signUpErr) {
-        res.status(400).json({ error: signUpErr.message });
-        return;
-      }
-      if (!signUpData.user) {
-        res.status(400).json({ error: 'Unable to create account. Please try again.' });
-        return;
-      }
-      if (Array.isArray(signUpData.user.identities) && signUpData.user.identities.length === 0) {
-        res.status(409).json({
-          error: 'An account with this email already exists. Please sign in instead.',
         });
-        return;
+        if (createErr || !created.user) {
+          res.status(400).json({ error: createErr?.message || 'Unable to create account.' });
+          return;
+        }
+        createdUserId = created.user.id;
+      } else {
+        const { data: signUpData, error: signUpErr } = await anon.auth.signUp({
+          email: cleanEmail,
+          password: rawPassword,
+          options: {
+            data: {
+              username: cleanUsername,
+              full_name: cleanName,
+              mobile: normalizedMobile,
+            },
+          },
+        });
+
+        if (signUpErr) {
+          res.status(400).json({ error: signUpErr.message });
+          return;
+        }
+        if (!signUpData.user) {
+          res.status(400).json({ error: 'Unable to create account. Please try again.' });
+          return;
+        }
+        if (Array.isArray(signUpData.user.identities) && signUpData.user.identities.length === 0) {
+          res.status(409).json({
+            error: 'An account with this email already exists. Please sign in instead.',
+          });
+          return;
+        }
+        createdUserId = signUpData.user.id;
+        needsEmailConfirm = !signUpData.session;
       }
 
-      await setProfileMobileBestEffort(admin, signUpData.user.id, normalizedMobile);
+      await setProfileMobileBestEffort(admin, createdUserId, normalizedMobile);
 
-      // Promote to active admin if INITIAL_ADMIN_EMAIL matches, or if no admin exists yet and INITIAL_ADMIN_EMAIL is unset
+      // Promote to active admin ONLY if INITIAL_ADMIN_EMAIL matches and no admin exists yet
       if (admin) {
-        let shouldPromote = Boolean(initialAdminEmail && cleanEmail === initialAdminEmail);
-        if (!shouldPromote && !initialAdminEmail) {
-          const { count: adminCount } = await admin
-            .from('profiles')
-            .select('id', { count: 'exact', head: true })
-            .eq('role', 'admin');
-          if (adminCount === 0) {
-            shouldPromote = true;
-          }
-        }
+        const adminCheck = await hasAnyAdmin(admin);
+        const shouldPromote = adminCheck.known && !adminCheck.exists && Boolean(initialAdminEmail && cleanEmail === initialAdminEmail);
         if (shouldPromote) {
           await admin
             .from('profiles')
             .upsert(
               {
-                id: signUpData.user.id,
+                id: createdUserId,
                 username: cleanUsername,
                 full_name: cleanName,
                 email: cleanEmail,
@@ -728,11 +1042,12 @@ export function attachSupabaseServer(app: Express) {
               },
               { onConflict: 'id' }
             );
-          await setProfileMobileBestEffort(admin, signUpData.user.id, normalizedMobile);
+          await setProfileMobileBestEffort(admin, createdUserId, normalizedMobile);
+          await syncAdminRoleBestEffort(admin, createdUserId, true);
         }
       }
 
-      // Check whether confirmation or admin approval is pending
+      // Check whether admin approval is pending
       let requireApproval = false;
       if (admin) {
         const { data: cfg } = await admin
@@ -743,7 +1058,6 @@ export function attachSupabaseServer(app: Express) {
         requireApproval = Boolean(cfg?.require_registration_approval);
       }
 
-      const needsEmailConfirm = !signUpData.session;
       res.json({
         ok: true,
         needsEmailConfirm,
@@ -849,16 +1163,7 @@ export function attachSupabaseServer(app: Express) {
 
       const userEmailLower = String(authData.user.email || '').trim().toLowerCase();
       if (admin) {
-        let shouldEnsureAdmin = Boolean(initialAdminEmail && userEmailLower === initialAdminEmail);
-        if (!shouldEnsureAdmin && !initialAdminEmail) {
-          const { count: adminCount } = await admin
-            .from('profiles')
-            .select('id', { count: 'exact', head: true })
-            .eq('role', 'admin');
-          if (adminCount === 0) {
-            shouldEnsureAdmin = true;
-          }
-        }
+        const shouldEnsureAdmin = Boolean(initialAdminEmail && userEmailLower === initialAdminEmail);
         if (shouldEnsureAdmin) {
           if (!profileRow) {
             const fallbackUsername =
@@ -898,6 +1203,7 @@ export function attachSupabaseServer(app: Express) {
               profileRow = promotedAdmin;
             }
           }
+          await syncAdminRoleBestEffort(admin, authData.user.id, true);
         }
       }
 
@@ -994,7 +1300,8 @@ export function attachSupabaseServer(app: Express) {
   });
 
   app.post('/api/supabase/auth/change-password', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
-    const { url, anonKey } = getSupabaseEnv();
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
     const { currentPassword, newPassword } = req.body as {
       currentPassword?: string;
       newPassword?: string;
@@ -1011,34 +1318,112 @@ export function attachSupabaseServer(app: Express) {
 
     try {
       const anon = createAnonClient(url, anonKey);
-      const { error: checkErr } = await anon.auth.signInWithPassword({
+      const { data: checkData, error: checkErr } = await anon.auth.signInWithPassword({
         email: req.sbAuth!.email,
         password: currentPassword,
       });
-      if (checkErr) {
+      if (checkErr || !checkData.session) {
         res.status(400).json({ error: 'Current password is incorrect.' });
         return;
       }
 
-      const { error: updErr } = await req.sbAuth!.client.auth.updateUser({
-        password: newPassword,
-      });
-      if (updErr) {
-        res.status(400).json({ error: updErr.message });
-        return;
+      if (admin) {
+        const { error: updErr } = await admin.auth.admin.updateUserById(req.sbAuth!.uid, {
+          password: newPassword,
+        });
+        if (updErr) {
+          res.status(400).json({ error: updErr.message });
+          return;
+        }
+        try {
+          await admin
+            .from('profiles')
+            .update({ must_change_password: false })
+            .eq('id', req.sbAuth!.uid);
+        } catch {
+          // column may not exist on older schema
+        }
+      } else {
+        const authedClient = createAnonClient(url, anonKey);
+        await authedClient.auth.setSession({
+          access_token: checkData.session.access_token,
+          refresh_token: checkData.session.refresh_token,
+        });
+        const { error: updErr } = await authedClient.auth.updateUser({
+          password: newPassword,
+        });
+        if (updErr) {
+          res.status(400).json({ error: updErr.message });
+          return;
+        }
       }
 
-      await req.sbAuth!.client.from('audit_logs').insert({
+      // Sign in with the new password so client receives fresh, valid tokens immediately
+      const { data: freshLogin } = await anon.auth.signInWithPassword({
+        email: req.sbAuth!.email,
+        password: newPassword,
+      });
+
+      await (admin || req.sbAuth!.client).from('audit_logs').insert({
         user_id: req.sbAuth!.uid,
         username: req.sbAuth!.profile.username,
         action: 'PASSWORD_CHANGE',
-        details: `User ${req.sbAuth!.profile.username} changed password`,
+        details: `User ${req.sbAuth!.profile.username} updated password in Supabase Auth`,
         device: 'Web Browser',
       });
 
+      res.json({
+        ok: true,
+        accessToken: freshLogin.session?.access_token || '',
+        refreshToken: freshLogin.session?.refresh_token || '',
+        expiresAt: freshLogin.session?.expires_at || 0,
+      });
+    } catch (err) {
+      console.error('Change password error:', err);
+      res.status(500).json({ error: 'Failed to update password in Supabase Auth.' });
+    }
+  });
+
+  app.post('/api/supabase/auth/first-password-change', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const { newPassword } = req.body as { newPassword?: string };
+    const rawNewPwd = String(newPassword || '');
+    const pwdErr = isStrongPassword(rawNewPwd);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+    if (!admin) {
+      res.status(503).json({ error: 'Server admin credentials required to complete password update.' });
+      return;
+    }
+    try {
+      const { error } = await admin.auth.admin.updateUserById(req.sbAuth!.uid, {
+        password: rawNewPwd,
+      });
+      if (error) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      try {
+        await admin
+          .from('profiles')
+          .update({ must_change_password: false })
+          .eq('id', req.sbAuth!.uid);
+      } catch {
+        // ignore if column not migrated yet
+      }
+      await admin.from('audit_logs').insert({
+        user_id: req.sbAuth!.uid,
+        username: req.sbAuth!.profile.username,
+        action: 'PASSWORD_CHANGE',
+        details: `User ${req.sbAuth!.profile.username} completed forced initial password change`,
+        device: 'Web Browser',
+      });
       res.json({ ok: true });
     } catch {
-      res.status(500).json({ error: 'Failed to update password.' });
+      res.status(500).json({ error: 'Failed to update password in Supabase Auth.' });
     }
   });
 
@@ -1666,7 +2051,7 @@ export function attachSupabaseServer(app: Express) {
       }
 
       const draftRow = draftRes.data as Record<string, unknown> | null;
-      const savedDraft = draftRow
+      let savedDraft: Record<string, unknown> | null = draftRow
         ? {
             ...(typeof draftRow.draft_data === 'object' && draftRow.draft_data
               ? (draftRow.draft_data as Record<string, unknown>)
@@ -1674,6 +2059,21 @@ export function attachSupabaseServer(app: Express) {
             files: Array.isArray(draftRow.files_data) ? draftRow.files_data : [],
           }
         : null;
+
+      if (!savedDraft) {
+        try {
+          const { data: workRow } = await client
+            .from('user_work')
+            .select('*')
+            .eq('id', `active-draft-${auth.uid}`)
+            .maybeSingle();
+          if (workRow && typeof workRow.content === 'object' && workRow.content) {
+            savedDraft = workRow.content as Record<string, unknown>;
+          }
+        } catch {
+          // ignore if user_work table has not been migrated yet
+        }
+      }
 
       res.json({
         profile: auth.profile,
@@ -1705,18 +2105,40 @@ export function attachSupabaseServer(app: Express) {
       const files = Array.isArray(draft.files) ? draft.files : [];
       const draftWithoutFiles = { ...draft };
       delete draftWithoutFiles.files;
+      const nowIso = new Date().toISOString();
 
       const { error } = await auth.client.from('user_drafts').upsert(
         {
           user_id: auth.uid,
           draft_data: draftWithoutFiles,
           files_data: files,
-          updated_at: new Date().toISOString(),
+          updated_at: nowIso,
         },
         { onConflict: 'user_id' }
       );
       if (error) throw error;
-      res.json({ ok: true });
+
+      // Mirror cleanly into user_work with deterministic ID to avoid duplicate rows
+      try {
+        const title =
+          String(draft.billRef || '').trim() ||
+          String(draft.empName || '').trim() ||
+          'Active Audit Draft';
+        await auth.client.from('user_work').upsert(
+          {
+            id: `active-draft-${auth.uid}`,
+            user_id: auth.uid,
+            title,
+            content: { ...draftWithoutFiles, files },
+            updated_at: nowIso,
+          },
+          { onConflict: 'id' }
+        );
+      } catch {
+        // non-fatal if user_work table has not been migrated yet
+      }
+
+      res.json({ ok: true, updatedAt: nowIso });
     } catch (err) {
       console.error('Supabase draft save error:', err);
       res.status(500).json({ error: 'Failed to save work draft to Supabase.' });
@@ -1758,6 +2180,23 @@ export function attachSupabaseServer(app: Express) {
       const { error } = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
       if (error) throw error;
 
+      // Also persist saved work snapshot in user_work cleanly keyed by bill id (prevents duplicates)
+      try {
+        await auth.client.from('user_work').upsert(
+          {
+            id: `bill-${row.id}`,
+            user_id: auth.uid,
+            title: `${row.bill_ref} · ${row.emp_name}`,
+            content: row,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'id' }
+        );
+        await auth.client.from('user_work').delete().eq('id', `active-draft-${auth.uid}`);
+      } catch {
+        // non-fatal if user_work table has not been migrated yet
+      }
+
       // Clear saved active draft after saving bill
       await auth.client.from('user_drafts').delete().eq('user_id', auth.uid);
 
@@ -1776,8 +2215,21 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
     try {
-      const { error } = await auth.client.from('bills').delete().eq('id', billId);
+      const { data: deletedRows, error } = await auth.client
+        .from('bills')
+        .delete()
+        .eq('id', billId)
+        .select('id');
       if (error) throw error;
+      if (!deletedRows || deletedRows.length === 0) {
+        res.status(404).json({ error: 'Bill not found or access denied.' });
+        return;
+      }
+      try {
+        await auth.client.from('user_work').delete().eq('id', `bill-${billId}`);
+      } catch {
+        // non-fatal if user_work table has not been migrated yet
+      }
       res.json({ ok: true });
     } catch (err) {
       console.error('Supabase delete bill error:', err);
@@ -1970,6 +2422,7 @@ export function attachSupabaseServer(app: Express) {
       );
       if (profErr) throw profErr;
       await setProfileMobileBestEffort(admin, created.user.id, normalizedMobile);
+      await syncAdminRoleBestEffort(admin, created.user.id, role === 'admin');
 
       res.json({ ok: true, id: created.user.id });
     } catch (err) {
@@ -2007,9 +2460,21 @@ export function attachSupabaseServer(app: Express) {
         .from('profiles')
         .update(updates)
         .eq('username', targetUsername)
-        .select('id')
+        .select('id, role, status')
         .maybeSingle();
       if (error) throw error;
+      if (!updatedProf) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+
+      if (admin && updatedProf?.id && (role === 'admin' || role === 'user')) {
+        await syncAdminRoleBestEffort(
+          admin,
+          String(updatedProf.id),
+          updatedProf.role === 'admin' && updatedProf.status === 'active'
+        );
+      }
 
       const normalizedMobile = typeof mobile === 'string' ? normalizeMobileNumber(mobile) : null;
       if (admin && updatedProf?.id && normalizedMobile) {
@@ -2066,6 +2531,13 @@ export function attachSupabaseServer(app: Express) {
         res.status(400).json({ error: updErr.message });
         return;
       }
+      await admin.from('audit_logs').insert({
+        user_id: req.sbAuth!.uid,
+        username: req.sbAuth!.profile.username,
+        action: 'PASSWORD_RESET_BY_ADMIN',
+        details: `Administrator ${req.sbAuth!.profile.username} reset password for ${targetUsername}`,
+        device: 'Web Browser',
+      });
       res.json({ ok: true });
     } catch (err) {
       console.error('Admin password reset error:', err);
@@ -2097,6 +2569,7 @@ export function attachSupabaseServer(app: Express) {
         .maybeSingle();
 
       if (prof?.id) {
+        await syncAdminRoleBestEffort(admin, String(prof.id), false);
         await admin.from('profiles').delete().eq('id', String(prof.id));
         await admin.auth.admin.deleteUser(String(prof.id));
       }

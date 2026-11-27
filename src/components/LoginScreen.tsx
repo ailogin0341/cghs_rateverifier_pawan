@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 
 interface LoginScreenProps {
+  needsInitialAdmin?: boolean;
   onLogin: (
     username: string,
     password: string,
@@ -19,9 +20,16 @@ interface LoginScreenProps {
   ) => Promise<{ ok: boolean; error?: string; lockedMessage?: string }>;
   onOpenForgot: () => void;
   onOpenRegister: () => void;
+  onOpenAdminSetup?: () => void;
 }
 
-export function LoginScreen({ onLogin, onOpenForgot, onOpenRegister }: LoginScreenProps) {
+export function LoginScreen({
+  needsInitialAdmin = false,
+  onLogin,
+  onOpenForgot,
+  onOpenRegister,
+  onOpenAdminSetup,
+}: LoginScreenProps) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -234,6 +242,17 @@ export function LoginScreen({ onLogin, onOpenForgot, onOpenRegister }: LoginScre
               <UserPlus className="w-4 h-4 text-blue-700" />
               <span>New User? Register Account</span>
             </button>
+
+            {needsInitialAdmin && onOpenAdminSetup && (
+              <button
+                type="button"
+                onClick={onOpenAdminSetup}
+                className="w-full border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+              >
+                <Shield className="w-4 h-4 text-amber-700" />
+                <span>First-Time Admin Setup</span>
+              </button>
+            )}
           </form>
 
           {/* Application Info & Developer Credit */}

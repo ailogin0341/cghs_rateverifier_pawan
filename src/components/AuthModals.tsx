@@ -1121,3 +1121,237 @@ export function RegisterUserModal({
     </div>
   );
 }
+
+interface InitialAdminSetupModalProps {
+  open: boolean;
+  onClose: () => void;
+  onSubmit: (payload: {
+    fullName: string;
+    username: string;
+    email: string;
+    mobile: string;
+    password: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+}
+
+export function InitialAdminSetupModal({
+  open,
+  onClose,
+  onSubmit,
+}: InitialAdminSetupModalProps) {
+  const [fullName, setFullName] = useState('');
+  const [username, setUsername] = useState('admin');
+  const [email, setEmail] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPwd, setShowPwd] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  if (!open) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const trimmedName = fullName.trim();
+    const trimmedUser = username.trim();
+    const trimmedEmail = email.trim();
+    const trimmedMobile = mobile.trim();
+
+    if (trimmedName.length < 2) {
+      setError('Please enter Administrator full name.');
+      return;
+    }
+    if (!/^[a-zA-Z0-9._-]{3,32}$/.test(trimmedUser)) {
+      setError('Admin ID / Username must be 3–32 characters (letters, numbers, ., _, -).');
+      return;
+    }
+    if (!isValidMobileInput(trimmedMobile)) {
+      setError('Enter a valid 10-digit mobile number (e.g. 9876543210).');
+      return;
+    }
+    const pwdErrors = validatePassword(password);
+    if (pwdErrors.length > 0) {
+      setError('Password must include: ' + pwdErrors.join(', ') + '.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Password and confirm password do not match.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const res = await onSubmit({
+        fullName: trimmedName,
+        username: trimmedUser,
+        email: trimmedEmail,
+        mobile: trimmedMobile,
+        password,
+      });
+      if (!res.ok) {
+        setError(res.error || 'Initial Administrator setup failed.');
+      } else {
+        setFullName('');
+        setUsername('admin');
+        setEmail('');
+        setMobile('');
+        setPassword('');
+        setConfirmPassword('');
+        onClose();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full p-6 max-h-[92vh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="font-display text-lg font-bold text-slate-900 flex items-center gap-2">
+            <KeyRound className="w-5 h-5 text-amber-600" />
+            <span>One-Time Administrator Setup</span>
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+            className="text-slate-400 hover:text-slate-600 p-1"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
+            Create the single primary Administrator account in Supabase Auth. Once created, this one-time setup closes permanently.
+          </div>
+
+          <div>
+            <label className="text-xs font-medium text-slate-700 mb-1 block">
+              Administrator Full Name
+            </label>
+            <input
+              type="text"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              required
+              placeholder="e.g. System Administrator"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs font-medium text-slate-700 mb-1 block">
+                Admin ID / Username
+              </label>
+              <input
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+                placeholder="admin"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-slate-700 mb-1 block">
+                Admin Email
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                placeholder="admin@example.com"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="text-xs font-medium text-slate-700 mb-1 block">
+              Registered Mobile Number <span className="text-red-600">*</span>
+            </label>
+            <input
+              type="tel"
+              value={mobile}
+              onChange={(e) => setMobile(e.target.value)}
+              required
+              placeholder="e.g. 9876543210"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="text-xs font-medium text-slate-700 mb-1 block">
+              Administrator Password
+            </label>
+            <div className="relative">
+              <input
+                type={showPwd ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                placeholder="Create a strong password"
+                className="w-full px-3 py-2 pr-10 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPwd((s) => !s)}
+                aria-label={showPwd ? 'Hide password' : 'Show password'}
+                className="absolute right-2.5 top-2 p-0.5 text-slate-400 hover:text-slate-600"
+              >
+                {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          <PasswordRequirements password={password} />
+
+          <div>
+            <label className="text-xs font-medium text-slate-700 mb-1 block">
+              Confirm Password
+            </label>
+            <input
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              required
+              placeholder="Re-enter password"
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+            />
+          </div>
+
+          {error && (
+            <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-800 text-xs p-3 rounded-lg">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="flex-1 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white py-2 px-4 rounded-lg text-sm font-semibold"
+            >
+              {saving ? 'Creating Admin...' : 'Create Initial Admin'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

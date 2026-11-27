@@ -29,6 +29,7 @@ import {
   ChangePasswordModal,
   FirstLoginModal,
   ForgotPasswordModal,
+  InitialAdminSetupModal,
   RecoveryPasswordModal,
   RegisterUserModal,
   SessionWarningModal,
@@ -41,6 +42,7 @@ import { MobileScannerPage } from './components/MobileScannerPage';
 import { AuditDraft, NewAuditPage } from './components/NewAuditPage';
 import { RateMasterPage } from './components/RateMasterPage';
 import { ToastContainer } from './components/ToastContainer';
+import { getBrowserSupabaseClient } from './lib/supabaseClient';
 import {
   AppPage,
   AuditLogEntry,
@@ -104,11 +106,15 @@ const ADMIN_ONLY_PAGES: AppPage[] = [
 export default function App() {
   const [persisted, setPersisted] = useState<PersistedState>(() => loadPersistedState());
   const [supabaseEnabled, setSupabaseEnabled] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [needsInitialAdmin, setNeedsInitialAdmin] = useState(false);
+  const [adminSetupOpen, setAdminSetupOpen] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [pendingRememberMe, setPendingRememberMe] = useState(false);
   const [activePage, setActivePage] = useState<AppPage>('dashboard');
   const [draft, setDraft] = useState<AuditDraft>(INITIAL_DRAFT);
   const [draftSessionId, setDraftSessionId] = useState(1);
+  const [draftSaveStatus, setDraftSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -125,8 +131,11 @@ export default function App() {
   const sbAccessTokenRef = useRef<string>('');
   const sbRefreshTokenRef = useRef<string>('');
   const sbExpiresAtRef = useRef<number>(0);
+  const sbClientRef = useRef<ReturnType<typeof getBrowserSupabaseClient>>(null);
   const recoveryTokenRef = useRef<string>('');
   const draftHydratedRef = useRef<boolean>(false);
+  const draftSavingInFlightRef = useRef<boolean>(false);
+  const lastSyncedDraftJsonRef = useRef<string>(JSON.stringify(INITIAL_DRAFT));
 
   const addToast = useCallback((message: string, type: ToastType = 'success') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -161,6 +170,14 @@ export default function App() {
           if (refData.accessToken) sbAccessTokenRef.current = refData.accessToken;
           if (refData.refreshToken) sbRefreshTokenRef.current = refData.refreshToken;
           if (refData.expiresAt) sbExpiresAtRef.current = refData.expiresAt;
+          if (sbClientRef.current && refData.accessToken && refData.refreshToken) {
+            await sbClientRef.current.auth
+              .setSession({
+                access_token: refData.accessToken,
+                refresh_token: refData.refreshToken,
+              })
+              .catch(() => {});
+          }
         }
       } catch {
         // continue with existing token
@@ -219,30 +236,183 @@ export default function App() {
     [supabaseEnabled]
   );
 
-  // Detect Supabase backend status; only allow local auto-login when Supabase is not enabled
+  const hydrateFromBootstrap = useCallback(async (accessToken: string): Promise<User | null> => {
+    const bootResp = await fetch('/api/supabase/bootstrap', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!bootResp.ok) {
+      return null;
+    }
+    const boot = (await bootResp.json()) as {
+      profile?: {
+        username: string;
+        fullName: string;
+        email: string;
+        mobile?: string;
+        role: 'admin' | 'user';
+        status: 'active' | 'inactive';
+        mustChangePassword?: boolean;
+        registeredVia: 'self' | 'admin';
+        lastLogin: string | null;
+        createdAt: string;
+      };
+      bills?: BillRecord[];
+      cghsMaster?: CghsRate[];
+      config?: Partial<SystemConfig> | null;
+      importHistory?: ImportHistoryEntry[];
+      users?: Array<{
+        username: string;
+        fullName: string;
+        email: string;
+        mobile?: string;
+        role: 'admin' | 'user';
+        status: 'active' | 'inactive';
+        mustChangePassword?: boolean;
+        registeredVia: 'self' | 'admin';
+        lastLogin: string | null;
+        createdAt: string;
+      }>;
+      auditLog?: AuditLogEntry[];
+      loginHistory?: LoginHistoryEntry[];
+      savedDraft?: Partial<AuditDraft> | null;
+    };
+
+    if (!boot.profile) return null;
+
+    setPersisted((prev) => ({
+      ...prev,
+      bills: Array.isArray(boot.bills) ? boot.bills : [],
+      cghsMaster: Array.isArray(boot.cghsMaster) ? boot.cghsMaster : [],
+      config: boot.config ? { ...prev.config, ...boot.config } : prev.config,
+      importHistory: Array.isArray(boot.importHistory) ? boot.importHistory : [],
+      users: Array.isArray(boot.users)
+        ? boot.users.map((u) => ({
+            ...u,
+            passwordHash: '',
+            mustChangePassword: Boolean(u.mustChangePassword),
+            failedAttempts: 0,
+            lockedUntil: null,
+          }))
+        : prev.users,
+      auditLog: Array.isArray(boot.auditLog) ? boot.auditLog : [],
+      loginHistory: Array.isArray(boot.loginHistory) ? boot.loginHistory : [],
+    }));
+
+    const nextDraft = boot.savedDraft ? { ...INITIAL_DRAFT, ...boot.savedDraft } : INITIAL_DRAFT;
+    lastSyncedDraftJsonRef.current = JSON.stringify(nextDraft);
+    setDraft(nextDraft);
+    if (boot.savedDraft) {
+      setDraftSessionId((n) => n + 1);
+    }
+    draftHydratedRef.current = true;
+    setDraftSaveStatus('idle');
+
+    return {
+      username: boot.profile.username,
+      passwordHash: '',
+      fullName: boot.profile.fullName,
+      email: boot.profile.email,
+      mobile: boot.profile.mobile,
+      role: boot.profile.role,
+      status: boot.profile.status,
+      mustChangePassword: Boolean(boot.profile.mustChangePassword),
+      failedAttempts: 0,
+      lockedUntil: null,
+      lastLogin: boot.profile.lastLogin,
+      registeredVia: boot.profile.registeredVia,
+      createdAt: boot.profile.createdAt,
+    };
+  }, []);
+
+  // Detect Supabase backend status, initialize official persistent Supabase client, and restore session on reload
   useEffect(() => {
     getDeviceId();
+    let hashRecoveryToken = '';
     if (typeof window !== 'undefined' && window.location.hash) {
       const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
       const hashType = hashParams.get('type');
       const hashToken = hashParams.get('access_token');
       if (hashType === 'recovery' && hashToken) {
+        hashRecoveryToken = hashToken;
         recoveryTokenRef.current = hashToken;
         setRecoveryOpen(true);
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
       }
     }
+
     let active = true;
+    let authUnsubscribe: (() => void) | null = null;
+
     const initBackendMode = async () => {
       try {
         const resp = await fetch('/api/supabase/status');
         if (resp.ok) {
           const status = (await resp.json()) as {
             enabled?: boolean;
+            keysSwapped?: boolean;
+            url?: string;
+            anonKey?: string;
+            needsInitialAdmin?: boolean;
           };
+          if (active && status.keysSwapped) {
+            addToast(
+              'Supabase keys are swapped in Settings > Secrets: put sb_publishable_* in SUPABASE_ANON_KEY and sb_secret_* in SUPABASE_SERVICE_ROLE_KEY.',
+              'error'
+            );
+          }
           if (active && status.enabled) {
             setSupabaseEnabled(true);
-            clearRememberedSession();
+            setNeedsInitialAdmin(Boolean(status.needsInitialAdmin));
+
+            const sb = getBrowserSupabaseClient(status.url, status.anonKey);
+            sbClientRef.current = sb;
+
+            if (sb) {
+              const { data: authSub } = sb.auth.onAuthStateChange((event, session) => {
+                if (!active) return;
+                if (event === 'PASSWORD_RECOVERY' && session?.access_token) {
+                  recoveryTokenRef.current = session.access_token;
+                  setRecoveryOpen(true);
+                } else if (event === 'TOKEN_REFRESHED' && session) {
+                  sbAccessTokenRef.current = session.access_token;
+                  sbRefreshTokenRef.current = session.refresh_token || '';
+                  sbExpiresAtRef.current = session.expires_at || 0;
+                } else if (event === 'SIGNED_OUT') {
+                  sbAccessTokenRef.current = '';
+                  sbRefreshTokenRef.current = '';
+                  sbExpiresAtRef.current = 0;
+                  draftHydratedRef.current = false;
+                  setCurrentUser(null);
+                }
+              });
+              authUnsubscribe = () => authSub.subscription.unsubscribe();
+
+              if (!hashRecoveryToken) {
+                const { data: sessionData } = await sb.auth.getSession();
+                const existingSession = sessionData?.session;
+                if (existingSession?.access_token) {
+                  sbAccessTokenRef.current = existingSession.access_token;
+                  sbRefreshTokenRef.current = existingSession.refresh_token || '';
+                  sbExpiresAtRef.current = existingSession.expires_at || 0;
+
+                  const restoredUser = await hydrateFromBootstrap(existingSession.access_token);
+                  if (active && restoredUser) {
+                    lastActivityRef.current = Date.now();
+                    warningShownRef.current = false;
+                    setCurrentUser(restoredUser);
+                    setAuthChecking(false);
+                    return;
+                  }
+                  // Stale/invalid session token: sign out cleanly
+                  await sb.auth.signOut().catch(() => {});
+                  sbAccessTokenRef.current = '';
+                  sbRefreshTokenRef.current = '';
+                  sbExpiresAtRef.current = 0;
+                }
+              }
+            }
+
+            if (active) setAuthChecking(false);
             return;
           }
         }
@@ -251,29 +421,33 @@ export default function App() {
       }
       if (!active) return;
       const remembered = getRememberedUsername();
-      if (!remembered) return;
-      const found = persisted.users.find(
-        (u) => u.username.toLowerCase() === remembered.toLowerCase() && u.status === 'active'
-      );
-      if (found) {
-        const updatedUser: User = { ...found, lastLogin: new Date().toISOString() };
-        setPersisted((prev) => {
-          const nextUsers = prev.users.map((u) =>
-            u.username === found.username ? updatedUser : u
-          );
-          savePersistedState({ users: nextUsers });
-          return { ...prev, users: nextUsers };
-        });
-        setCurrentUser(updatedUser);
-        lastActivityRef.current = Date.now();
-        appendAudit('AUTO_LOGIN', `Auto-login for ${found.username}`, found.username);
-      } else {
-        clearRememberedSession();
+      if (remembered) {
+        const found = persisted.users.find(
+          (u) => u.username.toLowerCase() === remembered.toLowerCase() && u.status === 'active'
+        );
+        if (found) {
+          const updatedUser: User = { ...found, lastLogin: new Date().toISOString() };
+          setPersisted((prev) => {
+            const nextUsers = prev.users.map((u) =>
+              u.username === found.username ? updatedUser : u
+            );
+            savePersistedState({ users: nextUsers });
+            return { ...prev, users: nextUsers };
+          });
+          setCurrentUser(updatedUser);
+          lastActivityRef.current = Date.now();
+          appendAudit('AUTO_LOGIN', `Auto-login for ${found.username}`, found.username);
+        } else {
+          clearRememberedSession();
+        }
       }
+      setAuthChecking(false);
     };
+
     void initBackendMode();
     return () => {
       active = false;
+      if (authUnsubscribe) authUnsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -294,12 +468,17 @@ export default function App() {
           );
         }
       }
+      if (sbClientRef.current) {
+        void sbClientRef.current.auth.signOut().catch(() => {});
+      }
       sbAccessTokenRef.current = '';
       sbRefreshTokenRef.current = '';
       sbExpiresAtRef.current = 0;
       draftHydratedRef.current = false;
+      setDraftSaveStatus('idle');
       clearRememberedSession();
       setCurrentUser(null);
+      lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
       setDraft(INITIAL_DRAFT);
       setDraftSessionId((n) => n + 1);
       setPendingRememberMe(false);
@@ -316,19 +495,56 @@ export default function App() {
     [currentUser, supabaseEnabled, appendAudit, appendLoginHistory, addToast]
   );
 
+  const persistDraftWithRetry = useCallback(
+    async (draftPayload: AuditDraft) => {
+      if (!supabaseEnabled || !currentUser || !sbAccessTokenRef.current) return;
+      if (draftSavingInFlightRef.current) return;
+      draftSavingInFlightRef.current = true;
+      setDraftSaveStatus('saving');
+
+      const attemptSave = async (): Promise<boolean> => {
+        try {
+          const resp = await sbFetch('/api/supabase/draft', {
+            method: 'PUT',
+            body: JSON.stringify({ draft: draftPayload }),
+          });
+          return resp.ok;
+        } catch {
+          return false;
+        }
+      };
+
+      try {
+        let ok = await attemptSave();
+        if (!ok) {
+          await new Promise((r) => window.setTimeout(r, 1500));
+          ok = await attemptSave();
+        }
+        if (ok) {
+          lastSyncedDraftJsonRef.current = JSON.stringify(draftPayload);
+        }
+        setDraftSaveStatus(ok ? 'saved' : 'error');
+      } finally {
+        draftSavingInFlightRef.current = false;
+      }
+    },
+    [supabaseEnabled, currentUser, sbFetch]
+  );
+
   // Auto-save active work draft & uploaded bill documents to Supabase across sessions
   useEffect(() => {
     if (!supabaseEnabled || !currentUser || !draftHydratedRef.current || !sbAccessTokenRef.current) {
       return;
     }
+    const serialized = JSON.stringify(draft);
+    if (serialized === lastSyncedDraftJsonRef.current) {
+      return;
+    }
     const timer = window.setTimeout(() => {
-      void sbFetch('/api/supabase/draft', {
-        method: 'PUT',
-        body: JSON.stringify({ draft }),
-      }).catch(() => {});
-    }, 1500);
+      void persistDraftWithRetry(draft);
+    }, 1200);
     return () => window.clearTimeout(timer);
-  }, [draft, supabaseEnabled, currentUser, sbFetch]);
+  }, [draft, supabaseEnabled, currentUser, persistDraftWithRetry]);
 
   // Activity listeners and session expiry timer
   useEffect(() => {
@@ -418,59 +634,18 @@ export default function App() {
         sbRefreshTokenRef.current = data.refreshToken || '';
         sbExpiresAtRef.current = data.expiresAt || 0;
 
-        // Hydrate saved Excel rates, bills, drafts, config, and admin logs from Supabase
-        const bootResp = await sbFetch('/api/supabase/bootstrap');
-        if (bootResp.ok) {
-          const boot = (await bootResp.json()) as {
-            bills?: BillRecord[];
-            cghsMaster?: CghsRate[];
-            config?: Partial<SystemConfig> | null;
-            importHistory?: ImportHistoryEntry[];
-            users?: Array<{
-              username: string;
-              fullName: string;
-              email: string;
-              mobile?: string;
-              role: 'admin' | 'user';
-              status: 'active' | 'inactive';
-              registeredVia: 'self' | 'admin';
-              lastLogin: string | null;
-              createdAt: string;
-            }>;
-            auditLog?: AuditLogEntry[];
-            loginHistory?: LoginHistoryEntry[];
-            savedDraft?: Partial<AuditDraft> | null;
-          };
-
-          setPersisted((prev) => ({
-            ...prev,
-            bills: Array.isArray(boot.bills) ? boot.bills : [],
-            cghsMaster: Array.isArray(boot.cghsMaster) ? boot.cghsMaster : [],
-            config: boot.config ? { ...prev.config, ...boot.config } : prev.config,
-            importHistory: Array.isArray(boot.importHistory) ? boot.importHistory : [],
-            users: Array.isArray(boot.users)
-              ? boot.users.map((u) => ({
-                  ...u,
-                  passwordHash: '',
-                  mustChangePassword: false,
-                  failedAttempts: 0,
-                  lockedUntil: null,
-                }))
-              : prev.users,
-            auditLog: Array.isArray(boot.auditLog) ? boot.auditLog : [],
-            loginHistory: Array.isArray(boot.loginHistory) ? boot.loginHistory : [],
-          }));
-
-          if (boot.savedDraft) {
-            setDraft({ ...INITIAL_DRAFT, ...boot.savedDraft });
-            setDraftSessionId((n) => n + 1);
-          } else {
-            setDraft(INITIAL_DRAFT);
-          }
-          draftHydratedRef.current = true;
+        if (sbClientRef.current && data.refreshToken) {
+          await sbClientRef.current.auth
+            .setSession({
+              access_token: data.accessToken,
+              refresh_token: data.refreshToken,
+            })
+            .catch(() => {});
         }
 
-        const loggedUser: User = {
+        // Hydrate saved Excel rates, bills, drafts, config, and admin logs from Supabase
+        const hydratedUser = await hydrateFromBootstrap(data.accessToken);
+        const loggedUser: User = hydratedUser || {
           username: data.user.username,
           passwordHash: '',
           fullName: data.user.fullName,
@@ -606,6 +781,23 @@ export default function App() {
     newPassword: string
   ): Promise<{ ok: boolean; error?: string }> => {
     if (!currentUser) return { ok: false, error: 'No active session.' };
+    if (supabaseEnabled) {
+      try {
+        const resp = await sbFetch('/api/supabase/auth/first-password-change', {
+          method: 'POST',
+          body: JSON.stringify({ newPassword }),
+        });
+        const data = (await resp.json()) as { ok?: boolean; error?: string };
+        if (!resp.ok) {
+          return { ok: false, error: data.error || 'Failed to update password in Supabase Auth.' };
+        }
+        setCurrentUser((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
+        addToast('Password updated in Supabase Auth successfully.', 'success');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error while updating password.' };
+      }
+    }
     const newHash = await hashPassword(newPassword);
     const updatedUser: User = {
       ...currentUser,
@@ -647,11 +839,30 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({ currentPassword, newPassword }),
         });
-        const data = (await resp.json()) as { ok?: boolean; error?: string };
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          accessToken?: string;
+          refreshToken?: string;
+          expiresAt?: number;
+          error?: string;
+        };
         if (!resp.ok) {
           return { ok: false, error: data.error || 'Could not update password.' };
         }
-        addToast('Password updated successfully.', 'success');
+        if (data.accessToken) {
+          sbAccessTokenRef.current = data.accessToken;
+          sbRefreshTokenRef.current = data.refreshToken || '';
+          sbExpiresAtRef.current = data.expiresAt || 0;
+          if (sbClientRef.current && data.refreshToken) {
+            await sbClientRef.current.auth
+              .setSession({
+                access_token: data.accessToken,
+                refresh_token: data.refreshToken,
+              })
+              .catch(() => {});
+          }
+        }
+        addToast('Password updated permanently in Supabase Auth.', 'success');
         return { ok: true };
       } catch {
         return { ok: false, error: 'Network error while updating password.' };
@@ -893,6 +1104,58 @@ export default function App() {
     return { ok: true };
   };
 
+  const handleInitialAdminSetup = async (payload: {
+    fullName: string;
+    username: string;
+    email: string;
+    mobile: string;
+    password: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const resp = await fetch('/api/supabase/auth/setup-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        accessToken?: string;
+        refreshToken?: string;
+        expiresAt?: number;
+        error?: string;
+      };
+      if (!resp.ok) {
+        return { ok: false, error: data.error || 'Initial Administrator setup failed.' };
+      }
+
+      setNeedsInitialAdmin(false);
+      if (data.accessToken) {
+        sbAccessTokenRef.current = data.accessToken;
+        sbRefreshTokenRef.current = data.refreshToken || '';
+        sbExpiresAtRef.current = data.expiresAt || 0;
+        if (sbClientRef.current && data.refreshToken) {
+          await sbClientRef.current.auth
+            .setSession({
+              access_token: data.accessToken,
+              refresh_token: data.refreshToken,
+            })
+            .catch(() => {});
+        }
+        const adminUser = await hydrateFromBootstrap(data.accessToken);
+        if (adminUser) {
+          lastActivityRef.current = Date.now();
+          warningShownRef.current = false;
+          setCurrentUser(adminUser);
+          setActivePage('dashboard');
+        }
+      }
+      addToast('Initial Administrator account created and signed in.', 'success');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error during initial Administrator setup.' };
+    }
+  };
+
   // ---------- APP NAVIGATION & DATA HANDLERS ----------
   const handleNavigate = (page: AppPage) => {
     if (ADMIN_ONLY_PAGES.includes(page) && currentUser?.role !== 'admin') {
@@ -904,7 +1167,7 @@ export default function App() {
     setSidebarOpen(false);
   };
 
-  const handleSaveBill = (bill: BillRecord) => {
+  const handleSaveBill = async (bill: BillRecord) => {
     let wasUpdated = false;
     setPersisted((prev) => {
       const existingIdx = prev.bills.findIndex((b) => b.billRef === bill.billRef);
@@ -916,21 +1179,38 @@ export default function App() {
       if (!supabaseEnabled) savePersistedState({ bills: nextBills });
       return { ...prev, bills: nextBills };
     });
+
     if (supabaseEnabled) {
-      void sbFetch('/api/supabase/bills', {
-        method: 'POST',
-        body: JSON.stringify({ bill }),
-      }).then(async (r) => {
-        if (!r.ok) addToast('Warning: Could not sync bill to Supabase.', 'warning');
-      });
+      setDraftSaveStatus('saving');
+      let synced = false;
+      for (let attempt = 0; attempt < 2 && !synced; attempt++) {
+        try {
+          const r = await sbFetch('/api/supabase/bills', {
+            method: 'POST',
+            body: JSON.stringify({ bill }),
+          });
+          if (r.ok) synced = true;
+        } catch {
+          // retry once
+        }
+        if (!synced && attempt === 0) {
+          await new Promise((res) => window.setTimeout(res, 1200));
+        }
+      }
+      setDraftSaveStatus(synced ? 'saved' : 'error');
+      if (!synced) {
+        addToast('Warning: Could not sync bill to Supabase. Please retry.', 'warning');
+      }
     }
+
     appendAudit('BILL_SAVE', `Saved bill ${bill.billRef}`);
     addToast(
       wasUpdated
-        ? 'Bill updated. Ready for new bill entry.'
-        : 'Bill saved. Ready for new bill entry.',
+        ? 'Bill updated and saved to database.'
+        : 'Bill saved to database. Ready for new entry.',
       'success'
     );
+    lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
     setDraft(INITIAL_DRAFT);
     setDraftSessionId((n) => n + 1);
     setActivePage('newAudit');
@@ -977,7 +1257,11 @@ export default function App() {
     if (supabaseEnabled) {
       void sbFetch(`/api/supabase/bills/${encodeURIComponent(billId)}`, {
         method: 'DELETE',
-      }).catch(() => {});
+      })
+        .then(async (r) => {
+          if (!r.ok) addToast('Failed to delete bill from Supabase.', 'error');
+        })
+        .catch(() => addToast('Network error deleting bill from Supabase.', 'error'));
     }
     appendAudit('BILL_DELETE', `Deleted bill ${bill.billRef}`);
     addToast(`Deleted bill ${bill.billRef}.`, 'info');
@@ -1006,13 +1290,15 @@ export default function App() {
       void sbFetch('/api/supabase/master-import', {
         method: 'POST',
         body: JSON.stringify({ records, fileName }),
-      }).then(async (r) => {
-        if (!r.ok) {
-          addToast('Failed to sync Excel Master rates to Supabase.', 'error');
-        } else {
-          addToast('Excel Master rates saved to Supabase database.', 'success');
-        }
-      });
+      })
+        .then(async (r) => {
+          if (!r.ok) {
+            addToast('Failed to sync Excel Master rates to Supabase.', 'error');
+          } else {
+            addToast('Excel Master rates saved to Supabase database.', 'success');
+          }
+        })
+        .catch(() => addToast('Network error syncing Excel Master rates to Supabase.', 'error'));
     }
     appendAudit('MASTER_IMPORT', `Imported ${records.length} records from ${fileName}`);
     addToast(`${records.length.toLocaleString('en-IN')} CGHS rates imported.`, 'success');
@@ -1024,7 +1310,11 @@ export default function App() {
       return { ...prev, cghsMaster: [] };
     });
     if (supabaseEnabled) {
-      void sbFetch('/api/supabase/master', { method: 'DELETE' }).catch(() => {});
+      void sbFetch('/api/supabase/master', { method: 'DELETE' })
+        .then((r) => {
+          if (!r.ok) addToast('Failed to clear CGHS rates in Supabase.', 'error');
+        })
+        .catch(() => addToast('Network error clearing CGHS rates in Supabase.', 'error'));
     }
     appendAudit('MASTER_CLEAR', 'Cleared CGHS master database');
     addToast('Master database cleared.', 'info');
@@ -1039,7 +1329,11 @@ export default function App() {
       void sbFetch('/api/supabase/config', {
         method: 'PUT',
         body: JSON.stringify({ config: nextConfig }),
-      }).catch(() => {});
+      })
+        .then((r) => {
+          if (!r.ok) addToast('Failed to save configuration in Supabase.', 'error');
+        })
+        .catch(() => addToast('Network error saving configuration in Supabase.', 'error'));
     }
     appendAudit('CONFIG_UPDATE', message);
     addToast(message, 'success');
@@ -1110,14 +1404,34 @@ export default function App() {
   }
 
   // ---------- RENDER ----------
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center p-6">
+        <div className="bg-white rounded-xl border border-slate-200 shadow-xl px-8 py-7 max-w-sm w-full text-center space-y-3">
+          <div className="w-11 h-11 bg-blue-700 rounded-lg flex items-center justify-center mx-auto animate-pulse">
+            <Shield className="w-6 h-6 text-white" />
+          </div>
+          <div className="font-display font-bold text-slate-900 text-base">
+            CGHS Rate Verifier
+          </div>
+          <p className="text-xs text-slate-500">
+            Restoring secure session and saved workspace data...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   if (!currentUser) {
     return (
       <>
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         <LoginScreen
+          needsInitialAdmin={supabaseEnabled && needsInitialAdmin}
           onLogin={handleLogin}
           onOpenForgot={() => setForgotOpen(true)}
           onOpenRegister={() => setRegisterOpen(true)}
+          onOpenAdminSetup={() => setAdminSetupOpen(true)}
         />
         <ForgotPasswordModal
           open={forgotOpen}
@@ -1140,6 +1454,11 @@ export default function App() {
           requireApproval={Boolean(persisted.config.requireRegistrationApproval)}
           onClose={() => setRegisterOpen(false)}
           onSubmit={handleRegisterUser}
+        />
+        <InitialAdminSetupModal
+          open={adminSetupOpen}
+          onClose={() => setAdminSetupOpen(false)}
+          onSubmit={handleInitialAdminSetup}
         />
       </>
     );
@@ -1366,6 +1685,25 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0 flex-wrap">
+            {supabaseEnabled && draftSaveStatus === 'saving' && (
+              <span className="text-xs text-blue-700 font-medium whitespace-nowrap">
+                Saving work...
+              </span>
+            )}
+            {supabaseEnabled && draftSaveStatus === 'saved' && (
+              <span className="text-xs text-emerald-700 font-medium whitespace-nowrap">
+                Saved to cloud
+              </span>
+            )}
+            {supabaseEnabled && draftSaveStatus === 'error' && (
+              <button
+                type="button"
+                onClick={() => void persistDraftWithRetry(draft)}
+                className="text-xs text-red-700 bg-red-50 border border-red-200 px-2.5 py-1 rounded-md font-medium hover:bg-red-100 whitespace-nowrap"
+              >
+                Save failed · Retry
+              </button>
+            )}
             <span className="hidden lg:inline text-xs text-slate-500 tabular-nums whitespace-nowrap">
               {todayLabel}
             </span>
