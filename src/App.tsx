@@ -355,13 +355,20 @@ export default function App() {
           const status = (await resp.json()) as {
             enabled?: boolean;
             keysSwapped?: boolean;
+            anonIsSecretOnly?: boolean;
+            missingEnvVars?: string[];
             url?: string;
             anonKey?: string;
             needsInitialAdmin?: boolean;
           };
           if (active && status.keysSwapped) {
             addToast(
-              'Supabase keys are swapped in Settings > Secrets: put sb_publishable_* in SUPABASE_ANON_KEY and sb_secret_* in SUPABASE_SERVICE_ROLE_KEY.',
+              'Supabase keys are swapped in Environment Variables: put sb_publishable_* (or anon key) in SUPABASE_ANON_KEY and sb_secret_* (or service_role key) in SUPABASE_SERVICE_ROLE_KEY.',
+              'error'
+            );
+          } else if (active && status.anonIsSecretOnly) {
+            addToast(
+              'SUPABASE_ANON_KEY contains a secret/service_role key. Replace it with your Supabase anon/publishable key and redeploy.',
               'error'
             );
           }
@@ -419,9 +426,13 @@ export default function App() {
 
             if (active) setAuthChecking(false);
             return;
-          } else if (active) {
+          } else if (active && !status.keysSwapped && !status.anonIsSecretOnly) {
+            const missingList =
+              Array.isArray(status.missingEnvVars) && status.missingEnvVars.length > 0
+                ? status.missingEnvVars.join(', ')
+                : 'SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY';
             addToast(
-              'Supabase backend is not configured yet. Set SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in your deployment Environment Variables.',
+              `Supabase backend is not configured yet. Missing Environment Variables: ${missingList}. Add them in Vercel Project Settings -> Environment Variables (Production & Preview) and Redeploy.`,
               'error'
             );
           }

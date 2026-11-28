@@ -153,13 +153,39 @@ interface AuthedRequest extends Request {
   sbAuth?: SupabaseAuthContext;
 }
 
+function cleanEnvValue(raw: unknown): string {
+  let val = String(raw || '').trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+    (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 function getSupabaseEnv() {
-  const url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = String(
-    process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || ''
-  ).trim();
-  const serviceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  const initialAdminEmail = String(process.env.INITIAL_ADMIN_EMAIL || '').trim().toLowerCase();
+  const rawUrl = cleanEnvValue(
+    process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL
+  ).replace(/\/+$/, '');
+  const url =
+    rawUrl && !/^https?:\/\//i.test(rawUrl) ? `https://${rawUrl}` : rawUrl;
+  const anonKey = cleanEnvValue(
+    process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+  );
+  const serviceRoleKey = cleanEnvValue(
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_SERVICE_KEY
+  );
+  const initialAdminEmail = cleanEnvValue(process.env.INITIAL_ADMIN_EMAIL).toLowerCase();
   return { url, anonKey, serviceRoleKey, initialAdminEmail };
 }
 
@@ -653,11 +679,17 @@ export function attachSupabaseServer(app: Express) {
     const effectiveServiceKey = anonIsSecret && serviceIsPublishable ? '' : serviceRoleKey;
     const admin = enabled && effectiveServiceKey ? createAdminClient(url, effectiveServiceKey) : null;
     const adminCheck = enabled && admin ? await hasAnyAdmin(admin) : { known: false, exists: true };
+    const missingEnvVars: string[] = [];
+    if (!url) missingEnvVars.push('SUPABASE_URL');
+    if (!anonKey) missingEnvVars.push('SUPABASE_ANON_KEY');
+    if (!serviceRoleKey) missingEnvVars.push('SUPABASE_SERVICE_ROLE_KEY');
 
     res.json({
       enabled,
       hasServiceRole: Boolean(serviceRoleKey),
       keysSwapped: Boolean(anonIsSecret && serviceIsPublishable),
+      anonIsSecretOnly: Boolean(anonIsSecret && !serviceIsPublishable),
+      missingEnvVars,
       url: enabled ? url : '',
       anonKey: enabled ? safeAnonKey : '',
       needsInitialAdmin: Boolean(enabled && admin && adminCheck.known && !adminCheck.exists),
