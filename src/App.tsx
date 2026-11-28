@@ -92,8 +92,8 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string }> = {
   rateMaster: { title: 'CGHS Rate Master', subtitle: 'Search and browse CGHS rates' },
   masterImport: { title: 'Import Master Data', subtitle: 'Upload CGHS master Excel' },
   claimUpload: {
-    title: 'Medical Claim Register',
-    subtitle: 'Upload & validate Excel claims for Personnel Status Portal',
+    title: 'Claim Register Upload',
+    subtitle: 'Upload, preview & manage Excel medical claim registers',
   },
   adminSettings: { title: 'Admin Settings', subtitle: 'Configure APIs, slabs, and security' },
   userMgmt: { title: 'User Management', subtitle: 'Manage system users and roles' },
@@ -103,7 +103,6 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string }> = {
 
 const ADMIN_ONLY_PAGES: AppPage[] = [
   'masterImport',
-  'claimUpload',
   'allBills',
   'adminSettings',
   'userMgmt',
@@ -254,102 +253,136 @@ export default function App() {
     [supabaseEnabled]
   );
 
-  const hydrateFromBootstrap = useCallback(async (accessToken: string): Promise<User | null> => {
-    const bootResp = await fetch('/api/supabase/bootstrap', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!bootResp.ok) {
-      return null;
+  const hydrateRatesInBackground = useCallback(async (accessToken: string) => {
+    try {
+      const resp = await fetch('/api/supabase/rates', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { ok?: boolean; cghsMaster?: CghsRate[] };
+      if (sbAccessTokenRef.current !== accessToken) return;
+      if (Array.isArray(data.cghsMaster)) {
+        const masterRows = data.cghsMaster;
+        setPersisted((prev) => ({
+          ...prev,
+          cghsMaster: masterRows,
+        }));
+      }
+    } catch {
+      // ignore non-fatal background rate sync error
     }
-    const boot = (await bootResp.json()) as {
-      profile?: {
-        id?: string;
-        username: string;
-        fullName: string;
-        email: string;
-        mobile?: string;
-        role: 'admin' | 'user';
-        status: 'active' | 'inactive' | 'pending' | 'rejected';
-        mustChangePassword?: boolean;
-        registeredVia: 'self' | 'admin';
-        reviewedAt?: string | null;
-        reviewedBy?: string | null;
-        lastLogin: string | null;
-        createdAt: string;
-      };
-      bills?: BillRecord[];
-      cghsMaster?: CghsRate[];
-      config?: Partial<SystemConfig> | null;
-      importHistory?: ImportHistoryEntry[];
-      users?: Array<{
-        id?: string;
-        username: string;
-        fullName: string;
-        email: string;
-        mobile?: string;
-        role: 'admin' | 'user';
-        status: 'active' | 'inactive' | 'pending' | 'rejected';
-        mustChangePassword?: boolean;
-        registeredVia: 'self' | 'admin';
-        reviewedAt?: string | null;
-        reviewedBy?: string | null;
-        lastLogin: string | null;
-        createdAt: string;
-      }>;
-      auditLog?: AuditLogEntry[];
-      loginHistory?: LoginHistoryEntry[];
-      savedDraft?: Partial<AuditDraft> | null;
-    };
-
-    if (!boot.profile || boot.profile.status !== 'active') return null;
-
-    setPersisted((prev) => ({
-      ...prev,
-      bills: Array.isArray(boot.bills) ? boot.bills : [],
-      cghsMaster: Array.isArray(boot.cghsMaster) ? boot.cghsMaster : [],
-      config: boot.config ? { ...prev.config, ...boot.config } : prev.config,
-      importHistory: Array.isArray(boot.importHistory) ? boot.importHistory : [],
-      users: Array.isArray(boot.users)
-        ? boot.users.map((u) => ({
-            ...u,
-            passwordHash: '',
-            mustChangePassword: Boolean(u.mustChangePassword),
-            failedAttempts: 0,
-            lockedUntil: null,
-          }))
-        : prev.users,
-      auditLog: Array.isArray(boot.auditLog) ? boot.auditLog : [],
-      loginHistory: Array.isArray(boot.loginHistory) ? boot.loginHistory : [],
-    }));
-
-    const nextDraft: AuditDraft = boot.savedDraft
-      ? { ...INITIAL_DRAFT, ...boot.savedDraft, files: [] }
-      : INITIAL_DRAFT;
-    lastSyncedDraftJsonRef.current = JSON.stringify(nextDraft);
-    setDraft(nextDraft);
-    if (boot.savedDraft) {
-      setDraftSessionId((n) => n + 1);
-    }
-    draftHydratedRef.current = true;
-    setDraftSaveStatus('idle');
-
-    return {
-      id: boot.profile.id,
-      username: boot.profile.username,
-      passwordHash: '',
-      fullName: boot.profile.fullName,
-      email: boot.profile.email,
-      mobile: boot.profile.mobile,
-      role: boot.profile.role,
-      status: boot.profile.status,
-      mustChangePassword: Boolean(boot.profile.mustChangePassword),
-      failedAttempts: 0,
-      lockedUntil: null,
-      lastLogin: boot.profile.lastLogin,
-      registeredVia: boot.profile.registeredVia,
-      createdAt: boot.profile.createdAt,
-    };
   }, []);
+
+  const hydrateFromBootstrap = useCallback(
+    async (
+      accessToken: string,
+      options?: { skipRates?: boolean }
+    ): Promise<User | null> => {
+      const bootUrl = options?.skipRates
+        ? '/api/supabase/bootstrap?skipRates=1'
+        : '/api/supabase/bootstrap';
+      const bootResp = await fetch(bootUrl, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!bootResp.ok) {
+        return null;
+      }
+      const boot = (await bootResp.json()) as {
+        profile?: {
+          id?: string;
+          username: string;
+          fullName: string;
+          email: string;
+          mobile?: string;
+          role: 'admin' | 'user';
+          status: 'active' | 'inactive' | 'pending' | 'rejected';
+          mustChangePassword?: boolean;
+          registeredVia: 'self' | 'admin';
+          reviewedAt?: string | null;
+          reviewedBy?: string | null;
+          lastLogin: string | null;
+          createdAt: string;
+        };
+        bills?: BillRecord[];
+        cghsMaster?: CghsRate[];
+        ratesSkipped?: boolean;
+        config?: Partial<SystemConfig> | null;
+        importHistory?: ImportHistoryEntry[];
+        users?: Array<{
+          id?: string;
+          username: string;
+          fullName: string;
+          email: string;
+          mobile?: string;
+          role: 'admin' | 'user';
+          status: 'active' | 'inactive' | 'pending' | 'rejected';
+          mustChangePassword?: boolean;
+          registeredVia: 'self' | 'admin';
+          reviewedAt?: string | null;
+          reviewedBy?: string | null;
+          lastLogin: string | null;
+          createdAt: string;
+        }>;
+        auditLog?: AuditLogEntry[];
+        loginHistory?: LoginHistoryEntry[];
+        savedDraft?: Partial<AuditDraft> | null;
+      };
+
+      if (!boot.profile || boot.profile.status !== 'active') return null;
+      if (sbAccessTokenRef.current && sbAccessTokenRef.current !== accessToken) return null;
+
+      setPersisted((prev) => ({
+        ...prev,
+        bills: Array.isArray(boot.bills) ? boot.bills : [],
+        cghsMaster:
+          !boot.ratesSkipped && Array.isArray(boot.cghsMaster)
+            ? boot.cghsMaster
+            : prev.cghsMaster,
+        config: boot.config ? { ...prev.config, ...boot.config } : prev.config,
+        importHistory: Array.isArray(boot.importHistory) ? boot.importHistory : [],
+        users: Array.isArray(boot.users)
+          ? boot.users.map((u) => ({
+              ...u,
+              passwordHash: '',
+              mustChangePassword: Boolean(u.mustChangePassword),
+              failedAttempts: 0,
+              lockedUntil: null,
+            }))
+          : prev.users,
+        auditLog: Array.isArray(boot.auditLog) ? boot.auditLog : [],
+        loginHistory: Array.isArray(boot.loginHistory) ? boot.loginHistory : [],
+      }));
+
+      const nextDraft: AuditDraft = boot.savedDraft
+        ? { ...INITIAL_DRAFT, ...boot.savedDraft, files: [] }
+        : INITIAL_DRAFT;
+      lastSyncedDraftJsonRef.current = JSON.stringify(nextDraft);
+      setDraft(nextDraft);
+      if (boot.savedDraft) {
+        setDraftSessionId((n) => n + 1);
+      }
+      draftHydratedRef.current = true;
+      setDraftSaveStatus('idle');
+
+      return {
+        id: boot.profile.id,
+        username: boot.profile.username,
+        passwordHash: '',
+        fullName: boot.profile.fullName,
+        email: boot.profile.email,
+        mobile: boot.profile.mobile,
+        role: boot.profile.role,
+        status: boot.profile.status,
+        mustChangePassword: Boolean(boot.profile.mustChangePassword),
+        failedAttempts: 0,
+        lockedUntil: null,
+        lastLogin: boot.profile.lastLogin,
+        registeredVia: boot.profile.registeredVia,
+        createdAt: boot.profile.createdAt,
+      };
+    },
+    []
+  );
 
   // Detect Supabase backend status, initialize official persistent Supabase client, and restore session on reload
   useEffect(() => {
@@ -425,16 +458,19 @@ export default function App() {
                 const { data: sessionData } = await sb.auth.getSession();
                 const existingSession = sessionData?.session;
                 if (existingSession?.access_token) {
-                  sbAccessTokenRef.current = existingSession.access_token;
+                  const token = existingSession.access_token;
+                  sbAccessTokenRef.current = token;
                   sbRefreshTokenRef.current = existingSession.refresh_token || '';
                   sbExpiresAtRef.current = existingSession.expires_at || 0;
 
-                  const restoredUser = await hydrateFromBootstrap(existingSession.access_token);
+                  const ratesPromise = hydrateRatesInBackground(token);
+                  const restoredUser = await hydrateFromBootstrap(token, { skipRates: true });
                   if (active && restoredUser) {
                     lastActivityRef.current = Date.now();
                     warningShownRef.current = false;
                     setCurrentUser(restoredUser);
                     setAuthChecking(false);
+                    void ratesPromise;
                     return;
                   }
                   // Stale/invalid session token: sign out cleanly
@@ -721,22 +757,12 @@ export default function App() {
           };
         }
 
-        sbAccessTokenRef.current = data.accessToken;
+        const accessToken = data.accessToken;
+        sbAccessTokenRef.current = accessToken;
         sbRefreshTokenRef.current = data.refreshToken || '';
         sbExpiresAtRef.current = data.expiresAt || 0;
 
-        if (sbClientRef.current && data.refreshToken) {
-          await sbClientRef.current.auth
-            .setSession({
-              access_token: data.accessToken,
-              refresh_token: data.refreshToken,
-            })
-            .catch(() => {});
-        }
-
-        // Hydrate saved Excel rates, bills, drafts, config, and admin logs from Supabase
-        const hydratedUser = await hydrateFromBootstrap(data.accessToken);
-        const loggedUser: User = hydratedUser || {
+        const loggedUser: User = {
           id: data.user.id,
           username: data.user.username,
           passwordHash: '',
@@ -757,7 +783,26 @@ export default function App() {
         warningShownRef.current = false;
         setCurrentUser(loggedUser);
         setActivePage('dashboard');
-        addToast(`Welcome back, ${loggedUser.fullName}! Saved data restored.`, 'success');
+        addToast(`Welcome back, ${loggedUser.fullName}!`, 'success');
+
+        // Persist client session & hydrate workspace/rates concurrently without blocking redirect
+        if (sbClientRef.current && data.refreshToken) {
+          void sbClientRef.current.auth
+            .setSession({
+              access_token: accessToken,
+              refresh_token: data.refreshToken,
+            })
+            .catch(() => {});
+        }
+
+        void hydrateFromBootstrap(accessToken, { skipRates: true }).then((hydratedUser) => {
+          if (sbAccessTokenRef.current !== accessToken) return;
+          if (hydratedUser) {
+            setCurrentUser((prev) => (prev ? { ...prev, ...hydratedUser } : hydratedUser));
+          }
+        });
+        void hydrateRatesInBackground(accessToken);
+
         return { ok: true };
       } catch {
         return { ok: false, error: 'Unable to connect to authentication server.' };
@@ -1811,6 +1856,16 @@ export default function App() {
             <History className="w-4 h-4 shrink-0" />
             <span>My Bill History</span>
           </button>
+          {!isAdmin && (
+            <button
+              type="button"
+              onClick={() => handleNavigate('claimUpload')}
+              className={navItemClass('claimUpload')}
+            >
+              <FileCheck2 className="w-4 h-4 shrink-0" />
+              <span>Claim Register Upload</span>
+            </button>
+          )}
 
           <div className="px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500">
             Rate Master
@@ -2082,8 +2137,9 @@ export default function App() {
             />
           )}
 
-          {activePage === 'claimUpload' && isAdmin && (
+          {activePage === 'claimUpload' && (
             <AdminClaimUploadPage
+              portalRole={isAdmin ? 'admin' : 'user'}
               supabaseEnabled={supabaseEnabled}
               sbFetch={sbFetch}
               onLogAudit={appendAudit}

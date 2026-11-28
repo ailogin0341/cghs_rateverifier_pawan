@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   Database,
+  FileCheck2,
   FileSpreadsheet,
   FileText,
   IndianRupee,
@@ -342,6 +343,49 @@ export function DashboardPage({
         </div>
       </section>
 
+      {/* Workspace Quick Actions: Claim Register Upload & New Bill Audit */}
+      <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="bg-white rounded-xl border border-slate-200 p-5 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h3 className="font-display font-bold text-slate-900 text-sm flex items-center gap-2">
+              <FileCheck2 className="w-4 h-4 text-blue-700 shrink-0" />
+              <span>Claim Register Upload (.xlsx / .xls)</span>
+            </h3>
+            <p className="text-xs text-slate-600 mt-1">
+              {currentUser.role === 'admin'
+                ? 'Upload, preview, and update/replace portal medical claim Excel registers.'
+                : 'Upload your Excel claim registers and view your own upload history and claim totals.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('claimUpload')}
+            className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap shrink-0"
+          >
+            Upload Claim Register
+          </button>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-5 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h3 className="font-display font-bold text-slate-900 text-sm flex items-center gap-2">
+              <StethoscopeIconFallback />
+              <span>CGHS Medical Bill Audit</span>
+            </h3>
+            <p className="text-xs text-slate-600 mt-1">
+              Extract line items from medical bills and verify payable rates against CGHS master slabs.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('newAudit')}
+            className="px-3.5 py-2 text-xs font-semibold text-slate-800 border border-slate-300 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+          >
+            Start Bill Audit
+          </button>
+        </div>
+      </section>
+
       {/* Recent Audits Table */}
       <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
@@ -436,4 +480,8 @@ export function DashboardPage({
       </section>
     </div>
   );
+}
+
+function StethoscopeIconFallback() {
+  return <FileText className="w-4 h-4 text-emerald-700 shrink-0" />;
 }

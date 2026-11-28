@@ -845,11 +845,18 @@ export function attachSupabaseServer(app: Express) {
       const adminClient = createAdminClient(url, serviceRoleKey);
       const reader = adminClient || userClient;
 
-      const { data: profileRow, error: profErr } = await reader
-        .from('profiles')
-        .select('*')
-        .eq('id', userData.user.id)
-        .maybeSingle();
+      const [profResult, adminRoleResult] = await Promise.all([
+        reader.from('profiles').select('*').eq('id', userData.user.id).maybeSingle(),
+        adminClient
+          ? adminClient
+              .from('admin_roles')
+              .select('role')
+              .eq('user_id', userData.user.id)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: { code: 'SKIP' } }),
+      ]);
+
+      const { data: profileRow, error: profErr } = profResult;
 
       if (profErr || !profileRow) {
         res.status(403).json({ error: 'User profile not found. Please register first.' });
@@ -866,19 +873,8 @@ export function attachSupabaseServer(app: Express) {
       );
 
       // Verify admin_roles table if available
-      if (adminClient && profile.role === 'admin') {
-        try {
-          const { data: arRow, error: arErr } = await adminClient
-            .from('admin_roles')
-            .select('role')
-            .eq('user_id', userData.user.id)
-            .maybeSingle();
-          if (!arErr) {
-            profile.role = arRow?.role === 'admin' ? 'admin' : 'user';
-          }
-        } catch {
-          // ignore if admin_roles table is not migrated yet
-        }
+      if (adminClient && profile.role === 'admin' && !adminRoleResult.error) {
+        profile.role = adminRoleResult.data?.role === 'admin' ? 'admin' : 'user';
       }
 
       if (profile.status !== 'active') {
@@ -1328,16 +1324,25 @@ export function attachSupabaseServer(app: Express) {
       const userClient = createUserClient(url, anonKey, accessToken);
       const reader = admin || userClient;
 
-      let { data: profileRow, error: profErr } = await reader
-        .from('profiles')
-        .select('*')
-        .eq('id', authData.user.id)
-        .maybeSingle();
+      const [profResult, adminRoleResult] = await Promise.all([
+        reader.from('profiles').select('*').eq('id', authData.user.id).maybeSingle(),
+        admin
+          ? admin
+              .from('admin_roles')
+              .select('role')
+              .eq('user_id', authData.user.id)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: { code: 'SKIP' } }),
+      ]);
+
+      let { data: profileRow, error: profErr } = profResult;
 
       const userEmailLower = String(authData.user.email || '').trim().toLowerCase();
+      let ensuredInitialAdmin = false;
       if (admin) {
         const shouldEnsureAdmin = Boolean(initialAdminEmail && userEmailLower === initialAdminEmail);
         if (shouldEnsureAdmin) {
+          ensuredInitialAdmin = true;
           if (!profileRow) {
             const fallbackUsername =
               String(authData.user.user_metadata?.username || '').trim() ||
@@ -1395,6 +1400,11 @@ export function attachSupabaseServer(app: Express) {
         metaMobile || undefined,
         authData.user.user_metadata?.approval_status
       );
+
+      if (!ensuredInitialAdmin && admin && profile.role === 'admin' && !adminRoleResult.error) {
+        profile.role = adminRoleResult.data?.role === 'admin' ? 'admin' : 'user';
+      }
+
       if (profile.status !== 'active') {
         const denyReason =
           profile.status === 'pending'
@@ -1429,26 +1439,26 @@ export function attachSupabaseServer(app: Express) {
       }
 
       const nowIso = new Date().toISOString();
-      await (admin || userClient)
-        .from('profiles')
-        .update({ last_login: nowIso })
-        .eq('id', authData.user.id);
-
-      await userClient.from('login_history').insert({
-        user_id: authData.user.id,
-        username: profile.username,
-        success: true,
-        reason: 'Success',
-        device: cleanDevice,
-      });
-
-      await userClient.from('audit_logs').insert({
-        user_id: authData.user.id,
-        username: profile.username,
-        action: 'LOGIN_SUCCESS',
-        details: `User ${profile.username} signed in`,
-        device: cleanDevice,
-      });
+      await Promise.allSettled([
+        (admin || userClient)
+          .from('profiles')
+          .update({ last_login: nowIso })
+          .eq('id', authData.user.id),
+        userClient.from('login_history').insert({
+          user_id: authData.user.id,
+          username: profile.username,
+          success: true,
+          reason: 'Success',
+          device: cleanDevice,
+        }),
+        userClient.from('audit_logs').insert({
+          user_id: authData.user.id,
+          username: profile.username,
+          action: 'LOGIN_SUCCESS',
+          details: `User ${profile.username} signed in`,
+          device: cleanDevice,
+        }),
+      ]);
 
       res.json({
         accessToken,
@@ -2133,59 +2143,112 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
+  const mapCghsRateRow = (r: Record<string, unknown>) => {
+    const numRate =
+      r.rate !== null && r.rate !== undefined && r.rate !== '' && !Number.isNaN(Number(r.rate))
+        ? Number(r.rate)
+        : (r.rate ?? null);
+    return {
+      id: r.id,
+      sno: r.sno || '',
+      procedure_name: r.procedure_name || '',
+      speciality_classification: r.speciality_classification || '',
+      tier: r.tier || '',
+      facility: r.facility || '',
+      ward: r.ward || '',
+      cghs_code: r.cghs_code || '',
+      rate: numRate,
+      source_file: r.source_file || undefined,
+      import_date: r.import_date || undefined,
+    };
+  };
+
+  const fetchAllCghsRates = async (client: SupabaseClient): Promise<Array<Record<string, unknown>>> => {
+    const pageSize = 1000;
+    const { data: firstBatch, count, error: firstErr } = await client
+      .from('cghs_rates')
+      .select('*', { count: 'exact' })
+      .range(0, pageSize - 1);
+    if (firstErr) throw firstErr;
+    if (!firstBatch || firstBatch.length === 0) return [];
+
+    const total = typeof count === 'number' && count > 0 ? Math.min(count, 20000) : firstBatch.length;
+    if (firstBatch.length < pageSize && total <= pageSize) {
+      return firstBatch.map((r) => mapCghsRateRow(r as Record<string, unknown>));
+    }
+
+    const chunkPromises: Array<PromiseLike<{ data: unknown[] | null; error: unknown }>> = [];
+    for (let offset = pageSize; offset < total; offset += pageSize) {
+      chunkPromises.push(
+        client
+          .from('cghs_rates')
+          .select('*')
+          .range(offset, offset + pageSize - 1)
+      );
+    }
+
+    const chunkResults = await Promise.all(chunkPromises);
+    const out: Array<Record<string, unknown>> = firstBatch.map((r) =>
+      mapCghsRateRow(r as Record<string, unknown>)
+    );
+    for (const chunkRes of chunkResults) {
+      if (chunkRes.error) throw chunkRes.error;
+      for (const row of chunkRes.data || []) {
+        out.push(mapCghsRateRow(row as Record<string, unknown>));
+      }
+    }
+    return out;
+  };
+
+  // ---------- DEDICATED PARALLEL CGHS RATES MASTER ENDPOINT ----------
+  app.get('/api/supabase/rates', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const cghsMaster = await fetchAllCghsRates(req.sbAuth!.client);
+      res.json({ ok: true, cghsMaster });
+    } catch (err) {
+      console.error('Supabase rates fetch error:', err);
+      res.status(500).json({ error: 'Failed to load CGHS rate master from Supabase.' });
+    }
+  });
+
   // ---------- BOOTSTRAP ALL PERSISTED WORKSPACE DATA ----------
   app.get('/api/supabase/bootstrap', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
     const client = auth.client;
     const isAdmin = auth.profile.role === 'admin';
+    const skipRates = req.query.skipRates === '1' || req.query.skipRates === 'true';
 
     try {
-      // Paginate cghs_rates in chunks of 1000 so large Excel master lists load completely
-      const cghsMaster: Array<Record<string, unknown>> = [];
-      let offset = 0;
-      const pageSize = 1000;
-      while (offset < 20000) {
-        const { data: rateBatch, error: rateErr } = await client
-          .from('cghs_rates')
-          .select('*')
-          .range(offset, offset + pageSize - 1);
-        if (rateErr) throw rateErr;
-        if (!rateBatch || rateBatch.length === 0) break;
-        for (const r of rateBatch) {
-          const numRate =
-            r.rate !== null && r.rate !== undefined && r.rate !== '' && !Number.isNaN(Number(r.rate))
-              ? Number(r.rate)
-              : r.rate ?? null;
-          cghsMaster.push({
-            id: r.id,
-            sno: r.sno || '',
-            procedure_name: r.procedure_name || '',
-            speciality_classification: r.speciality_classification || '',
-            tier: r.tier || '',
-            facility: r.facility || '',
-            ward: r.ward || '',
-            cghs_code: r.cghs_code || '',
-            rate: numRate,
-            source_file: r.source_file || undefined,
-            import_date: r.import_date || undefined,
-          });
-        }
-        if (rateBatch.length < pageSize) break;
-        offset += pageSize;
-      }
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const adminClient = isAdmin ? createAdminClient(url, serviceRoleKey) : null;
 
-      const [billsRes, cfgRes, draftRes, importRes] = await Promise.all([
+      const [
+        cghsMaster,
+        billsRes,
+        cfgRes,
+        draftRes,
+        importRes,
+        adminData,
+      ] = await Promise.all([
+        skipRates ? Promise.resolve<Array<Record<string, unknown>> | null>(null) : fetchAllCghsRates(client),
         client.from('bills').select('*').order('audit_date', { ascending: false }),
         client.from('system_config').select('*').eq('id', 1).maybeSingle(),
         client.from('user_drafts').select('*').eq('user_id', auth.uid).maybeSingle(),
         client.from('import_history').select('*').order('created_at', { ascending: false }).limit(50),
+        isAdmin
+          ? Promise.all([
+              client.from('profiles').select('*').order('created_at', { ascending: false }),
+              client.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(500),
+              client.from('login_history').select('*').order('created_at', { ascending: false }).limit(500),
+              adminClient
+                ? adminClient.auth.admin.listUsers({ page: 1, perPage: 1000 })
+                : Promise.resolve({ data: null }),
+            ])
+          : Promise.resolve(null),
       ]);
 
       if (billsRes.error) throw billsRes.error;
       if (cfgRes.error) throw cfgRes.error;
-
-      const { url, serviceRoleKey } = getSupabaseEnv();
-      const adminClient = createAdminClient(url, serviceRoleKey);
 
       const bills = (billsRes.data || []).map((b: Record<string, unknown>) => {
         const billId = String(b.id);
@@ -2239,15 +2302,8 @@ export function attachSupabaseServer(app: Express) {
       let auditLog: Array<Record<string, unknown>> = [];
       let loginHistory: Array<Record<string, unknown>> = [];
 
-      if (isAdmin) {
-        const [usersRes, auditRes, loginRes, authListRes] = await Promise.all([
-          client.from('profiles').select('*').order('created_at', { ascending: false }),
-          client.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(500),
-          client.from('login_history').select('*').order('created_at', { ascending: false }).limit(500),
-          adminClient
-            ? adminClient.auth.admin.listUsers({ page: 1, perPage: 1000 })
-            : Promise.resolve({ data: null }),
-        ]);
+      if (isAdmin && adminData) {
+        const [usersRes, auditRes, loginRes, authListRes] = adminData;
         const mobileByUid = new Map<string, string>();
         const approvalByUid = new Map<string, unknown>();
         for (const au of authListRes?.data?.users || []) {
@@ -2318,7 +2374,7 @@ export function attachSupabaseServer(app: Express) {
       res.json({
         profile: auth.profile,
         bills,
-        cghsMaster,
+        ...(skipRates ? { ratesSkipped: true } : { cghsMaster: cghsMaster || [] }),
         config,
         importHistory,
         users,

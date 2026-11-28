@@ -587,9 +587,14 @@ CREATE TABLE IF NOT EXISTS public.medical_claims (
   hospital_name TEXT NOT NULL DEFAULT '',
   source_row INTEGER NOT NULL DEFAULT 0,
   batch_id TEXT NOT NULL DEFAULT '',
+  uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  owner_scope TEXT NOT NULL DEFAULT 'admin',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL;
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS owner_scope TEXT NOT NULL DEFAULT 'admin';
 
 CREATE TABLE IF NOT EXISTS public.claim_import_history (
   id TEXT PRIMARY KEY,
@@ -602,15 +607,22 @@ CREATE TABLE IF NOT EXISTS public.claim_import_history (
   rejected_count INTEGER NOT NULL DEFAULT 0,
   duplicate_count INTEGER NOT NULL DEFAULT 0,
   imported_by TEXT NOT NULL DEFAULT '',
+  uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  owner_scope TEXT NOT NULL DEFAULT 'admin',
   status TEXT NOT NULL DEFAULT 'Success',
   error_summary JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.claim_import_history ADD COLUMN IF NOT EXISTS uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL;
+ALTER TABLE public.claim_import_history ADD COLUMN IF NOT EXISTS owner_scope TEXT NOT NULL DEFAULT 'admin';
+
 CREATE INDEX IF NOT EXISTS idx_medical_claims_cisf_norm ON public.medical_claims (cisf_no_norm, source_row ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_medical_claims_account_lookup ON public.medical_claims (cisf_no_norm, account_hash);
 CREATE INDEX IF NOT EXISTS idx_medical_claims_batch_id ON public.medical_claims (batch_id);
+CREATE INDEX IF NOT EXISTS idx_medical_claims_owner_uid ON public.medical_claims (uploaded_by_user_id, owner_scope);
 CREATE INDEX IF NOT EXISTS idx_claim_import_history_created ON public.claim_import_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_claim_import_history_owner_uid ON public.claim_import_history (uploaded_by_user_id, created_at DESC);
 
 DO $$
 BEGIN
@@ -621,7 +633,7 @@ BEGIN
   END IF;
 END $$;
 
--- Atomic transactional staging & import function for medical claims
+-- Atomic transactional staging & import function for medical claims (supports Admin & per-User isolation)
 CREATE OR REPLACE FUNCTION public.import_medical_claims_batch(
   p_batch_id TEXT,
   p_mode TEXT,
@@ -632,7 +644,9 @@ CREATE OR REPLACE FUNCTION public.import_medical_claims_batch(
   p_rejected_count INTEGER,
   p_duplicate_count INTEGER,
   p_error_summary JSONB,
-  p_rows JSONB
+  p_rows JSONB,
+  p_owner_user_id UUID DEFAULT NULL,
+  p_owner_scope TEXT DEFAULT 'admin'
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -644,6 +658,7 @@ DECLARE
   v_updated_count INTEGER := 0;
   v_elem JSONB;
   v_existed BOOLEAN;
+  v_scope TEXT := COALESCE(NULLIF(TRIM(p_owner_scope), ''), 'admin');
 BEGIN
   IF p_mode NOT IN ('replace', 'update') THEN
     RAISE EXCEPTION 'Invalid import mode: %', p_mode;
@@ -654,7 +669,13 @@ BEGIN
   END IF;
 
   IF p_mode = 'replace' THEN
-    DELETE FROM public.medical_claims WHERE TRUE;
+    IF v_scope = 'admin' THEN
+      DELETE FROM public.medical_claims WHERE owner_scope = 'admin' OR owner_scope IS NULL;
+    ELSE
+      DELETE FROM public.medical_claims
+      WHERE owner_scope = v_scope
+        AND (p_owner_user_id IS NULL OR uploaded_by_user_id = p_owner_user_id);
+    END IF;
   END IF;
 
   FOR v_elem IN SELECT * FROM jsonb_array_elements(p_rows)
@@ -677,7 +698,9 @@ BEGIN
       remarks,
       hospital_name,
       source_row,
-      batch_id
+      batch_id,
+      uploaded_by_user_id,
+      owner_scope
     )
     VALUES (
       v_elem->>'claim_key',
@@ -693,7 +716,9 @@ BEGIN
       COALESCE(v_elem->>'remarks', ''),
       COALESCE(v_elem->>'hospital_name', ''),
       COALESCE((v_elem->>'source_row')::INTEGER, 0),
-      p_batch_id
+      p_batch_id,
+      p_owner_user_id,
+      v_scope
     )
     ON CONFLICT (claim_key) DO UPDATE SET
       cisf_no = EXCLUDED.cisf_no,
@@ -709,6 +734,8 @@ BEGIN
       hospital_name = EXCLUDED.hospital_name,
       source_row = EXCLUDED.source_row,
       batch_id = EXCLUDED.batch_id,
+      uploaded_by_user_id = COALESCE(EXCLUDED.uploaded_by_user_id, public.medical_claims.uploaded_by_user_id),
+      owner_scope = EXCLUDED.owner_scope,
       updated_at = NOW();
 
     IF v_existed THEN
@@ -729,6 +756,8 @@ BEGIN
     rejected_count,
     duplicate_count,
     imported_by,
+    uploaded_by_user_id,
+    owner_scope,
     status,
     error_summary
   )
@@ -743,6 +772,8 @@ BEGIN
     COALESCE(p_rejected_count, 0),
     COALESCE(p_duplicate_count, 0),
     COALESCE(p_imported_by, ''),
+    p_owner_user_id,
+    v_scope,
     CASE
       WHEN COALESCE(p_rejected_count, 0) > 0 THEN 'Partial'
       ELSE 'Success'
@@ -759,14 +790,14 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.import_medical_claims_batch(
-  TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB
+  TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB, UUID, TEXT
 ) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.import_medical_claims_batch(
-  TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB
+  TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB, UUID, TEXT
 ) TO service_role;
 
 -- Strict RLS: Personnel NEVER read medical_claims directly via anon/client SDK.
--- All personnel queries go through backend verification + signed short-lived session token.
+-- Authenticated users can only view/manage their own uploaded rows; Admins can access all.
 ALTER TABLE public.medical_claims ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.claim_import_history ENABLE ROW LEVEL SECURITY;
 
@@ -775,15 +806,23 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='medical_claims' AND policyname='medical_claims_admin_only') THEN
     CREATE POLICY medical_claims_admin_only ON public.medical_claims
       FOR ALL TO authenticated
-      USING (public.is_admin())
-      WITH CHECK (public.is_admin());
+      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
+      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
+  ELSE
+    ALTER POLICY medical_claims_admin_only ON public.medical_claims
+      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
+      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
   END IF;
 
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='claim_import_history' AND policyname='claim_import_history_admin_only') THEN
     CREATE POLICY claim_import_history_admin_only ON public.claim_import_history
       FOR ALL TO authenticated
-      USING (public.is_admin())
-      WITH CHECK (public.is_admin());
+      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
+      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
+  ELSE
+    ALTER POLICY claim_import_history_admin_only ON public.claim_import_history
+      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
+      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
   END IF;
 END $$;
 
@@ -792,7 +831,7 @@ REVOKE ALL ON public.claim_import_history FROM anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.medical_claims TO authenticated, service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_import_history TO authenticated, service_role;
 
--- Private Storage bucket for Admin-uploaded claim Excel archives (optional storage)
+-- Private Storage bucket for uploaded claim Excel archives (optional storage)
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'claim-excels',
@@ -815,9 +854,26 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='storage' AND tablename='objects' AND policyname='claim_excels_admin_all') THEN
     CREATE POLICY claim_excels_admin_all ON storage.objects
       FOR ALL TO authenticated
-      USING (bucket_id = 'claim-excels' AND public.is_admin())
-      WITH CHECK (bucket_id = 'claim-excels' AND public.is_admin());
+      USING (
+        bucket_id = 'claim-excels'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      )
+      WITH CHECK (
+        bucket_id = 'claim-excels'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      );
+  ELSE
+    ALTER POLICY claim_excels_admin_all ON storage.objects
+      USING (
+        bucket_id = 'claim-excels'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      )
+      WITH CHECK (
+        bucket_id = 'claim-excels'
+        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+      );
   END IF;
 END $$;
+
 
 

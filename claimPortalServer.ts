@@ -737,17 +737,72 @@ function isMissingClaimTableError(err: { code?: string; message?: string } | nul
 
 const WORK_CLAIM_PREFIX = '__claim_portal__::cisf::';
 const WORK_HISTORY_PREFIX = '__claim_portal__::history::';
+const WORK_USER_ROOT_PREFIX = '__claim_portal__::user::';
+
+interface ClaimUploadScope {
+  mode: 'admin' | 'user';
+  uid: string;
+  username: string;
+  ownerScope: string; // 'admin' or `user:${uid}`
+  uploadedByUserId: string | null;
+  workClaimPrefix: string;
+  workHistoryPrefix: string;
+}
+
+function buildClaimUploadScope(auth: SupabaseAuthContext, forceUserScope = false): ClaimUploadScope {
+  const isUserScoped = forceUserScope || auth.profile.role !== 'admin';
+  const uid = auth.uid;
+  if (isUserScoped) {
+    return {
+      mode: 'user',
+      uid,
+      username: auth.profile.username,
+      ownerScope: `user:${uid}`,
+      uploadedByUserId: uid,
+      workClaimPrefix: `${WORK_USER_ROOT_PREFIX}${uid}::cisf::`,
+      workHistoryPrefix: `${WORK_USER_ROOT_PREFIX}${uid}::history::`,
+    };
+  }
+  return {
+    mode: 'admin',
+    uid,
+    username: auth.profile.username,
+    ownerScope: 'admin',
+    uploadedByUserId: uid,
+    workClaimPrefix: WORK_CLAIM_PREFIX,
+    workHistoryPrefix: WORK_HISTORY_PREFIX,
+  };
+}
+
+function scopeClaimKeyForOwner(rawClaimKey: string, scope: ClaimUploadScope): string {
+  return scope.mode === 'user' ? `U:${scope.uid}:${rawClaimKey}` : rawClaimKey;
+}
+
+function isMissingClaimColumnOrTableError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  if (isMissingClaimTableError(err)) return true;
+  const code = String(err.code || '');
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('owner_scope') ||
+    msg.includes('uploaded_by_user_id')
+  );
+}
 
 function deterministicFallbackUuid(seed: string): string {
   const hex = crypto.createHash('sha256').update(seed).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-async function fallbackLoadAllClaimBuckets(admin: SupabaseClient) {
+async function fallbackLoadClaimBuckets(admin: SupabaseClient, workClaimPrefix: string) {
   const { data, error } = await admin
     .from('user_work')
     .select('id, user_id, content, created_at, updated_at')
-    .like('id', `${WORK_CLAIM_PREFIX}%`);
+    .like('id', `${workClaimPrefix}%`);
   if (error) throw error;
   return (data || []) as Array<{
     id: string;
@@ -760,15 +815,41 @@ async function fallbackQueryClaimsByCisf(
   admin: SupabaseClient,
   normCisf: string
 ): Promise<Array<Record<string, unknown>>> {
-  const { data, error } = await admin
-    .from('user_work')
-    .select('content')
-    .eq('id', `${WORK_CLAIM_PREFIX}${normCisf}`)
-    .maybeSingle();
-  if (error) throw error;
-  const content = (data?.content || null) as { claims?: Array<Record<string, unknown>> } | null;
-  const rows = Array.isArray(content?.claims) ? content.claims : [];
-  return [...rows].sort((a, b) => (Number(a.source_row) || 0) - (Number(b.source_row) || 0));
+  const [adminBucketRes, userBucketsRes] = await Promise.all([
+    admin
+      .from('user_work')
+      .select('content')
+      .eq('id', `${WORK_CLAIM_PREFIX}${normCisf}`)
+      .maybeSingle(),
+    admin
+      .from('user_work')
+      .select('content')
+      .like('id', `${WORK_USER_ROOT_PREFIX}%::cisf::${normCisf}`),
+  ]);
+
+  if (adminBucketRes.error) throw adminBucketRes.error;
+  if (userBucketsRes.error) throw userBucketsRes.error;
+
+  const combinedRows: Array<Record<string, unknown>> = [];
+  const adminContent = (adminBucketRes.data?.content || null) as {
+    claims?: Array<Record<string, unknown>>;
+  } | null;
+  if (Array.isArray(adminContent?.claims)) {
+    combinedRows.push(...adminContent.claims);
+  }
+
+  for (const row of userBucketsRes.data || []) {
+    const content = (row.content || null) as { claims?: Array<Record<string, unknown>> } | null;
+    if (Array.isArray(content?.claims)) {
+      combinedRows.push(...content.claims);
+    }
+  }
+
+  return combinedRows.sort((a, b) => {
+    const rowDiff = (Number(a.source_row) || 0) - (Number(b.source_row) || 0);
+    if (rowDiff !== 0) return rowDiff;
+    return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  });
 }
 
 export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
@@ -780,418 +861,419 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     next();
   };
 
-  // ---------- ADMIN: PREVIEW EXCEL BEFORE IMPORT ----------
-  app.post(
-    '/api/admin/claims/preview',
-    setNoStore,
-    requireSupabaseAuth,
-    requireAdminRole,
-    async (req: ClaimPortalAuthedRequest, res: Response) => {
-      try {
-        const { fileName, fileBase64, mode } = req.body as {
-          fileName?: string;
-          fileBase64?: string;
-          mode?: ClaimImportMode;
-        };
+  // ---------- SHARED PREVIEW HANDLER (ADMIN & USER SCOPED) ----------
+  const handlePreviewRequest = async (
+    req: ClaimPortalAuthedRequest,
+    res: Response,
+    forceUserScope: boolean
+  ) => {
+    try {
+      const { fileName, fileBase64, mode } = req.body as {
+        fileName?: string;
+        fileBase64?: string;
+        mode?: ClaimImportMode;
+      };
 
-        const cleanName = String(fileName || '').trim();
-        const importMode: ClaimImportMode = mode === 'replace' ? 'replace' : 'update';
-        const b64 = String(fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+      const cleanName = String(fileName || '').trim();
+      const importMode: ClaimImportMode = mode === 'replace' ? 'replace' : 'update';
+      const b64 = String(fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
 
-        if (!cleanName || !b64) {
-          res.status(400).json({ error: 'Excel file name and file payload are required.' });
-          return;
-        }
-
-        const buffer = Buffer.from(b64, 'base64');
-        if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
-          res.status(400).json({ error: 'Excel file size must be between 1 byte and 20 MB.' });
-          return;
-        }
-
-        const { url, serviceRoleKey } = getSupabaseEnv();
-        const parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
-
-        // Check existing claim_keys in DB for accurate Update/Insert breakdown
-        const existingKeys = new Set<string>();
-        const admin = createAdminClient(url, serviceRoleKey);
-        if (admin && importMode === 'update' && parsed.validRows.length > 0) {
-          let checkedPrimary = false;
-          const allKeys = parsed.validRows.map((r) => r.claimKey);
-          for (let i = 0; i < allKeys.length; i += 250) {
-            const slice = allKeys.slice(i, i + 250);
-            const { data: existingRows, error: exErr } = await admin
-              .from('medical_claims')
-              .select('claim_key')
-              .in('claim_key', slice);
-            if (!exErr) {
-              checkedPrimary = true;
-              for (const row of existingRows || []) {
-                existingKeys.add(String(row.claim_key));
-              }
-            } else if (isMissingClaimTableError(exErr)) {
-              break;
-            }
-          }
-          if (!checkedPrimary) {
-            try {
-              const buckets = await fallbackLoadAllClaimBuckets(admin);
-              for (const b of buckets) {
-                for (const c of b.content?.claims || []) {
-                  if (c.claim_key) existingKeys.add(String(c.claim_key));
-                }
-              }
-            } catch {
-              // ignore preview fallback lookup error
-            }
-          }
-        }
-
-        let willInsertCount = 0;
-        let willUpdateCount = 0;
-        const previewRows = parsed.validRows.slice(0, 150).map((row) => {
-          const isUpdate = importMode === 'update' && existingKeys.has(row.claimKey);
-          if (isUpdate) willUpdateCount += 1;
-          else willInsertCount += 1;
-
-          return {
-            sourceRow: row.sourceRow,
-            cisfNo: row.cisfNo,
-            rank: row.rank,
-            name: row.personnelName,
-            amountClaimed: row.amountClaimed,
-            amountPassed: row.amountPassed,
-            amountPending: roundCurrency(Math.max(0, row.amountClaimed - row.amountPassed)),
-            claimStatus: row.derivedStatus,
-            claimRef: row.claimRef,
-            maskedAccount: row.maskedAccount,
-            action: importMode === 'replace' ? 'Replace' : isUpdate ? 'Update' : 'Insert',
-          };
-        });
-
-        // Count remaining valid rows beyond preview slice
-        for (const row of parsed.validRows.slice(150)) {
-          if (importMode === 'update' && existingKeys.has(row.claimKey)) {
-            willUpdateCount += 1;
-          } else {
-            willInsertCount += 1;
-          }
-        }
-
-        res.json({
-          ok: true,
-          fileName: cleanName,
-          mode: importMode,
-          totalRows: parsed.totalDataRows,
-          validCount: parsed.validRows.length,
-          rejectedCount: parsed.rejectedRows.length,
-          duplicateCount: parsed.duplicateCount,
-          willInsertCount,
-          willUpdateCount,
-          warnings: parsed.warnings,
-          previewTruncated: parsed.validRows.length > 150,
-          previewRows,
-          rejectedRows: parsed.rejectedRows.slice(0, 200),
-        });
-      } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'Unable to parse Excel file.',
-        });
+      if (!cleanName || !b64) {
+        res.status(400).json({ error: 'Excel file name and file payload are required.' });
+        return;
       }
-    }
-  );
 
-  // ---------- ADMIN: IMPORT VALIDATED EXCEL TO DATABASE ----------
-  app.post(
-    '/api/admin/claims/import',
-    setNoStore,
-    requireSupabaseAuth,
-    requireAdminRole,
-    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const buffer = Buffer.from(b64, 'base64');
+      if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+        res.status(400).json({ error: 'Excel file size must be between 1 byte and 20 MB.' });
+        return;
+      }
+
+      const scope = buildClaimUploadScope(req.sbAuth!, forceUserScope);
       const { url, serviceRoleKey } = getSupabaseEnv();
+      const parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
+
+      const scopedRows = parsed.validRows.map((row) => ({
+        ...row,
+        claimKey: scopeClaimKeyForOwner(row.claimKey, scope),
+      }));
+
+      // Check existing claim_keys within the caller's scope for accurate Update/Insert breakdown
+      const existingKeys = new Set<string>();
       const admin = createAdminClient(url, serviceRoleKey);
-      if (!admin) {
-        res.status(503).json({
-          error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server to import medical claims.',
+      if (admin && importMode === 'update' && scopedRows.length > 0) {
+        let checkedPrimary = false;
+        let useFallback = false;
+        const allKeys = scopedRows.map((r) => r.claimKey);
+        for (let i = 0; i < allKeys.length; i += 250) {
+          const slice = allKeys.slice(i, i + 250);
+          let query = admin
+            .from('medical_claims')
+            .select('claim_key')
+            .in('claim_key', slice);
+          if (scope.mode === 'user') {
+            query = query.eq('owner_scope', scope.ownerScope);
+          }
+          const { data: existingRows, error: exErr } = await query;
+          if (!exErr) {
+            checkedPrimary = true;
+            for (const row of existingRows || []) {
+              existingKeys.add(String(row.claim_key));
+            }
+          } else if (isMissingClaimColumnOrTableError(exErr)) {
+            useFallback = true;
+            break;
+          }
+        }
+        if (!checkedPrimary || useFallback) {
+          try {
+            const buckets = await fallbackLoadClaimBuckets(admin, scope.workClaimPrefix);
+            for (const b of buckets) {
+              for (const c of b.content?.claims || []) {
+                if (c.claim_key) existingKeys.add(String(c.claim_key));
+              }
+            }
+          } catch {
+            // ignore preview fallback lookup error
+          }
+        }
+      }
+
+      let willInsertCount = 0;
+      let willUpdateCount = 0;
+      const previewRows = scopedRows.slice(0, 150).map((row) => {
+        const isUpdate = importMode === 'update' && existingKeys.has(row.claimKey);
+        if (isUpdate) willUpdateCount += 1;
+        else willInsertCount += 1;
+
+        return {
+          sourceRow: row.sourceRow,
+          cisfNo: row.cisfNo,
+          rank: row.rank,
+          name: row.personnelName,
+          amountClaimed: row.amountClaimed,
+          amountPassed: row.amountPassed,
+          amountPending: roundCurrency(Math.max(0, row.amountClaimed - row.amountPassed)),
+          claimStatus: row.derivedStatus,
+          claimRef: row.claimRef,
+          maskedAccount: row.maskedAccount,
+          action: importMode === 'replace' ? 'Replace' : isUpdate ? 'Update' : 'Insert',
+        };
+      });
+
+      for (const row of scopedRows.slice(150)) {
+        if (importMode === 'update' && existingKeys.has(row.claimKey)) {
+          willUpdateCount += 1;
+        } else {
+          willInsertCount += 1;
+        }
+      }
+
+      res.json({
+        ok: true,
+        fileName: cleanName,
+        mode: importMode,
+        totalRows: parsed.totalDataRows,
+        validCount: scopedRows.length,
+        rejectedCount: parsed.rejectedRows.length,
+        duplicateCount: parsed.duplicateCount,
+        willInsertCount,
+        willUpdateCount,
+        warnings: parsed.warnings,
+        previewTruncated: scopedRows.length > 150,
+        previewRows,
+        rejectedRows: parsed.rejectedRows.slice(0, 200),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to parse Excel file.',
+      });
+    }
+  };
+
+  // ---------- SHARED IMPORT HANDLER (ADMIN & USER SCOPED) ----------
+  const handleImportRequest = async (
+    req: ClaimPortalAuthedRequest,
+    res: Response,
+    forceUserScope: boolean
+  ) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server to import medical claims.',
+      });
+      return;
+    }
+
+    try {
+      const { fileName, fileBase64, mode } = req.body as {
+        fileName?: string;
+        fileBase64?: string;
+        mode?: ClaimImportMode;
+      };
+
+      const cleanName = String(fileName || '').trim();
+      const importMode: ClaimImportMode = mode === 'replace' ? 'replace' : 'update';
+      const b64 = String(fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+
+      if (!cleanName || !b64) {
+        res.status(400).json({ error: 'Excel file name and file payload are required.' });
+        return;
+      }
+
+      const buffer = Buffer.from(b64, 'base64');
+      if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+        res.status(400).json({ error: 'Excel file size must be between 1 byte and 20 MB.' });
+        return;
+      }
+
+      const scope = buildClaimUploadScope(req.sbAuth!, forceUserScope);
+      const parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
+      if (parsed.validRows.length === 0) {
+        res.status(400).json({
+          error:
+            parsed.rejectedRows.length > 0
+              ? 'All rows failed validation. Existing claim records remain unchanged.'
+              : 'No valid claim records found in the uploaded Excel file.',
+          rejectedRows: parsed.rejectedRows.slice(0, 100),
         });
         return;
       }
 
+      const batchId = `claim_batch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      const safeFileName = cleanName.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+      // Best-effort private Storage archival (folder scoped to uploader UID)
+      let storagePath: string | null = null;
       try {
-        const { fileName, fileBase64, mode } = req.body as {
-          fileName?: string;
-          fileBase64?: string;
-          mode?: ClaimImportMode;
-        };
-
-        const cleanName = String(fileName || '').trim();
-        const importMode: ClaimImportMode = mode === 'replace' ? 'replace' : 'update';
-        const b64 = String(fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
-
-        if (!cleanName || !b64) {
-          res.status(400).json({ error: 'Excel file name and file payload are required.' });
-          return;
-        }
-
-        const buffer = Buffer.from(b64, 'base64');
-        if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
-          res.status(400).json({ error: 'Excel file size must be between 1 byte and 20 MB.' });
-          return;
-        }
-
-        const parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
-        if (parsed.validRows.length === 0) {
-          res.status(400).json({
-            error:
-              parsed.rejectedRows.length > 0
-                ? 'All rows failed validation. Existing claim records remain unchanged.'
-                : 'No valid claim records found in the uploaded Excel file.',
-            rejectedRows: parsed.rejectedRows.slice(0, 100),
+        const objectPath = `${scope.uid}/${batchId}_${safeFileName}`;
+        const contentType = cleanName.toLowerCase().endsWith('.xls')
+          ? 'application/vnd.ms-excel'
+          : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        const { error: uploadErr } = await admin.storage
+          .from('claim-excels')
+          .upload(objectPath, buffer, {
+            contentType,
+            upsert: false,
           });
-          return;
+        if (!uploadErr) {
+          storagePath = objectPath;
         }
+      } catch {
+        storagePath = null;
+      }
 
-        const batchId = `claim_batch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-        const safeFileName = cleanName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const rpcPayloadRows = parsed.validRows.map((r) => ({
+        claim_key: scopeClaimKeyForOwner(r.claimKey, scope),
+        cisf_no: r.cisfNo,
+        cisf_no_norm: r.cisfNoNorm,
+        rank: r.rank,
+        personnel_name: r.personnelName,
+        amount_claimed: r.amountClaimed,
+        amount_passed: r.amountPassed,
+        account_hash: r.accountHash,
+        claim_ref: r.claimRef,
+        claim_status_override: r.claimStatusOverride,
+        remarks: r.remarks,
+        hospital_name: r.hospitalName,
+        source_row: r.sourceRow,
+      }));
 
-        // Best-effort private Storage archival (never blocks DB import if bucket isn't provisioned yet)
-        let storagePath: string | null = null;
-        try {
-          const objectPath = `${req.sbAuth!.uid}/${batchId}_${safeFileName}`;
-          const contentType = cleanName.toLowerCase().endsWith('.xls')
-            ? 'application/vnd.ms-excel'
-            : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-          const { error: uploadErr } = await admin.storage
-            .from('claim-excels')
-            .upload(objectPath, buffer, {
-              contentType,
-              upsert: false,
-            });
-          if (!uploadErr) {
-            storagePath = objectPath;
-          }
-        } catch {
-          storagePath = null;
-        }
+      const errorSummarySlice = parsed.rejectedRows.slice(0, 50);
 
-        const rpcPayloadRows = parsed.validRows.map((r) => ({
-          claim_key: r.claimKey,
-          cisf_no: r.cisfNo,
-          cisf_no_norm: r.cisfNoNorm,
-          rank: r.rank,
-          personnel_name: r.personnelName,
-          amount_claimed: r.amountClaimed,
-          amount_passed: r.amountPassed,
-          account_hash: r.accountHash,
-          claim_ref: r.claimRef,
-          claim_status_override: r.claimStatusOverride,
-          remarks: r.remarks,
-          hospital_name: r.hospitalName,
-          source_row: r.sourceRow,
-        }));
+      let importedCount = 0;
+      let updatedCount = 0;
 
-        const errorSummarySlice = parsed.rejectedRows.slice(0, 50);
+      // Primary path: Single Postgres transactional RPC with owner_scope & uploaded_by_user_id
+      let { data: rpcData, error: rpcErr } = await admin.rpc('import_medical_claims_batch', {
+        p_batch_id: batchId,
+        p_mode: importMode,
+        p_file_name: cleanName,
+        p_storage_path: storagePath,
+        p_imported_by: scope.username,
+        p_total_rows: parsed.totalDataRows,
+        p_rejected_count: parsed.rejectedRows.length,
+        p_duplicate_count: parsed.duplicateCount,
+        p_error_summary: errorSummarySlice,
+        p_rows: rpcPayloadRows,
+        p_owner_user_id: scope.uploadedByUserId,
+        p_owner_scope: scope.ownerScope,
+      });
 
-        let importedCount = 0;
-        let updatedCount = 0;
-
-        // Primary path: Single Postgres transactional RPC
-        const { data: rpcData, error: rpcErr } = await admin.rpc('import_medical_claims_batch', {
+      // Backward compatibility for Admin if older 10-arg SQL RPC is deployed
+      if (rpcErr && scope.mode === 'admin' && isRpcMissingError(rpcErr)) {
+        const legacyRpc = await admin.rpc('import_medical_claims_batch', {
           p_batch_id: batchId,
           p_mode: importMode,
           p_file_name: cleanName,
           p_storage_path: storagePath,
-          p_imported_by: req.sbAuth!.profile.username,
+          p_imported_by: scope.username,
           p_total_rows: parsed.totalDataRows,
           p_rejected_count: parsed.rejectedRows.length,
           p_duplicate_count: parsed.duplicateCount,
           p_error_summary: errorSummarySlice,
           p_rows: rpcPayloadRows,
         });
+        rpcData = legacyRpc.data;
+        rpcErr = legacyRpc.error;
+      }
 
-        if (!rpcErr && rpcData) {
-          const resObj = rpcData as { imported_count?: number; updated_count?: number };
-          importedCount = Number(resObj.imported_count) || 0;
-          updatedCount = Number(resObj.updated_count) || 0;
-        } else if (isRpcMissingError(rpcErr) || isMissingClaimTableError(rpcErr)) {
-          // Check if primary medical_claims table exists or fall back to user_work store cleanly
-          const { data: prevRows, error: prevErr } = await admin
-            .from('medical_claims')
-            .select('id, claim_key')
-            .limit(1);
+      if (!rpcErr && rpcData) {
+        const resObj = rpcData as { imported_count?: number; updated_count?: number };
+        importedCount = Number(resObj.imported_count) || 0;
+        updatedCount = Number(resObj.updated_count) || 0;
+      } else if (isRpcMissingError(rpcErr) || isMissingClaimColumnOrTableError(rpcErr)) {
+        // Verify if medical_claims (+ owner_scope column for user mode) exists
+        const colProbe =
+          scope.mode === 'user' ? 'id, claim_key, owner_scope' : 'id, claim_key';
+        const { error: prevErr } = await admin.from('medical_claims').select(colProbe).limit(1);
 
-          if (prevErr && isMissingClaimTableError(prevErr)) {
-            // Seamless fallback store inside existing user_work table (admin-only / service-role RLS)
-            const nowIso = new Date().toISOString();
-            const existingBuckets = await fallbackLoadAllClaimBuckets(admin);
-            const bucketMap = new Map<string, Array<Record<string, unknown>>>();
-            for (const b of existingBuckets) {
-              const norm = String(b.content?.cisfNoNorm || b.id.replace(WORK_CLAIM_PREFIX, ''));
-              bucketMap.set(norm, Array.isArray(b.content?.claims) ? [...b.content.claims] : []);
-            }
+        if (prevErr && isMissingClaimColumnOrTableError(prevErr)) {
+          // Seamless scoped fallback store inside existing user_work table
+          const nowIso = new Date().toISOString();
+          const existingBuckets = await fallbackLoadClaimBuckets(admin, scope.workClaimPrefix);
+          const bucketMap = new Map<string, Array<Record<string, unknown>>>();
+          for (const b of existingBuckets) {
+            const norm = String(b.content?.cisfNoNorm || b.id.replace(scope.workClaimPrefix, ''));
+            bucketMap.set(norm, Array.isArray(b.content?.claims) ? [...b.content.claims] : []);
+          }
 
-            const groupedNew = new Map<string, Array<Record<string, unknown>>>();
-            for (const r of rpcPayloadRows) {
-              const arr = groupedNew.get(r.cisf_no_norm) || [];
-              arr.push({
-                id: deterministicFallbackUuid(r.claim_key),
-                ...r,
-                batch_id: batchId,
-                created_at: nowIso,
-                updated_at: nowIso,
-              });
-              groupedNew.set(r.cisf_no_norm, arr);
-            }
-
-            if (importMode === 'replace') {
-              const oldIds = existingBuckets.map((b) => b.id);
-              const nextIds = new Set<string>();
-              const upsertRows: Array<Record<string, unknown>> = [];
-              for (const [cisfNorm, claims] of groupedNew.entries()) {
-                const rowId = `${WORK_CLAIM_PREFIX}${cisfNorm}`;
-                nextIds.add(rowId);
-                upsertRows.push({
-                  id: rowId,
-                  user_id: req.sbAuth!.uid,
-                  title: '__CLAIM_PORTAL_CLAIMS__',
-                  content: { cisfNoNorm: cisfNorm, claims },
-                });
-              }
-              for (let i = 0; i < upsertRows.length; i += 100) {
-                const { error: upErr } = await admin
-                  .from('user_work')
-                  .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
-                if (upErr) throw upErr;
-              }
-              const toDelete = oldIds.filter((id) => !nextIds.has(id));
-              for (let i = 0; i < toDelete.length; i += 100) {
-                await admin.from('user_work').delete().in('id', toDelete.slice(i, i + 100));
-              }
-              importedCount = rpcPayloadRows.length;
-              updatedCount = 0;
-            } else {
-              const upsertRows: Array<Record<string, unknown>> = [];
-              for (const [cisfNorm, newClaims] of groupedNew.entries()) {
-                const existingClaims = bucketMap.get(cisfNorm) || [];
-                const byKey = new Map<string, Record<string, unknown>>();
-                for (const ec of existingClaims) {
-                  byKey.set(String(ec.claim_key), ec);
-                }
-                for (const nc of newClaims) {
-                  const k = String(nc.claim_key);
-                  const prev = byKey.get(k);
-                  if (prev) {
-                    updatedCount += 1;
-                    byKey.set(k, {
-                      ...prev,
-                      ...nc,
-                      id: prev.id || nc.id,
-                      created_at: prev.created_at || nowIso,
-                      updated_at: nowIso,
-                    });
-                  } else {
-                    importedCount += 1;
-                    byKey.set(k, nc);
-                  }
-                }
-                upsertRows.push({
-                  id: `${WORK_CLAIM_PREFIX}${cisfNorm}`,
-                  user_id: req.sbAuth!.uid,
-                  title: '__CLAIM_PORTAL_CLAIMS__',
-                  content: { cisfNoNorm: cisfNorm, claims: Array.from(byKey.values()) },
-                });
-              }
-              for (let i = 0; i < upsertRows.length; i += 100) {
-                const { error: upErr } = await admin
-                  .from('user_work')
-                  .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
-                if (upErr) throw upErr;
-              }
-            }
-
-            await admin.from('user_work').upsert(
-              {
-                id: `${WORK_HISTORY_PREFIX}${batchId}`,
-                user_id: req.sbAuth!.uid,
-                title: '__CLAIM_PORTAL_HISTORY__',
-                content: {
-                  id: batchId,
-                  file_name: cleanName,
-                  import_mode: importMode,
-                  storage_path: storagePath,
-                  total_rows: parsed.totalDataRows,
-                  imported_count: importedCount,
-                  updated_count: updatedCount,
-                  rejected_count: parsed.rejectedRows.length,
-                  duplicate_count: parsed.duplicateCount,
-                  imported_by: req.sbAuth!.profile.username,
-                  status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
-                  error_summary: errorSummarySlice,
-                  created_at: nowIso,
-                },
-              },
-              { onConflict: 'id' }
-            );
-          } else {
-            if (prevErr) throw prevErr;
-
-            // Staged rollback-safe fallback if SQL RPC isn't deployed yet
-            const stagedRows = rpcPayloadRows.map((r) => ({
+          const groupedNew = new Map<string, Array<Record<string, unknown>>>();
+          for (const r of rpcPayloadRows) {
+            const arr = groupedNew.get(r.cisf_no_norm) || [];
+            arr.push({
+              id: deterministicFallbackUuid(r.claim_key),
               ...r,
               batch_id: batchId,
-            }));
+              owner_scope: scope.ownerScope,
+              uploaded_by_user_id: scope.uploadedByUserId,
+              created_at: nowIso,
+              updated_at: nowIso,
+            });
+            groupedNew.set(r.cisf_no_norm, arr);
+          }
 
-            if (importMode === 'replace') {
-              const existingKeysBefore: string[] = [];
-              const { data: allPrevRows, error: allPrevErr } = await admin
-                .from('medical_claims')
-                .select('id, claim_key');
-              if (allPrevErr) throw allPrevErr;
-              for (const pr of allPrevRows || []) {
-                existingKeysBefore.push(String(pr.claim_key));
+          if (importMode === 'replace') {
+            const oldIds = existingBuckets.map((b) => b.id);
+            const nextIds = new Set<string>();
+            const upsertRows: Array<Record<string, unknown>> = [];
+            for (const [cisfNorm, claims] of groupedNew.entries()) {
+              const rowId = `${scope.workClaimPrefix}${cisfNorm}`;
+              nextIds.add(rowId);
+              upsertRows.push({
+                id: rowId,
+                user_id: scope.uid,
+                title: '__CLAIM_PORTAL_CLAIMS__',
+                content: { cisfNoNorm: cisfNorm, ownerScope: scope.ownerScope, claims },
+              });
+            }
+            for (let i = 0; i < upsertRows.length; i += 100) {
+              const { error: upErr } = await admin
+                .from('user_work')
+                .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
+              if (upErr) throw upErr;
+            }
+            const toDelete = oldIds.filter((id) => !nextIds.has(id));
+            for (let i = 0; i < toDelete.length; i += 100) {
+              await admin.from('user_work').delete().in('id', toDelete.slice(i, i + 100));
+            }
+            importedCount = rpcPayloadRows.length;
+            updatedCount = 0;
+          } else {
+            const upsertRows: Array<Record<string, unknown>> = [];
+            for (const [cisfNorm, newClaims] of groupedNew.entries()) {
+              const existingClaims = bucketMap.get(cisfNorm) || [];
+              const byKey = new Map<string, Record<string, unknown>>();
+              for (const ec of existingClaims) {
+                byKey.set(String(ec.claim_key), ec);
               }
+              for (const nc of newClaims) {
+                const k = String(nc.claim_key);
+                const prev = byKey.get(k);
+                if (prev) {
+                  updatedCount += 1;
+                  byKey.set(k, {
+                    ...prev,
+                    ...nc,
+                    id: prev.id || nc.id,
+                    created_at: prev.created_at || nowIso,
+                    updated_at: nowIso,
+                  });
+                } else {
+                  importedCount += 1;
+                  byKey.set(k, nc);
+                }
+              }
+              upsertRows.push({
+                id: `${scope.workClaimPrefix}${cisfNorm}`,
+                user_id: scope.uid,
+                title: '__CLAIM_PORTAL_CLAIMS__',
+                content: {
+                  cisfNoNorm: cisfNorm,
+                  ownerScope: scope.ownerScope,
+                  claims: Array.from(byKey.values()),
+                },
+              });
+            }
+            for (let i = 0; i < upsertRows.length; i += 100) {
+              const { error: upErr } = await admin
+                .from('user_work')
+                .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
+              if (upErr) throw upErr;
+            }
+          }
 
-              try {
-                for (let i = 0; i < stagedRows.length; i += 250) {
-                  const chunk = stagedRows.slice(i, i + 250);
-                  const { error: upErr } = await admin
-                    .from('medical_claims')
-                    .upsert(chunk, { onConflict: 'claim_key' });
-                  if (upErr) throw upErr;
-                }
-                const { error: delErr } = await admin
-                  .from('medical_claims')
-                  .delete()
-                  .neq('batch_id', batchId);
-                if (delErr) throw delErr;
-                importedCount = stagedRows.length;
-                updatedCount = 0;
-              } catch (stageErr) {
-                const newlyInsertedKeys = stagedRows
-                  .map((r) => r.claim_key)
-                  .filter((k) => !existingKeysBefore.includes(k));
-                for (let i = 0; i < newlyInsertedKeys.length; i += 250) {
-                  await admin
-                    .from('medical_claims')
-                    .delete()
-                    .in('claim_key', newlyInsertedKeys.slice(i, i + 250));
-                }
-                throw stageErr;
-              }
-            } else {
-              const existingKeySet = new Set<string>();
-              const keys = stagedRows.map((r) => r.claim_key);
-              for (let i = 0; i < keys.length; i += 250) {
-                const { data: exRows, error: exErr } = await admin
-                  .from('medical_claims')
-                  .select('claim_key')
-                  .in('claim_key', keys.slice(i, i + 250));
-                if (exErr) throw exErr;
-                for (const row of exRows || []) {
-                  existingKeySet.add(String(row.claim_key));
-                }
-              }
+          await admin.from('user_work').upsert(
+            {
+              id: `${scope.workHistoryPrefix}${batchId}`,
+              user_id: scope.uid,
+              title: '__CLAIM_PORTAL_HISTORY__',
+              content: {
+                id: batchId,
+                file_name: cleanName,
+                import_mode: importMode,
+                storage_path: storagePath,
+                total_rows: parsed.totalDataRows,
+                imported_count: importedCount,
+                updated_count: updatedCount,
+                rejected_count: parsed.rejectedRows.length,
+                duplicate_count: parsed.duplicateCount,
+                imported_by: scope.username,
+                owner_scope: scope.ownerScope,
+                uploaded_by_user_id: scope.uploadedByUserId,
+                status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
+                error_summary: errorSummarySlice,
+                created_at: nowIso,
+              },
+            },
+            { onConflict: 'id' }
+          );
+        } else {
+          if (prevErr) throw prevErr;
 
+          // Staged rollback-safe fallback if SQL RPC isn't deployed yet
+          const stagedRows = rpcPayloadRows.map((r) => ({
+            ...r,
+            batch_id: batchId,
+            ...(scope.mode === 'user'
+              ? { uploaded_by_user_id: scope.uploadedByUserId, owner_scope: scope.ownerScope }
+              : {}),
+          }));
+
+          if (importMode === 'replace') {
+            const existingKeysBefore: string[] = [];
+            let prevQuery = admin.from('medical_claims').select('id, claim_key');
+            if (scope.mode === 'user') {
+              prevQuery = prevQuery.eq('owner_scope', scope.ownerScope);
+            }
+            const { data: allPrevRows, error: allPrevErr } = await prevQuery;
+            if (allPrevErr) throw allPrevErr;
+            for (const pr of allPrevRows || []) {
+              existingKeysBefore.push(String(pr.claim_key));
+            }
+
+            try {
               for (let i = 0; i < stagedRows.length; i += 250) {
                 const chunk = stagedRows.slice(i, i + 250);
                 const { error: upErr } = await admin
@@ -1199,11 +1281,86 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                   .upsert(chunk, { onConflict: 'claim_key' });
                 if (upErr) throw upErr;
               }
-
-              updatedCount = stagedRows.filter((r) => existingKeySet.has(r.claim_key)).length;
-              importedCount = stagedRows.length - updatedCount;
+              let delQuery = admin.from('medical_claims').delete().neq('batch_id', batchId);
+              if (scope.mode === 'user') {
+                delQuery = delQuery.eq('owner_scope', scope.ownerScope);
+              } else {
+                delQuery = delQuery.eq('owner_scope', 'admin');
+              }
+              let { error: delErr } = await delQuery;
+              if (delErr && scope.mode === 'admin' && isMissingClaimColumnOrTableError(delErr)) {
+                const legacyDel = await admin
+                  .from('medical_claims')
+                  .delete()
+                  .neq('batch_id', batchId);
+                delErr = legacyDel.error;
+              }
+              if (delErr) throw delErr;
+              importedCount = stagedRows.length;
+              updatedCount = 0;
+            } catch (stageErr) {
+              const newlyInsertedKeys = stagedRows
+                .map((r) => r.claim_key)
+                .filter((k) => !existingKeysBefore.includes(k));
+              for (let i = 0; i < newlyInsertedKeys.length; i += 250) {
+                await admin
+                  .from('medical_claims')
+                  .delete()
+                  .in('claim_key', newlyInsertedKeys.slice(i, i + 250));
+              }
+              throw stageErr;
+            }
+          } else {
+            const existingKeySet = new Set<string>();
+            const keys = stagedRows.map((r) => r.claim_key);
+            for (let i = 0; i < keys.length; i += 250) {
+              let exQuery = admin
+                .from('medical_claims')
+                .select('claim_key')
+                .in('claim_key', keys.slice(i, i + 250));
+              if (scope.mode === 'user') {
+                exQuery = exQuery.eq('owner_scope', scope.ownerScope);
+              }
+              const { data: exRows, error: exErr } = await exQuery;
+              if (exErr) throw exErr;
+              for (const row of exRows || []) {
+                existingKeySet.add(String(row.claim_key));
+              }
             }
 
+            for (let i = 0; i < stagedRows.length; i += 250) {
+              const chunk = stagedRows.slice(i, i + 250);
+              const { error: upErr } = await admin
+                .from('medical_claims')
+                .upsert(chunk, { onConflict: 'claim_key' });
+              if (upErr) throw upErr;
+            }
+
+            updatedCount = stagedRows.filter((r) => existingKeySet.has(r.claim_key)).length;
+            importedCount = stagedRows.length - updatedCount;
+          }
+
+          const histInsertPayload = {
+            id: batchId,
+            file_name: cleanName,
+            import_mode: importMode,
+            storage_path: storagePath,
+            total_rows: parsed.totalDataRows,
+            imported_count: importedCount,
+            updated_count: updatedCount,
+            rejected_count: parsed.rejectedRows.length,
+            duplicate_count: parsed.duplicateCount,
+            imported_by: scope.username,
+            status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
+            error_summary: errorSummarySlice,
+            ...(scope.mode === 'user'
+              ? { uploaded_by_user_id: scope.uploadedByUserId, owner_scope: scope.ownerScope }
+              : {}),
+          };
+          const { error: histInsErr } = await admin
+            .from('claim_import_history')
+            .insert(histInsertPayload);
+          if (histInsErr && scope.mode === 'admin' && isMissingClaimColumnOrTableError(histInsErr)) {
             await admin.from('claim_import_history').insert({
               id: batchId,
               file_name: cleanName,
@@ -1214,241 +1371,329 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               updated_count: updatedCount,
               rejected_count: parsed.rejectedRows.length,
               duplicate_count: parsed.duplicateCount,
-              imported_by: req.sbAuth!.profile.username,
+              imported_by: scope.username,
               status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
               error_summary: errorSummarySlice,
             });
           }
-        } else if (rpcErr) {
-          throw rpcErr;
         }
+      } else if (rpcErr) {
+        throw rpcErr;
+      }
 
-        await admin.from('audit_logs').insert({
-          user_id: req.sbAuth!.uid,
-          username: req.sbAuth!.profile.username,
-          action: 'CLAIM_EXCEL_IMPORT',
-          details: `Imported ${cleanName} (${importMode}): ${importedCount} inserted, ${updatedCount} updated, ${parsed.rejectedRows.length} rejected`,
-          device: 'Web Browser',
-        });
+      await admin.from('audit_logs').insert({
+        user_id: scope.uid,
+        username: scope.username,
+        action: 'CLAIM_EXCEL_IMPORT',
+        details: `[${scope.mode.toUpperCase()}] Imported ${cleanName} (${importMode}): ${importedCount} inserted, ${updatedCount} updated, ${parsed.rejectedRows.length} rejected`,
+        device: 'Web Browser',
+      });
 
-        res.json({
-          ok: true,
-          batchId,
+      res.json({
+        ok: true,
+        batchId,
+        fileName: cleanName,
+        mode: importMode,
+        totalRows: parsed.totalDataRows,
+        importedCount,
+        updatedCount,
+        rejectedCount: parsed.rejectedRows.length,
+        duplicateCount: parsed.duplicateCount,
+        storageSaved: Boolean(storagePath),
+        warnings: parsed.warnings,
+        rejectedRows: parsed.rejectedRows.slice(0, 200),
+        historyEntry: {
+          id: batchId,
           fileName: cleanName,
-          mode: importMode,
+          importMode,
+          storageSaved: Boolean(storagePath),
           totalRows: parsed.totalDataRows,
           importedCount,
           updatedCount,
           rejectedCount: parsed.rejectedRows.length,
           duplicateCount: parsed.duplicateCount,
-          storageSaved: Boolean(storagePath),
-          warnings: parsed.warnings,
-          rejectedRows: parsed.rejectedRows.slice(0, 200),
-          historyEntry: {
-            id: batchId,
-            fileName: cleanName,
-            importMode,
-            storageSaved: Boolean(storagePath),
-            totalRows: parsed.totalDataRows,
-            importedCount,
-            updatedCount,
-            rejectedCount: parsed.rejectedRows.length,
-            duplicateCount: parsed.duplicateCount,
-            importedBy: req.sbAuth!.profile.username,
-            status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
-            createdAt: new Date().toISOString(),
-          },
-        });
-      } catch (err) {
-        console.error('Admin claim Excel import error:', err);
-        res.status(500).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Failed to import medical claims. Existing records were preserved.',
-        });
-      }
+          importedBy: scope.username,
+          status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
+          createdAt: new Date().toISOString(),
+        },
+      });
+    } catch (err) {
+      console.error('Claim Excel import error:', err);
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to import medical claims. Existing records were preserved.',
+      });
     }
-  );
+  };
 
-  // ---------- ADMIN: UPLOAD HISTORY & SAFE AGGREGATE STATS ----------
-  app.get(
-    '/api/admin/claims/history',
-    setNoStore,
-    requireSupabaseAuth,
-    requireAdminRole,
-    async (_req: ClaimPortalAuthedRequest, res: Response) => {
-      const { url, serviceRoleKey } = getSupabaseEnv();
-      const admin = createAdminClient(url, serviceRoleKey);
-      if (!admin) {
-        res.status(503).json({
-          error: 'SUPABASE_SERVICE_ROLE_KEY is required to view claim import history.',
-        });
-        return;
+  // ---------- SHARED HISTORY & STATS HANDLER (ADMIN & USER SCOPED) ----------
+  const handleHistoryRequest = async (
+    req: ClaimPortalAuthedRequest,
+    res: Response,
+    forceUserScope: boolean
+  ) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required to view claim import history.',
+      });
+      return;
+    }
+
+    const scope = buildClaimUploadScope(req.sbAuth!, forceUserScope);
+
+    try {
+      const buildPrimaryHistQueries = (withOwnerScope: boolean) => {
+        let histQuery = admin
+          .from('claim_import_history')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(50);
+        let aggQuery = admin
+          .from('medical_claims')
+          .select('cisf_no_norm, amount_claimed, amount_passed');
+
+        if (withOwnerScope) {
+          histQuery = histQuery.eq('owner_scope', scope.ownerScope);
+          aggQuery = aggQuery.eq('owner_scope', scope.ownerScope);
+        }
+        return Promise.all([histQuery, aggQuery]);
+      };
+
+      let [{ data: histRows, error: histErr }, { data: claimAggRows, error: aggErr }] =
+        await buildPrimaryHistQueries(true);
+
+      // Backward compatibility for Admin if older SQL table hasn't added owner_scope yet
+      if (
+        scope.mode === 'admin' &&
+        (isMissingClaimColumnOrTableError(histErr) || isMissingClaimColumnOrTableError(aggErr)) &&
+        !isMissingClaimTableError(histErr) &&
+        !isMissingClaimTableError(aggErr)
+      ) {
+        [{ data: histRows, error: histErr }, { data: claimAggRows, error: aggErr }] =
+          await buildPrimaryHistQueries(false);
       }
 
-      try {
-        const [{ data: histRows, error: histErr }, { data: claimAggRows, error: aggErr }] =
-          await Promise.all([
-            admin
-              .from('claim_import_history')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(50),
-            admin
-              .from('medical_claims')
-              .select('cisf_no_norm, amount_claimed, amount_passed'),
-          ]);
-
-        if (isMissingClaimTableError(histErr) || isMissingClaimTableError(aggErr)) {
-          const [{ data: histWork }, claimBuckets] = await Promise.all([
-            admin
-              .from('user_work')
-              .select('content, created_at')
-              .like('id', `${WORK_HISTORY_PREFIX}%`)
-              .order('created_at', { ascending: false })
-              .limit(50),
-            fallbackLoadAllClaimBuckets(admin),
-          ]);
-
-          const uniquePersonnelSet = new Set<string>();
-          let totalClaims = 0;
-          let totalClaimed = 0;
-          let totalPassed = 0;
-          for (const bucket of claimBuckets) {
-            const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
-            if (claims.length > 0) {
-              uniquePersonnelSet.add(
-                String(bucket.content?.cisfNoNorm || bucket.id.replace(WORK_CLAIM_PREFIX, ''))
-              );
-            }
-            for (const r of claims) {
-              totalClaims += 1;
-              totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
-              totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
-            }
-          }
-
-          res.json({
-            ok: true,
-            history: (histWork || []).map((row: Record<string, unknown>) => {
-              const h = (row.content || {}) as Record<string, unknown>;
-              return {
-                id: String(h.id || ''),
-                fileName: String(h.file_name || ''),
-                importMode: h.import_mode === 'replace' ? 'replace' : 'update',
-                storageSaved: Boolean(h.storage_path),
-                totalRows: Number(h.total_rows) || 0,
-                importedCount: Number(h.imported_count) || 0,
-                updatedCount: Number(h.updated_count) || 0,
-                rejectedCount: Number(h.rejected_count) || 0,
-                duplicateCount: Number(h.duplicate_count) || 0,
-                importedBy: String(h.imported_by || ''),
-                status: String(h.status || 'Success'),
-                errorSummary: Array.isArray(h.error_summary) ? h.error_summary : [],
-                createdAt: String(h.created_at || row.created_at || ''),
-              };
-            }),
-            stats: {
-              totalClaims,
-              uniquePersonnel: uniquePersonnelSet.size,
-              totalClaimed,
-              totalPassed,
-              totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
-            },
-          });
-          return;
-        }
-
-        if (histErr) throw histErr;
-        if (aggErr) throw aggErr;
+      if (
+        isMissingClaimColumnOrTableError(histErr) ||
+        isMissingClaimColumnOrTableError(aggErr)
+      ) {
+        const [{ data: histWork }, claimBuckets] = await Promise.all([
+          admin
+            .from('user_work')
+            .select('content, created_at')
+            .like('id', `${scope.workHistoryPrefix}%`)
+            .order('created_at', { ascending: false })
+            .limit(50),
+          fallbackLoadClaimBuckets(admin, scope.workClaimPrefix),
+        ]);
 
         const uniquePersonnelSet = new Set<string>();
+        let totalClaims = 0;
         let totalClaimed = 0;
         let totalPassed = 0;
-        for (const r of claimAggRows || []) {
-          uniquePersonnelSet.add(String(r.cisf_no_norm || ''));
-          totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
-          totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+        for (const bucket of claimBuckets) {
+          const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+          if (claims.length > 0) {
+            uniquePersonnelSet.add(
+              String(bucket.content?.cisfNoNorm || bucket.id.replace(scope.workClaimPrefix, ''))
+            );
+          }
+          for (const r of claims) {
+            totalClaims += 1;
+            totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
+            totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+          }
         }
 
         res.json({
           ok: true,
-          history: (histRows || []).map((h: Record<string, unknown>) => ({
-            id: String(h.id || ''),
-            fileName: String(h.file_name || ''),
-            importMode: h.import_mode === 'replace' ? 'replace' : 'update',
-            storageSaved: Boolean(h.storage_path),
-            totalRows: Number(h.total_rows) || 0,
-            importedCount: Number(h.imported_count) || 0,
-            updatedCount: Number(h.updated_count) || 0,
-            rejectedCount: Number(h.rejected_count) || 0,
-            duplicateCount: Number(h.duplicate_count) || 0,
-            importedBy: String(h.imported_by || ''),
-            status: String(h.status || 'Success'),
-            errorSummary: Array.isArray(h.error_summary) ? h.error_summary : [],
-            createdAt: String(h.created_at || ''),
-          })),
+          scope: scope.mode,
+          history: (histWork || []).map((row: Record<string, unknown>) => {
+            const h = (row.content || {}) as Record<string, unknown>;
+            return {
+              id: String(h.id || ''),
+              fileName: String(h.file_name || ''),
+              importMode: h.import_mode === 'replace' ? 'replace' : 'update',
+              storageSaved: Boolean(h.storage_path),
+              totalRows: Number(h.total_rows) || 0,
+              importedCount: Number(h.imported_count) || 0,
+              updatedCount: Number(h.updated_count) || 0,
+              rejectedCount: Number(h.rejected_count) || 0,
+              duplicateCount: Number(h.duplicate_count) || 0,
+              importedBy: String(h.imported_by || ''),
+              status: String(h.status || 'Success'),
+              errorSummary: Array.isArray(h.error_summary) ? h.error_summary : [],
+              createdAt: String(h.created_at || row.created_at || ''),
+            };
+          }),
           stats: {
-            totalClaims: (claimAggRows || []).length,
+            totalClaims,
             uniquePersonnel: uniquePersonnelSet.size,
             totalClaimed,
             totalPassed,
             totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
           },
         });
-      } catch (err) {
-        console.error('Claim import history error:', err);
-        res.status(500).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Unable to load claim import history.',
-        });
+        return;
       }
+
+      if (histErr) throw histErr;
+      if (aggErr) throw aggErr;
+
+      const uniquePersonnelSet = new Set<string>();
+      let totalClaimed = 0;
+      let totalPassed = 0;
+      for (const r of claimAggRows || []) {
+        uniquePersonnelSet.add(String(r.cisf_no_norm || ''));
+        totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
+        totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+      }
+
+      res.json({
+        ok: true,
+        scope: scope.mode,
+        history: (histRows || []).map((h: Record<string, unknown>) => ({
+          id: String(h.id || ''),
+          fileName: String(h.file_name || ''),
+          importMode: h.import_mode === 'replace' ? 'replace' : 'update',
+          storageSaved: Boolean(h.storage_path),
+          totalRows: Number(h.total_rows) || 0,
+          importedCount: Number(h.imported_count) || 0,
+          updatedCount: Number(h.updated_count) || 0,
+          rejectedCount: Number(h.rejected_count) || 0,
+          duplicateCount: Number(h.duplicate_count) || 0,
+          importedBy: String(h.imported_by || ''),
+          status: String(h.status || 'Success'),
+          errorSummary: Array.isArray(h.error_summary) ? h.error_summary : [],
+          createdAt: String(h.created_at || ''),
+        })),
+        stats: {
+          totalClaims: (claimAggRows || []).length,
+          uniquePersonnel: uniquePersonnelSet.size,
+          totalClaimed,
+          totalPassed,
+          totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
+        },
+      });
+    } catch (err) {
+      console.error('Claim import history error:', err);
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to load claim import history.',
+      });
+    }
+  };
+
+  // ---------- ADMIN CLAIM REGISTER ENDPOINTS ----------
+  app.post(
+    '/api/admin/claims/preview',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handlePreviewRequest(req, res, false);
     }
   );
 
-  // Helper: fetch claims for a normalized CISF No. from primary medical_claims table or fallback store
+  app.post(
+    '/api/admin/claims/import',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handleImportRequest(req, res, false);
+    }
+  );
+
+  app.get(
+    '/api/admin/claims/history',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handleHistoryRequest(req, res, false);
+    }
+  );
+
+  // ---------- AUTHENTICATED USER CLAIM REGISTER ENDPOINTS (PER-USER ISOLATED) ----------
+  app.post(
+    '/api/claims/register/preview',
+    setNoStore,
+    requireSupabaseAuth,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handlePreviewRequest(req, res, req.sbAuth!.profile.role !== 'admin');
+    }
+  );
+
+  app.post(
+    '/api/claims/register/import',
+    setNoStore,
+    requireSupabaseAuth,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handleImportRequest(req, res, req.sbAuth!.profile.role !== 'admin');
+    }
+  );
+
+  app.get(
+    '/api/claims/register/history',
+    setNoStore,
+    requireSupabaseAuth,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handleHistoryRequest(req, res, req.sbAuth!.profile.role !== 'admin');
+    }
+  );
+
+  // Helper: fetch claims for a normalized CISF No. from primary medical_claims table + fallback store
   async function loadClaimsForCisf(
     admin: SupabaseClient,
     normCisf: string
   ): Promise<Array<Record<string, unknown>>> {
-    const { data: rows, error: queryErr } = await admin
-      .from('medical_claims')
-      .select('*')
-      .eq('cisf_no_norm', normCisf)
-      .order('source_row', { ascending: true })
-      .order('created_at', { ascending: true });
+    const [primaryRes, fallbackRows] = await Promise.all([
+      admin
+        .from('medical_claims')
+        .select('*')
+        .eq('cisf_no_norm', normCisf)
+        .order('source_row', { ascending: true })
+        .order('created_at', { ascending: true }),
+      fallbackQueryClaimsByCisf(admin, normCisf).catch(() => [] as Array<Record<string, unknown>>),
+    ]);
 
-    if (!queryErr) {
-      const list = (rows || []) as Array<Record<string, unknown>>;
-      if (list.length > 0) return list;
-      // Also check fallback store seamlessly in case claims were uploaded prior to SQL table creation
-      try {
-        return await fallbackQueryClaimsByCisf(admin, normCisf);
-      } catch {
-        return [];
+    if (!primaryRes.error) {
+      const list = (primaryRes.data || []) as Array<Record<string, unknown>>;
+      if (list.length === 0) return fallbackRows;
+      if (fallbackRows.length === 0) return list;
+      const seenIds = new Set(list.map((r) => String(r.claim_key || r.id || '')));
+      const merged = [...list];
+      for (const fr of fallbackRows) {
+        const key = String(fr.claim_key || fr.id || '');
+        if (!key || !seenIds.has(key)) merged.push(fr);
       }
+      return merged;
     }
 
-    if (isMissingClaimTableError(queryErr)) {
-      return fallbackQueryClaimsByCisf(admin, normCisf);
+    if (isMissingClaimTableError(primaryRes.error)) {
+      return fallbackRows;
     }
 
-    // Retry without optional order columns if primary table has a custom schema
     const { data: retryRows, error: retryErr } = await admin
       .from('medical_claims')
       .select('*')
       .eq('cisf_no_norm', normCisf);
 
     if (!retryErr) {
-      return ((retryRows || []) as Array<Record<string, unknown>>).sort(
+      const sorted = ((retryRows || []) as Array<Record<string, unknown>>).sort(
         (a, b) => (Number(a.source_row) || 0) - (Number(b.source_row) || 0)
       );
+      return sorted.length > 0 ? sorted : fallbackRows;
     }
 
-    throw queryErr;
+    throw primaryRes.error;
   }
 
   // ---------- PUBLIC PERSONNEL VERIFICATION ("Check Your Medical Claim Status") ----------

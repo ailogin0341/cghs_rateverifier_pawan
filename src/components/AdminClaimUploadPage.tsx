@@ -19,6 +19,7 @@ import {
 } from '../types/cghs';
 
 interface AdminClaimUploadPageProps {
+  portalRole?: 'admin' | 'user';
   supabaseEnabled: boolean;
   sbFetch: (url: string, init?: RequestInit) => Promise<Response>;
   onLogAudit: (action: string, details: string) => void;
@@ -45,11 +46,13 @@ async function readFileAsBase64(file: File): Promise<string> {
 }
 
 export function AdminClaimUploadPage({
+  portalRole = 'admin',
   supabaseEnabled,
   sbFetch,
   onLogAudit,
   onToast,
 }: AdminClaimUploadPageProps) {
+  const apiBase = portalRole === 'user' ? '/api/claims/register' : '/api/admin/claims';
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragOver, setDragOver] = useState(false);
   const [importMode, setImportMode] = useState<ClaimImportMode>('update');
@@ -82,12 +85,18 @@ export function AdminClaimUploadPage({
   });
   const [historyError, setHistoryError] = useState<string | null>(null);
 
+  useEffect(() => {
+    return () => {
+      setStagedBase64('');
+    };
+  }, []);
+
   const fetchHistoryAndStats = useCallback(async () => {
     if (!supabaseEnabled) return;
     setHistoryLoading(true);
     setHistoryError(null);
     try {
-      const resp = await sbFetch('/api/admin/claims/history');
+      const resp = await sbFetch(`${apiBase}/history`);
       const data = (await resp.json()) as {
         ok?: boolean;
         error?: string;
@@ -105,7 +114,7 @@ export function AdminClaimUploadPage({
     } finally {
       setHistoryLoading(false);
     }
-  }, [supabaseEnabled, sbFetch]);
+  }, [supabaseEnabled, sbFetch, apiBase]);
 
   useEffect(() => {
     void fetchHistoryAndStats();
@@ -116,7 +125,7 @@ export function AdminClaimUploadPage({
       setErrorMsg(null);
       setPreviewLoading(true);
       try {
-        const resp = await sbFetch('/api/admin/claims/preview', {
+        const resp = await sbFetch(`${apiBase}/preview`, {
           method: 'POST',
           body: JSON.stringify({ fileName, fileBase64, mode }),
         });
@@ -136,7 +145,7 @@ export function AdminClaimUploadPage({
         setPreviewLoading(false);
       }
     },
-    [sbFetch]
+    [sbFetch, apiBase]
   );
 
   const handleFileSelected = async (file: File) => {
@@ -173,7 +182,7 @@ export function AdminClaimUploadPage({
     setImporting(true);
     setErrorMsg(null);
     try {
-      const resp = await sbFetch('/api/admin/claims/import', {
+      const resp = await sbFetch(`${apiBase}/import`, {
         method: 'POST',
         body: JSON.stringify({
           fileName: selectedFileName,
@@ -266,6 +275,11 @@ export function AdminClaimUploadPage({
                 Strictly reads <strong>Col A</strong> (CISF No.), <strong>Col B</strong> (Rank),{' '}
                 <strong>Col C</strong> (Name), <strong>Col H</strong> (Amount Claimed),{' '}
                 <strong>Col K</strong> (Amount Passed), and <strong>Col L</strong> (Account No.).
+                {portalRole === 'user' && (
+                  <span className="block mt-1 text-blue-800 font-medium">
+                    Uploads are isolated to your account. You can only view, update, or replace your own uploaded claim registers.
+                  </span>
+                )}
               </p>
             </div>
           </div>
@@ -402,7 +416,7 @@ export function AdminClaimUploadPage({
             <div className="flex items-center justify-between gap-2 mb-4">
               <h3 className="font-display font-bold text-slate-900 text-base flex items-center gap-2">
                 <Database className="w-5 h-5 text-blue-700" />
-                <span>Portal Claim Totals</span>
+                <span>{portalRole === 'user' ? 'My Uploaded Claim Totals' : 'Portal Claim Totals'}</span>
               </h3>
               <button
                 type="button"
@@ -599,7 +613,7 @@ export function AdminClaimUploadPage({
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
           <h3 className="font-display font-bold text-slate-900 text-base flex items-center gap-2">
             <History className="w-5 h-5 text-slate-700" />
-            <span>Claim Excel Upload History</span>
+            <span>{portalRole === 'user' ? 'My Claim Register Upload History' : 'Claim Excel Upload History'}</span>
           </h3>
         </div>
 
