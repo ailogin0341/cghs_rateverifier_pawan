@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Eye,
   EyeOff,
+  FileSearch,
   Hourglass,
   Lock,
   LogIn,
@@ -22,6 +23,7 @@ interface LoginScreenProps {
   onOpenForgot: () => void;
   onOpenRegister: () => void;
   onOpenAdminSetup?: () => void;
+  onOpenClaimStatus?: () => void;
 }
 
 export function LoginScreen({
@@ -30,6 +32,7 @@ export function LoginScreen({
   onOpenForgot,
   onOpenRegister,
   onOpenAdminSetup,
+  onOpenClaimStatus,
 }: LoginScreenProps) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -252,6 +255,17 @@ export function LoginScreen({
               <UserPlus className="w-4 h-4 text-blue-700" />
               <span>New User? Register Account</span>
             </button>
+
+            {onOpenClaimStatus && (
+              <button
+                type="button"
+                onClick={onOpenClaimStatus}
+                className="w-full border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+              >
+                <FileSearch className="w-4 h-4 text-emerald-700" />
+                <span>Check Your Medical Claim Status</span>
+              </button>
+            )}
 
             {needsInitialAdmin && onOpenAdminSetup && (
               <button

@@ -565,3 +565,259 @@ BEGIN
   END IF;
 END $$;
 
+-- ============================================================================
+-- 11. CISF MEDICAL CLAIM STATUS PORTAL (Claims + Import History + Transactional RPC)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.medical_claims (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  claim_key TEXT UNIQUE NOT NULL,
+  cisf_no TEXT NOT NULL,
+  cisf_no_norm TEXT NOT NULL,
+  rank TEXT NOT NULL DEFAULT '-',
+  personnel_name TEXT NOT NULL,
+  amount_claimed NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (amount_claimed >= 0),
+  amount_passed NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (amount_passed >= 0),
+  account_hash TEXT NOT NULL,
+  claim_ref TEXT NOT NULL DEFAULT '',
+  claim_status_override TEXT NOT NULL DEFAULT '' CHECK (
+    claim_status_override IN ('', 'Pending', 'Partially Passed', 'Passed', 'Rejected', 'Under Process')
+  ),
+  remarks TEXT NOT NULL DEFAULT '',
+  hospital_name TEXT NOT NULL DEFAULT '',
+  source_row INTEGER NOT NULL DEFAULT 0,
+  batch_id TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.claim_import_history (
+  id TEXT PRIMARY KEY,
+  file_name TEXT NOT NULL,
+  import_mode TEXT NOT NULL CHECK (import_mode IN ('replace', 'update')),
+  storage_path TEXT,
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  imported_count INTEGER NOT NULL DEFAULT 0,
+  updated_count INTEGER NOT NULL DEFAULT 0,
+  rejected_count INTEGER NOT NULL DEFAULT 0,
+  duplicate_count INTEGER NOT NULL DEFAULT 0,
+  imported_by TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Success',
+  error_summary JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_medical_claims_cisf_norm ON public.medical_claims (cisf_no_norm, source_row ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_medical_claims_account_lookup ON public.medical_claims (cisf_no_norm, account_hash);
+CREATE INDEX IF NOT EXISTS idx_medical_claims_batch_id ON public.medical_claims (batch_id);
+CREATE INDEX IF NOT EXISTS idx_claim_import_history_created ON public.claim_import_history (created_at DESC);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_medical_claims_updated_at') THEN
+    CREATE TRIGGER trg_medical_claims_updated_at
+      BEFORE UPDATE ON public.medical_claims
+      FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+  END IF;
+END $$;
+
+-- Atomic transactional staging & import function for medical claims
+CREATE OR REPLACE FUNCTION public.import_medical_claims_batch(
+  p_batch_id TEXT,
+  p_mode TEXT,
+  p_file_name TEXT,
+  p_storage_path TEXT,
+  p_imported_by TEXT,
+  p_total_rows INTEGER,
+  p_rejected_count INTEGER,
+  p_duplicate_count INTEGER,
+  p_error_summary JSONB,
+  p_rows JSONB
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_inserted_count INTEGER := 0;
+  v_updated_count INTEGER := 0;
+  v_elem JSONB;
+  v_existed BOOLEAN;
+BEGIN
+  IF p_mode NOT IN ('replace', 'update') THEN
+    RAISE EXCEPTION 'Invalid import mode: %', p_mode;
+  END IF;
+
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RAISE EXCEPTION 'Validated claim rows array is required.';
+  END IF;
+
+  IF p_mode = 'replace' THEN
+    DELETE FROM public.medical_claims WHERE TRUE;
+  END IF;
+
+  FOR v_elem IN SELECT * FROM jsonb_array_elements(p_rows)
+  LOOP
+    SELECT EXISTS (
+      SELECT 1 FROM public.medical_claims WHERE claim_key = (v_elem->>'claim_key')
+    ) INTO v_existed;
+
+    INSERT INTO public.medical_claims (
+      claim_key,
+      cisf_no,
+      cisf_no_norm,
+      rank,
+      personnel_name,
+      amount_claimed,
+      amount_passed,
+      account_hash,
+      claim_ref,
+      claim_status_override,
+      remarks,
+      hospital_name,
+      source_row,
+      batch_id
+    )
+    VALUES (
+      v_elem->>'claim_key',
+      v_elem->>'cisf_no',
+      v_elem->>'cisf_no_norm',
+      COALESCE(NULLIF(v_elem->>'rank', ''), '-'),
+      v_elem->>'personnel_name',
+      COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0),
+      COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0),
+      v_elem->>'account_hash',
+      COALESCE(v_elem->>'claim_ref', ''),
+      COALESCE(v_elem->>'claim_status_override', ''),
+      COALESCE(v_elem->>'remarks', ''),
+      COALESCE(v_elem->>'hospital_name', ''),
+      COALESCE((v_elem->>'source_row')::INTEGER, 0),
+      p_batch_id
+    )
+    ON CONFLICT (claim_key) DO UPDATE SET
+      cisf_no = EXCLUDED.cisf_no,
+      cisf_no_norm = EXCLUDED.cisf_no_norm,
+      rank = EXCLUDED.rank,
+      personnel_name = EXCLUDED.personnel_name,
+      amount_claimed = EXCLUDED.amount_claimed,
+      amount_passed = EXCLUDED.amount_passed,
+      account_hash = EXCLUDED.account_hash,
+      claim_ref = EXCLUDED.claim_ref,
+      claim_status_override = EXCLUDED.claim_status_override,
+      remarks = EXCLUDED.remarks,
+      hospital_name = EXCLUDED.hospital_name,
+      source_row = EXCLUDED.source_row,
+      batch_id = EXCLUDED.batch_id,
+      updated_at = NOW();
+
+    IF v_existed THEN
+      v_updated_count := v_updated_count + 1;
+    ELSE
+      v_inserted_count := v_inserted_count + 1;
+    END IF;
+  END LOOP;
+
+  INSERT INTO public.claim_import_history (
+    id,
+    file_name,
+    import_mode,
+    storage_path,
+    total_rows,
+    imported_count,
+    updated_count,
+    rejected_count,
+    duplicate_count,
+    imported_by,
+    status,
+    error_summary
+  )
+  VALUES (
+    p_batch_id,
+    p_file_name,
+    p_mode,
+    p_storage_path,
+    COALESCE(p_total_rows, 0),
+    v_inserted_count,
+    v_updated_count,
+    COALESCE(p_rejected_count, 0),
+    COALESCE(p_duplicate_count, 0),
+    COALESCE(p_imported_by, ''),
+    CASE
+      WHEN COALESCE(p_rejected_count, 0) > 0 THEN 'Partial'
+      ELSE 'Success'
+    END,
+    COALESCE(p_error_summary, '[]'::jsonb)
+  );
+
+  RETURN jsonb_build_object(
+    'batch_id', p_batch_id,
+    'imported_count', v_inserted_count,
+    'updated_count', v_updated_count
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.import_medical_claims_batch(
+  TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.import_medical_claims_batch(
+  TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB
+) TO service_role;
+
+-- Strict RLS: Personnel NEVER read medical_claims directly via anon/client SDK.
+-- All personnel queries go through backend verification + signed short-lived session token.
+ALTER TABLE public.medical_claims ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.claim_import_history ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='medical_claims' AND policyname='medical_claims_admin_only') THEN
+    CREATE POLICY medical_claims_admin_only ON public.medical_claims
+      FOR ALL TO authenticated
+      USING (public.is_admin())
+      WITH CHECK (public.is_admin());
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='claim_import_history' AND policyname='claim_import_history_admin_only') THEN
+    CREATE POLICY claim_import_history_admin_only ON public.claim_import_history
+      FOR ALL TO authenticated
+      USING (public.is_admin())
+      WITH CHECK (public.is_admin());
+  END IF;
+END $$;
+
+REVOKE ALL ON public.medical_claims FROM anon;
+REVOKE ALL ON public.claim_import_history FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.medical_claims TO authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_import_history TO authenticated, service_role;
+
+-- Private Storage bucket for Admin-uploaded claim Excel archives (optional storage)
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'claim-excels',
+  'claim-excels',
+  FALSE,
+  20971520,
+  ARRAY[
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.ms-excel',
+    'application/octet-stream'
+  ]
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = FALSE,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='storage' AND tablename='objects' AND policyname='claim_excels_admin_all') THEN
+    CREATE POLICY claim_excels_admin_all ON storage.objects
+      FOR ALL TO authenticated
+      USING (bucket_id = 'claim-excels' AND public.is_admin())
+      WITH CHECK (bucket_id = 'claim-excels' AND public.is_admin());
+  END IF;
+END $$;
+
+

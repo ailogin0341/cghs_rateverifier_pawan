@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Express, NextFunction, Request, Response } from 'express';
+import { attachClaimPortalServer } from './claimPortalServer.ts';
 
 export interface SupabaseAuthContext {
   uid: string;
@@ -748,6 +749,8 @@ export function attachSupabaseServer(app: Express) {
       'system_config',
       'audit_logs',
       'login_history',
+      'medical_claims',
+      'claim_import_history',
     ] as const;
 
     const tables: Record<string, { ok: boolean; count?: number | null; error?: string }> = {};
@@ -3067,5 +3070,12 @@ export function attachSupabaseServer(app: Express) {
       console.error('Admin delete user error:', err);
       res.status(500).json({ error: 'Failed to delete user account.' });
     }
+  });
+
+  attachClaimPortalServer(app, {
+    getSupabaseEnv,
+    createAdminClient,
+    requireSupabaseAuth,
+    requireAdminRole,
   });
 }

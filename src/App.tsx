@@ -3,6 +3,7 @@ import {
   ClipboardList,
   Clock,
   Cog,
+  FileCheck2,
   FileSpreadsheet,
   FolderOpen,
   History,
@@ -19,6 +20,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { AdminClaimUploadPage } from './components/AdminClaimUploadPage';
 import {
   AdminSettingsPage,
   AuditLogPage,
@@ -35,6 +37,7 @@ import {
   SessionWarningModal,
 } from './components/AuthModals';
 import { BillHistoryPage } from './components/BillHistoryPage';
+import { ClaimStatusPortalPage } from './components/ClaimStatusPortalPage';
 import { DashboardPage } from './components/DashboardPage';
 import { LoginScreen } from './components/LoginScreen';
 import { MasterImportPage } from './components/MasterImportPage';
@@ -88,6 +91,10 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string }> = {
   allBills: { title: 'All Audit Records', subtitle: 'View all audited bills across users' },
   rateMaster: { title: 'CGHS Rate Master', subtitle: 'Search and browse CGHS rates' },
   masterImport: { title: 'Import Master Data', subtitle: 'Upload CGHS master Excel' },
+  claimUpload: {
+    title: 'Medical Claim Register',
+    subtitle: 'Upload & validate Excel claims for Personnel Status Portal',
+  },
   adminSettings: { title: 'Admin Settings', subtitle: 'Configure APIs, slabs, and security' },
   userMgmt: { title: 'User Management', subtitle: 'Manage system users and roles' },
   auditLog: { title: 'Audit Log', subtitle: 'System activity trail' },
@@ -96,6 +103,7 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string }> = {
 
 const ADMIN_ONLY_PAGES: AppPage[] = [
   'masterImport',
+  'claimUpload',
   'allBills',
   'adminSettings',
   'userMgmt',
@@ -103,10 +111,18 @@ const ADMIN_ONLY_PAGES: AppPage[] = [
   'loginHistory',
 ];
 
+function isClaimStatusRouteActive(): boolean {
+  if (typeof window === 'undefined') return false;
+  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+  const params = new URLSearchParams(window.location.search);
+  return pathname === '/claim-status' || params.get('claimStatus') === '1';
+}
+
 export default function App() {
   const [persisted, setPersisted] = useState<PersistedState>(() => loadPersistedState());
   const [supabaseEnabled, setSupabaseEnabled] = useState(false);
   const [authChecking, setAuthChecking] = useState(true);
+  const [claimPortalOpen, setClaimPortalOpen] = useState<boolean>(() => isClaimStatusRouteActive());
   const [needsInitialAdmin, setNeedsInitialAdmin] = useState(false);
   const [adminSetupOpen, setAdminSetupOpen] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -1613,11 +1629,43 @@ export default function App() {
     return null;
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      setClaimPortalOpen(isClaimStatusRouteActive());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const openClaimPortal = useCallback(() => {
+    setClaimPortalOpen(true);
+    if (typeof window !== 'undefined' && window.location.pathname !== '/claim-status') {
+      window.history.pushState({}, '', '/claim-status');
+    }
+  }, []);
+
+  const closeClaimPortal = useCallback(() => {
+    setClaimPortalOpen(false);
+    if (typeof window !== 'undefined' && window.location.pathname === '/claim-status') {
+      window.history.pushState({}, '', '/');
+    }
+  }, []);
+
   if (mobileParams) {
     return <MobileScannerPage sessionId={mobileParams.sessionId} token={mobileParams.token} />;
   }
 
   // ---------- RENDER ----------
+  if (claimPortalOpen && !currentUser) {
+    return (
+      <>
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+        <ClaimStatusPortalPage onBackToLogin={closeClaimPortal} />
+      </>
+    );
+  }
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-slate-900 flex items-center justify-center p-6">
@@ -1646,6 +1694,7 @@ export default function App() {
           onOpenForgot={() => setForgotOpen(true)}
           onOpenRegister={() => setRegisterOpen(true)}
           onOpenAdminSetup={() => setAdminSetupOpen(true)}
+          onOpenClaimStatus={openClaimPortal}
         />
         <ForgotPasswordModal
           open={forgotOpen}
@@ -1790,6 +1839,14 @@ export default function App() {
               <div className="px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500">
                 Administration
               </div>
+              <button
+                type="button"
+                onClick={() => handleNavigate('claimUpload')}
+                className={navItemClass('claimUpload')}
+              >
+                <FileCheck2 className="w-4 h-4 shrink-0" />
+                <span>Claim Register Upload</span>
+              </button>
               <button
                 type="button"
                 onClick={() => handleNavigate('allBills')}
@@ -2020,6 +2077,15 @@ export default function App() {
               currentUsername={currentUser.username}
               onImportMaster={handleImportMaster}
               onClearMaster={handleClearMaster}
+              onLogAudit={appendAudit}
+              onToast={addToast}
+            />
+          )}
+
+          {activePage === 'claimUpload' && isAdmin && (
+            <AdminClaimUploadPage
+              supabaseEnabled={supabaseEnabled}
+              sbFetch={sbFetch}
               onLogAudit={appendAudit}
               onToast={addToast}
             />

@@ -163,6 +163,7 @@ export type AppPage =
   | 'allBills'
   | 'rateMaster'
   | 'masterImport'
+  | 'claimUpload'
   | 'adminSettings'
   | 'userMgmt'
   | 'auditLog'
@@ -175,3 +176,104 @@ export interface ToastMessage {
   message: string;
   type: ToastType;
 }
+
+export type MedicalClaimStatus =
+  | 'Pending'
+  | 'Partially Passed'
+  | 'Passed'
+  | 'Rejected'
+  | 'Under Process';
+
+export interface ClaimPersonnelInfo {
+  cisfNo: string;
+  rank: string;
+  name: string;
+}
+
+export interface MedicalClaimSummary {
+  totalClaims: number;
+  totalClaimed: number;
+  totalPassed: number;
+  totalPending: number;
+}
+
+export interface MedicalClaimItem {
+  id: string;
+  srNo: number;
+  cisfNo: string;
+  rank: string;
+  personnelName: string;
+  amountClaimed: number;
+  amountPassed: number;
+  amountPending: number;
+  claimStatus: MedicalClaimStatus;
+  claimRef: string;
+  remarks: string;
+  hospitalName: string;
+  sourceRow: number;
+  updatedAt: string;
+}
+
+export type ClaimImportMode = 'replace' | 'update';
+
+export interface ClaimPreviewRow {
+  sourceRow: number;
+  cisfNo: string;
+  rank: string;
+  name: string;
+  amountClaimed: number;
+  amountPassed: number;
+  amountPending: number;
+  claimStatus: MedicalClaimStatus;
+  claimRef: string;
+  maskedAccount: string;
+  action: 'Insert' | 'Update' | 'Replace';
+}
+
+export interface ClaimRejectedRow {
+  rowNumber: number;
+  cisfNo: string;
+  name: string;
+  reason: string;
+}
+
+export interface ClaimPreviewResponse {
+  ok: boolean;
+  fileName: string;
+  mode: ClaimImportMode;
+  totalRows: number;
+  validCount: number;
+  rejectedCount: number;
+  duplicateCount: number;
+  willInsertCount: number;
+  willUpdateCount: number;
+  warnings: string[];
+  previewTruncated: boolean;
+  previewRows: ClaimPreviewRow[];
+  rejectedRows: ClaimRejectedRow[];
+}
+
+export interface ClaimImportHistoryItem {
+  id: string;
+  fileName: string;
+  importMode: ClaimImportMode;
+  storageSaved: boolean;
+  totalRows: number;
+  importedCount: number;
+  updatedCount: number;
+  rejectedCount: number;
+  duplicateCount: number;
+  importedBy: string;
+  status: string;
+  errorSummary?: ClaimRejectedRow[];
+  createdAt: string;
+}
+
+export interface ClaimPortalStats {
+  totalClaims: number;
+  uniquePersonnel: number;
+  totalClaimed: number;
+  totalPassed: number;
+  totalPending: number;
+}
+
