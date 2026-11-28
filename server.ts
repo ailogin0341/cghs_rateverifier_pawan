@@ -40,12 +40,42 @@ function parseDataUrl(dataUrl: string, fallbackMime: string): { mimeType: string
   return { mimeType: fallbackMime || 'image/jpeg', base64: dataUrl };
 }
 
+function cleanEnvValue(raw: unknown): string {
+  let val = String(raw || '').trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+    (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+function getGeminiApiKey(): string {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.GOOGLE_GEMINI_API_KEY,
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+    process.env.VITE_GEMINI_API_KEY,
+  ];
+  for (const raw of candidates) {
+    const cleaned = cleanEnvValue(raw);
+    if (cleaned && cleaned !== 'MY_GEMINI_API_KEY') {
+      return cleaned;
+    }
+  }
+  return '';
+}
+
 function createGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Check your Settings > Secrets panel.'
-    );
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    const err = new Error(
+      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Vercel Project Settings -> Environment Variables (Production & Preview) and Redeploy, or check Settings > Secrets.'
+    ) as Error & { status?: number };
+    err.status = 503;
+    throw err;
   }
   return new GoogleGenAI({
     apiKey,
@@ -133,7 +163,10 @@ function extractErrorStatus(err: unknown): number {
   }
   if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) return 429;
   if (msg.includes('503') || msg.includes('UNAVAILABLE')) return 503;
-  if (msg.includes('403') || msg.includes('API_KEY_INVALID')) return 403;
+  if (msg.includes('404') || msg.includes('NOT_FOUND')) return 404;
+  if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+    return 403;
+  }
   return 500;
 }
 
@@ -169,6 +202,9 @@ async function generateWithRetry(
       } catch (err) {
         lastError = err;
         const status = extractErrorStatus(err);
+        if (status === 404) {
+          break; // Try next fallback model without waiting
+        }
         const isTransient =
           status === 429 ||
           status === 503 ||
@@ -378,6 +414,17 @@ export function createApp(options: CreateAppOptions = {}) {
             : rawMessage;
       console.error('Bill extraction error:', err);
       res.status(status).json({ error: message });
+    } finally {
+      // Release temporary base64 image payloads from memory immediately after OCR
+      const body = req.body as { files?: UploadedFilePayload[] } | undefined;
+      if (body && Array.isArray(body.files)) {
+        for (const f of body.files) {
+          if (f && typeof f === 'object') {
+            f.data = '';
+          }
+        }
+        body.files.length = 0;
+      }
     }
   });
 

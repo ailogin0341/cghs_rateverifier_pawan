@@ -82,13 +82,6 @@ interface NewAuditPageProps {
   savingBill?: boolean;
   draftSaveStatus?: 'idle' | 'saving' | 'saved' | 'error';
   onSaveDraft?: () => Promise<boolean> | void;
-  onUploadDocument?: (
-    file: UploadedBillFile,
-    recordId?: string,
-    pageOrder?: number
-  ) => Promise<UploadedBillFile>;
-  onDeleteDocument?: (docId: string) => Promise<void>;
-  onRefreshDocumentUrl?: (docId: string) => Promise<string | null>;
   onSaveBill: (bill: BillRecord) => Promise<boolean> | void;
   onLogAudit: (action: string, details: string) => void;
   onToast: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
@@ -109,9 +102,6 @@ export function NewAuditPage({
   savingBill = false,
   draftSaveStatus = 'idle',
   onSaveDraft,
-  onUploadDocument,
-  onDeleteDocument,
-  onRefreshDocumentUrl,
   onSaveBill,
   onLogAudit,
   onToast,
@@ -125,6 +115,10 @@ export function NewAuditPage({
   const abortRef = useRef<AbortController | null>(null);
   const [selectorEntryIdx, setSelectorEntryIdx] = useState<number | null>(null);
   const [cghsSearch, setCghsSearch] = useState('');
+
+  // Temporary uploaded/scanned files kept strictly in local UI memory (never stored in DB/backend)
+  const [tempFiles, setTempFiles] = useState<UploadedBillFile[]>([]);
+  const [clearedAfterOcrMsg, setClearedAfterOcrMsg] = useState<string | null>(null);
 
   const [showBillPreview, setShowBillPreview] = useState(true);
   const [previewFullPage, setPreviewFullPage] = useState(false);
@@ -153,8 +147,69 @@ export function NewAuditPage({
   const desktopTokenRef = useRef<string>('');
   const mobileWsRef = useRef<WebSocket | null>(null);
   const seenMobileDocIdsRef = useRef<Set<string>>(new Set());
-  const draftFilesRef = useRef<UploadedBillFile[]>(draft.files);
-  draftFilesRef.current = draft.files;
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+  const tempFilesRef = useRef<UploadedBillFile[]>(tempFiles);
+  tempFilesRef.current = tempFiles;
+  const draftEntriesRef = useRef<AuditEntry[]>(draft.entries);
+  draftEntriesRef.current = draft.entries;
+  const mobileSessionIdRef = useRef<string | null>(mobileSessionId);
+  mobileSessionIdRef.current = mobileSessionId;
+
+  const revokeBlobUrl = (url?: string) => {
+    if (url && url.startsWith('blob:')) {
+      URL.revokeObjectURL(url);
+      objectUrlsRef.current.delete(url);
+    }
+  };
+
+  const clearTempFiles = (keepalive = false) => {
+    for (const f of tempFilesRef.current) {
+      revokeBlobUrl(f.data);
+      if (f.mobileDocId && mobileSessionIdRef.current && desktopTokenRef.current) {
+        void fetch(
+          `/api/mobile-scan/sessions/${encodeURIComponent(mobileSessionIdRef.current)}/documents/${encodeURIComponent(f.mobileDocId)}`,
+          {
+            method: 'DELETE',
+            keepalive,
+            headers: {
+              Authorization: `Bearer ${desktopTokenRef.current}`,
+              'x-cghs-user': currentUser.username,
+            },
+          }
+        ).catch(() => {});
+      }
+    }
+    for (const url of objectUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    objectUrlsRef.current.clear();
+    tempFilesRef.current = [];
+    setTempFiles([]);
+    setMobileDocs([]);
+    setPreviewPageIdx(0);
+    setPreviewFullPage(false);
+    setShowBillPreview(false);
+  };
+
+  // Automatically revoke & clear temporary image memory if user leaves this page or closes tab
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      for (const url of objectUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      objectUrlsRef.current.clear();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      abortRef.current?.abort();
+      for (const url of objectUrlsRef.current) {
+        URL.revokeObjectURL(url);
+      }
+      objectUrlsRef.current.clear();
+      tempFilesRef.current = [];
+    };
+  }, []);
 
   useEffect(() => {
     if (!entriesFullPage && !previewFullPage) return;
@@ -172,10 +227,10 @@ export function NewAuditPage({
   const activeWard = draft.wardOverride || autoWard || 'GENERAL WARD';
 
   const ensureDataUrlForOcr = async (file: UploadedBillFile): Promise<UploadedBillFile> => {
-    const src = file.data && file.data.startsWith('data:') ? file.data : file.signedUrl || file.data;
+    const src = file.data;
     if (!src) return file;
     if (src.startsWith('data:')) {
-      return { ...file, data: src };
+      return file;
     }
     try {
       const resp = await fetch(src);
@@ -197,14 +252,20 @@ export function NewAuditPage({
   };
 
   const compressImageForOcr = async (rawFile: UploadedBillFile): Promise<UploadedBillFile> => {
-    const file = await ensureDataUrlForOcr(rawFile);
-    if (!file.type.startsWith('image/')) return file;
-    // Skip re-encoding already small images (< 300KB base64)
-    if (file.data.length < 400_000) return file;
+    const src = rawFile.data;
+    if (!rawFile.type.startsWith('image/')) {
+      return ensureDataUrlForOcr(rawFile);
+    }
 
+    // For small pre-encoded base64 data URLs (< 300KB), send directly without re-encoding
+    if (src.startsWith('data:') && src.length < 400_000) {
+      return rawFile;
+    }
+
+    // Compress blob: or large data: image purely in browser canvas memory
     return new Promise((resolve) => {
       const img = new Image();
-      img.onload = () => {
+      img.onload = async () => {
         try {
           const maxDim = 1600;
           let { width, height } = img;
@@ -218,142 +279,44 @@ export function NewAuditPage({
           canvas.height = height;
           const ctx = canvas.getContext('2d');
           if (!ctx) {
-            resolve(file);
+            resolve(await ensureDataUrlForOcr(rawFile));
             return;
           }
           ctx.fillStyle = '#ffffff';
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
           const compressedData = canvas.toDataURL('image/jpeg', 0.84);
-          if (compressedData.length < file.data.length) {
-            resolve({ ...file, type: 'image/jpeg', data: compressedData });
-          } else {
-            resolve(file);
-          }
+          canvas.width = 0;
+          canvas.height = 0;
+          resolve({ ...rawFile, type: 'image/jpeg', data: compressedData });
         } catch {
-          resolve(file);
+          resolve(await ensureDataUrlForOcr(rawFile));
         }
       };
-      img.onerror = () => resolve(file);
-      img.src = file.data;
+      img.onerror = async () => resolve(await ensureDataUrlForOcr(rawFile));
+      img.src = src;
     });
   };
 
-  const uploadFilesAndTrack = async (
-    rawFiles: UploadedBillFile[],
-    mode: 'append' | 'replace',
-    replaceTargetIdx = 0
-  ) => {
-    if (rawFiles.length === 0) return;
-    if (!supabaseEnabled || !onUploadDocument) {
-      if (mode === 'replace') {
-        const replacement = rawFiles[0];
-        onChangeDraft((prev) => ({
-          ...prev,
-          files: prev.files.map((item, idx) => (idx === replaceTargetIdx ? replacement : item)),
-        }));
-      } else {
-        onChangeDraft((prev) => ({ ...prev, files: [...prev.files, ...rawFiles] }));
-      }
-      return;
-    }
-
-    const tempKeys = rawFiles.map(
-      (_, idx) => `temp-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`
-    );
-    const oldReplacedFile = mode === 'replace' ? draftFilesRef.current[replaceTargetIdx] : undefined;
-
-    if (mode === 'replace') {
-      const placeholder: UploadedBillFile = {
-        ...rawFiles[0],
-        id: tempKeys[0],
-        uploading: true,
-        uploadError: undefined,
-      };
-      onChangeDraft((prev) => ({
-        ...prev,
-        files: prev.files.map((item, idx) => (idx === replaceTargetIdx ? placeholder : item)),
-      }));
-    } else {
-      const placeholders: UploadedBillFile[] = rawFiles.map((f, idx) => ({
-        ...f,
-        id: tempKeys[idx],
-        uploading: true,
-        uploadError: undefined,
-      }));
-      onChangeDraft((prev) => ({
-        ...prev,
-        files: [...prev.files, ...placeholders],
-      }));
-    }
-
-    const recordId = draft.editingBillId || 'draft';
-    const baseOrder = mode === 'replace' ? replaceTargetIdx + 1 : draftFilesRef.current.length + 1;
-
-    for (let i = 0; i < rawFiles.length; i++) {
-      const raw = rawFiles[i];
-      const tempKey = tempKeys[i];
-      try {
-        const uploaded = await onUploadDocument(raw, recordId, baseOrder + i);
-        onChangeDraft((prev) => ({
-          ...prev,
-          files: prev.files.map((f) =>
-            f.id === tempKey
-              ? {
-                  ...uploaded,
-                  mobileDocId: raw.mobileDocId || uploaded.mobileDocId,
-                  uploading: false,
-                  uploadError: undefined,
-                }
-              : f
-          ),
-        }));
-        if (mode === 'replace' && oldReplacedFile?.id && onDeleteDocument) {
-          void onDeleteDocument(oldReplacedFile.id).catch(() => {});
-        }
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : 'Upload failed';
-        onChangeDraft((prev) => ({
-          ...prev,
-          files: prev.files.map((f) =>
-            f.id === tempKey ? { ...f, uploading: false, uploadError: errMsg } : f
-          ),
-        }));
-        onToast(`Document upload failed (${raw.name}): ${errMsg}`, 'error');
-      }
-    }
-  };
-
   const handleFilesSelected = (fileList: FileList | null) => {
-    if (!fileList) return;
+    if (!fileList || fileList.length === 0) return;
     const filesArr = Array.from(fileList);
-    // Read files sequentially so page upload order is preserved deterministically
-    const readSequentially = async () => {
-      const loaded: UploadedBillFile[] = [];
-      for (const file of filesArr) {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () =>
-            resolve(typeof reader.result === 'string' ? reader.result : '');
-          reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-          reader.readAsDataURL(file);
-        });
-        if (dataUrl) {
-          loaded.push({
-            name: file.name,
-            type: file.type,
-            size: file.size,
-            data: dataUrl,
-            source: 'desktop',
-          });
-        }
-      }
-      if (loaded.length > 0) {
-        setShowBillPreview(true);
-        await uploadFilesAndTrack(loaded, 'append');
-      }
-    };
-    void readSequentially();
+    const loaded: UploadedBillFile[] = filesArr.map((file, idx) => {
+      const blobUrl = URL.createObjectURL(file);
+      objectUrlsRef.current.add(blobUrl);
+      return {
+        id: `local-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        type: file.type || 'application/octet-stream',
+        size: file.size,
+        data: blobUrl,
+        source: 'desktop',
+      };
+    });
+    setClearedAfterOcrMsg(null);
+    setExtractError(null);
+    setShowBillPreview(true);
+    setTempFiles((prev) => [...prev, ...loaded]);
   };
 
   const handleReplaceFileSelected = (fileList: FileList | null) => {
@@ -361,20 +324,27 @@ export function NewAuditPage({
     const targetIdx = replaceIndex;
     setReplaceIndex(null);
     const file = fileList[0];
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) return;
-      setPreviewPageIdx(targetIdx);
-      setShowBillPreview(true);
-      void uploadFilesAndTrack(
-        [{ name: file.name, type: file.type, size: file.size, data: dataUrl, source: 'desktop' }],
-        'replace',
-        targetIdx
-      );
-      onToast(`Replaced page ${targetIdx + 1} with ${file.name}.`, 'info');
+    const blobUrl = URL.createObjectURL(file);
+    objectUrlsRef.current.add(blobUrl);
+    const replacement: UploadedBillFile = {
+      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: file.name,
+      type: file.type || 'application/octet-stream',
+      size: file.size,
+      data: blobUrl,
+      source: 'desktop',
     };
-    reader.readAsDataURL(file);
+    setTempFiles((prev) =>
+      prev.map((item, idx) => {
+        if (idx !== targetIdx) return item;
+        revokeBlobUrl(item.data);
+        return replacement;
+      })
+    );
+    setClearedAfterOcrMsg(null);
+    setPreviewPageIdx(targetIdx);
+    setShowBillPreview(true);
+    onToast(`Replaced page ${targetIdx + 1} with ${file.name}.`, 'info');
   };
 
   const handleWardOverride = (val: string) => {
@@ -682,12 +652,21 @@ export function NewAuditPage({
       );
       onChangeDraft((prev) => ({
         ...prev,
+        files: [],
         entries: options?.appendToExisting
           ? reindexSerial([...prev.entries, ...matched])
           : reindexSerial(matched),
       }));
-      setShowBillPreview(true);
-      onToast(`Extracted ${matched.length} bill items serially.`, 'success');
+
+      // Automatically clear temporary image files & object URLs immediately after extraction
+      clearTempFiles();
+      setClearedAfterOcrMsg(
+        `Extracted ${matched.length} item(s). Temporary image data cleared from memory — only extracted text & audit data will be saved.`
+      );
+      onToast(
+        `Extracted ${matched.length} bill items serially. Temporary image cleared from memory.`,
+        'success'
+      );
       onLogAudit(
         'BILL_EXTRACT',
         `Extracted ${matched.length} entries serially across ${targetFiles.length} file(s)`
@@ -710,7 +689,7 @@ export function NewAuditPage({
   };
 
   const handleProcessBill = async () => {
-    await runOcrOnFiles(draft.files, { appendToExisting: false, pageOffset: 1 });
+    await runOcrOnFiles(tempFiles, { appendToExisting: false, pageOffset: 1 });
   };
 
   const runOcrRef = useRef(runOcrOnFiles);
@@ -739,11 +718,19 @@ export function NewAuditPage({
       source: 'mobile',
     }));
 
-    const priorCount = draftFilesRef.current.length;
+    const priorCount = tempFilesRef.current.length;
+    const existingMaxPage = draftEntriesRef.current.reduce(
+      (max, e) => Math.max(max, Number(e.billPage) || 1),
+      0
+    );
+    const hasExisting = priorCount > 0 || draftEntriesRef.current.length > 0;
+    const nextOffset = priorCount > 0 ? priorCount + 1 : existingMaxPage + 1;
+
+    setClearedAfterOcrMsg(null);
     setInputMode('upload');
     setShowBillPreview(true);
     setPreviewPageIdx(priorCount);
-    void uploadFilesAndTrack(newBillFiles, 'append');
+    setTempFiles((prev) => [...prev, ...newBillFiles]);
 
     onLogAudit(
       'MOBILE_SCAN_UPLOAD',
@@ -754,10 +741,10 @@ export function NewAuditPage({
       'success'
     );
 
-    // Automatically initiate OCR and AI extraction on the newly uploaded documents
+    // Automatically initiate OCR and AI extraction on the newly received documents
     void runOcrRef.current(newBillFiles, {
-      appendToExisting: priorCount > 0,
-      pageOffset: priorCount + 1,
+      appendToExisting: hasExisting,
+      pageOffset: nextOffset,
     });
   };
 
@@ -766,11 +753,19 @@ export function NewAuditPage({
     autoOcr: boolean
   ) => {
     if (scannedFiles.length === 0) return;
-    const priorCount = draftFilesRef.current.length;
+    const priorCount = tempFilesRef.current.length;
+    const existingMaxPage = draftEntriesRef.current.reduce(
+      (max, e) => Math.max(max, Number(e.billPage) || 1),
+      0
+    );
+    const hasExisting = priorCount > 0 || draftEntriesRef.current.length > 0;
+    const nextOffset = priorCount > 0 ? priorCount + 1 : existingMaxPage + 1;
+
+    setClearedAfterOcrMsg(null);
     setInputMode('upload');
     setShowBillPreview(true);
     setPreviewPageIdx(priorCount);
-    void uploadFilesAndTrack(scannedFiles, 'append');
+    setTempFiles((prev) => [...prev, ...scannedFiles]);
 
     onLogAudit(
       'SYSTEM_SCANNER_UPLOAD',
@@ -785,22 +780,23 @@ export function NewAuditPage({
 
     if (autoOcr) {
       void runOcrRef.current(scannedFiles, {
-        appendToExisting: priorCount > 0,
-        pageOffset: priorCount + 1,
+        appendToExisting: hasExisting,
+        pageOffset: nextOffset,
       });
     }
   };
 
   const handleDeletedMobileDoc = (docId: string) => {
     setMobileDocs((prev) => prev.filter((d) => d.id !== docId));
-    const targetFile = draftFilesRef.current.find((f) => f.mobileDocId === docId);
-    if (targetFile?.id && !targetFile.id.startsWith('temp-') && onDeleteDocument) {
-      void onDeleteDocument(targetFile.id).catch(() => {});
-    }
-    onChangeDraft((prev) => ({
-      ...prev,
-      files: prev.files.filter((f) => f.mobileDocId !== docId),
-    }));
+    setTempFiles((prev) =>
+      prev.filter((f) => {
+        if (f.mobileDocId === docId) {
+          revokeBlobUrl(f.data);
+          return false;
+        }
+        return true;
+      })
+    );
   };
 
   const createNewMobileSession = async () => {
@@ -1277,10 +1273,6 @@ export function NewAuditPage({
 
   const handleSave = async () => {
     if (savingBill) return;
-    if (draft.files.some((f) => f.uploading)) {
-      onToast('Please wait for document uploads to finish before saving.', 'warning');
-      return;
-    }
     if (draft.entries.length === 0) {
       onToast('No entries to save.', 'warning');
       return;
@@ -1310,32 +1302,26 @@ export function NewAuditPage({
       status: 'Finalized',
       auditDate: draft.originalAuditDate || new Date().toISOString(),
       auditedBy: draft.originalAuditedBy || currentUser.username,
-      documents: draft.files.filter((f) => !f.uploading),
+      documents: [],
     };
     const ok = await onSaveBill(bill);
     if (ok !== false) {
+      clearTempFiles();
+      setClearedAfterOcrMsg(null);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
 
-  const activePreviewFile = draft.files[previewPageIdx] || draft.files[0];
-  const activePreviewUrl = activePreviewFile
-    ? activePreviewFile.signedUrl || activePreviewFile.data
-    : '';
+  const activePreviewFile = tempFiles[previewPageIdx] || tempFiles[0];
+  const activePreviewUrl = activePreviewFile ? activePreviewFile.data : '';
 
-  const handleDownloadActiveFile = async () => {
-    if (!activePreviewFile) return;
-    let url = activePreviewUrl;
-    if (activePreviewFile.id && !activePreviewFile.id.startsWith('temp-') && onRefreshDocumentUrl) {
-      const freshUrl = await onRefreshDocumentUrl(activePreviewFile.id);
-      if (freshUrl) url = freshUrl;
-    }
-    if (!url) {
-      onToast('Document URL unavailable. Please retry.', 'error');
+  const handleDownloadActiveFile = () => {
+    if (!activePreviewFile || !activePreviewUrl) {
+      onToast('Document preview unavailable.', 'error');
       return;
     }
     const a = document.createElement('a');
-    a.href = url;
+    a.href = activePreviewUrl;
     a.download = activePreviewFile.name || 'bill-document';
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
@@ -1640,9 +1626,9 @@ export function NewAuditPage({
                 )}
               </div>
 
-              {draft.files.length > 0 && (
+              {tempFiles.length > 0 && (
                 <div className="mt-3 space-y-1.5">
-                  {draft.files.map((f, i) => (
+                  {tempFiles.map((f, i) => (
                     <div
                       key={`${f.id || f.mobileDocId || f.name}-${i}`}
                       className="flex items-center gap-2 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs"
@@ -1652,7 +1638,7 @@ export function NewAuditPage({
                       </span>
                       {f.type.startsWith('image') ? (
                         <img
-                          src={f.signedUrl || f.data}
+                          src={f.data}
                           alt={f.name}
                           className="w-7 h-7 object-cover rounded border border-slate-300 bg-white shrink-0"
                         />
@@ -1671,22 +1657,9 @@ export function NewAuditPage({
                       >
                         {f.name}
                       </button>
-                      {f.uploading && (
-                        <span className="text-[10px] font-medium text-blue-700 shrink-0">
-                          Uploading...
-                        </span>
-                      )}
-                      {!f.uploading && f.uploadError && (
-                        <span
-                          title={f.uploadError}
-                          className="text-[10px] font-medium text-red-600 shrink-0"
-                        >
-                          Upload failed
-                        </span>
-                      )}
                       {f.source === 'mobile' && (
                         <span
-                          title="Uploaded via mobile camera"
+                          title="Received via mobile camera (memory only)"
                           className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0"
                         >
                           Mobile
@@ -1710,13 +1683,8 @@ export function NewAuditPage({
                           if (f.mobileDocId) {
                             void handleDeleteSyncedDoc(f.mobileDocId);
                           } else {
-                            if (f.id && !f.id.startsWith('temp-') && onDeleteDocument) {
-                              void onDeleteDocument(f.id).catch(() => {});
-                            }
-                            onChangeDraft((p) => ({
-                              ...p,
-                              files: p.files.filter((_, idx) => idx !== i),
-                            }));
+                            revokeBlobUrl(f.data);
+                            setTempFiles((prev) => prev.filter((_, idx) => idx !== i));
                           }
                           if (previewPageIdx >= i && previewPageIdx > 0) {
                             setPreviewPageIdx(previewPageIdx - 1);
@@ -1735,7 +1703,7 @@ export function NewAuditPage({
               <div className="mt-4 flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={draft.files.length === 0 || extracting}
+                  disabled={tempFiles.length === 0 || extracting}
                   onClick={handleProcessBill}
                   className="flex-1 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white py-2.5 px-4 rounded-lg text-sm font-semibold flex items-center justify-center gap-2"
                 >
@@ -1776,6 +1744,12 @@ export function NewAuditPage({
                 <span>{extracting ? 'Parsing...' : 'Parse & Match Serially'}</span>
               </button>
             </>
+          )}
+
+          {clearedAfterOcrMsg && (
+            <div className="mt-3 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
+              {clearedAfterOcrMsg}
+            </div>
           )}
 
           {extractError && (
@@ -1819,8 +1793,8 @@ export function NewAuditPage({
           </div>
         </div>
 
-        {/* Uploaded Bill Scan Cross-Check Viewer */}
-        {draft.files.length > 0 && showBillPreview && activePreviewFile && (
+        {/* Temporary Bill Scan Cross-Check Viewer (in-memory only until extraction completes) */}
+        {tempFiles.length > 0 && showBillPreview && activePreviewFile && (
           <div
             className={
               previewFullPage
@@ -1831,10 +1805,10 @@ export function NewAuditPage({
             <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2 bg-slate-50">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs font-semibold text-slate-800">
-                  Uploaded Bill Scan (Cross-Check Reference)
+                  Temporary Bill Preview (Cleared After Extraction)
                 </span>
                 <div className="flex items-center gap-1">
-                  {draft.files.map((f, idx) => (
+                  {tempFiles.map((f, idx) => (
                     <button
                       key={`${f.name}-tab-${idx}`}
                       type="button"
@@ -1877,8 +1851,8 @@ export function NewAuditPage({
                 )}
                 <button
                   type="button"
-                  onClick={() => void handleDownloadActiveFile()}
-                  title="Download attached document"
+                  onClick={handleDownloadActiveFile}
+                  title="Download temporary document"
                   className="px-2.5 py-1 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 rounded text-xs font-medium flex items-center gap-1"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -1927,15 +1901,6 @@ export function NewAuditPage({
                   src={activePreviewUrl}
                   alt={`Uploaded bill page ${previewPageIdx + 1}`}
                   style={{ width: `${previewZoom}%`, maxWidth: 'none' }}
-                  onError={() => {
-                    if (
-                      activePreviewFile.id &&
-                      !activePreviewFile.id.startsWith('temp-') &&
-                      onRefreshDocumentUrl
-                    ) {
-                      void onRefreshDocumentUrl(activePreviewFile.id);
-                    }
-                  }}
                   className="rounded border border-slate-300 shadow-xs bg-white self-start"
                 />
               ) : (
@@ -1999,7 +1964,7 @@ export function NewAuditPage({
                   Unable to save. Please retry
                 </span>
               )}
-              {draft.files.length > 0 && !showBillPreview && !entriesFullPage && (
+              {tempFiles.length > 0 && !showBillPreview && !entriesFullPage && (
                 <button
                   type="button"
                   onClick={() => setShowBillPreview(true)}
@@ -2173,7 +2138,7 @@ export function NewAuditPage({
                       >
                         <td className="px-2 py-1.5 tabular-nums font-mono text-slate-700 whitespace-nowrap">
                           <span className="font-semibold">{idx + 1}</span>
-                          {entry.billPage && draft.files.length > 1 && (
+                          {entry.billPage && (
                             <span className="text-[10px] text-slate-400 ml-1">
                               P{entry.billPage}
                             </span>
@@ -2451,7 +2416,7 @@ export function NewAuditPage({
         onRegenerateQr={() => void createNewMobileSession()}
         onDeleteDocument={(docId) => void handleDeleteSyncedDoc(docId)}
         onPreviewDocument={(doc) => {
-          const foundIdx = draft.files.findIndex((f) => f.mobileDocId === doc.id);
+          const foundIdx = tempFiles.findIndex((f) => f.mobileDocId === doc.id);
           if (foundIdx >= 0) {
             setPreviewPageIdx(foundIdx);
             setShowBillPreview(true);

@@ -1,133 +1,6 @@
 import crypto from 'node:crypto';
-import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Express, NextFunction, Request, Response } from 'express';
-
-const BILL_DOCS_BUCKET = 'bill-documents';
-const MAX_DOC_BYTES = 20 * 1024 * 1024;
-const ALLOWED_DOC_MIMES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'application/pdf',
-]);
-
-function sanitizeDocFilename(rawName: string, mimeType: string): string {
-  const base = path
-    .basename(String(rawName || 'document'))
-    .replace(/[^a-zA-Z0-9._-]/g, '_');
-  const extMap: Record<string, string> = {
-    'image/jpeg': '.jpg',
-    'image/png': '.png',
-    'image/webp': '.webp',
-    'application/pdf': '.pdf',
-  };
-  const expectedExt = extMap[mimeType] || '.bin';
-  const stripped = base.replace(/\.(jpg|jpeg|png|webp|pdf)$/i, '') || 'document';
-  return `${stripped.slice(0, 64)}${expectedExt}`;
-}
-
-function parseAndValidateDocDataUrl(
-  dataUrl: string,
-  declaredMime: string
-): { ok: true; mimeType: string; buffer: Buffer } | { ok: false; error: string } {
-  const match = String(dataUrl || '').match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/);
-  if (!match) {
-    return { ok: false, error: 'Invalid base64 document payload.' };
-  }
-  const rawMime = match[1].toLowerCase().trim();
-  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
-  const normDeclared =
-    declaredMime.toLowerCase().trim() === 'image/jpg'
-      ? 'image/jpeg'
-      : declaredMime.toLowerCase().trim();
-
-  if (!ALLOWED_DOC_MIMES.has(mimeType) || (normDeclared && normDeclared !== mimeType)) {
-    return {
-      ok: false,
-      error: `Unsupported document type (${mimeType}). Allowed formats: JPG, PNG, WEBP, PDF.`,
-    };
-  }
-
-  const cleanBase64 = match[2].replace(/\s+/g, '');
-  const buffer = Buffer.from(cleanBase64, 'base64');
-  if (buffer.length === 0) {
-    return { ok: false, error: 'Uploaded file is empty.' };
-  }
-  if (buffer.length > MAX_DOC_BYTES) {
-    return { ok: false, error: 'File exceeds the 20 MB upload limit.' };
-  }
-
-  if (mimeType === 'image/jpeg') {
-    if (buffer.length < 3 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
-      return { ok: false, error: 'Invalid JPEG file signature.' };
-    }
-  } else if (mimeType === 'image/png') {
-    const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-    if (buffer.length < 8 || !sig.every((b, i) => buffer[i] === b)) {
-      return { ok: false, error: 'Invalid PNG file signature.' };
-    }
-  } else if (mimeType === 'image/webp') {
-    if (
-      buffer.length < 12 ||
-      buffer.subarray(0, 4).toString('ascii') !== 'RIFF' ||
-      buffer.subarray(8, 12).toString('ascii') !== 'WEBP'
-    ) {
-      return { ok: false, error: 'Invalid WEBP file signature.' };
-    }
-  } else if (mimeType === 'application/pdf') {
-    if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
-      return { ok: false, error: 'Invalid PDF file signature.' };
-    }
-  }
-
-  return { ok: true, mimeType, buffer };
-}
-
-async function ensureBillDocumentsBucket(
-  admin: SupabaseClient | null
-): Promise<{ ok: boolean; public: boolean; error?: string }> {
-  if (!admin) {
-    return { ok: false, public: false, error: 'Service role client not configured.' };
-  }
-  try {
-    const { data: existing, error: getErr } = await admin.storage.getBucket(BILL_DOCS_BUCKET);
-    if (!getErr && existing) {
-      return { ok: true, public: Boolean(existing.public) };
-    }
-    const { error: createErr } = await admin.storage.createBucket(BILL_DOCS_BUCKET, {
-      public: false,
-      fileSizeLimit: MAX_DOC_BYTES,
-      allowedMimeTypes: Array.from(ALLOWED_DOC_MIMES),
-    });
-    if (createErr && !createErr.message?.toLowerCase().includes('already exists')) {
-      return { ok: false, public: false, error: createErr.message };
-    }
-    return { ok: true, public: false };
-  } catch (err) {
-    return {
-      ok: false,
-      public: false,
-      error: err instanceof Error ? err.message : 'Unable to verify storage bucket.',
-    };
-  }
-}
-
-async function createSignedDocUrl(
-  storageClient: SupabaseClient,
-  storagePath: string
-): Promise<string> {
-  if (!storagePath) return '';
-  try {
-    const { data, error } = await storageClient.storage
-      .from(BILL_DOCS_BUCKET)
-      .createSignedUrl(storagePath, 3600);
-    if (error || !data?.signedUrl) return '';
-    return data.signedUrl;
-  } catch {
-    return '';
-  }
-}
 
 export interface SupabaseAuthContext {
   uid: string;
@@ -140,9 +13,11 @@ export interface SupabaseAuthContext {
     email: string;
     mobile?: string;
     role: 'admin' | 'user';
-    status: 'active' | 'inactive';
+    status: 'active' | 'inactive' | 'pending' | 'rejected';
     mustChangePassword: boolean;
     registeredVia: 'self' | 'admin';
+    reviewedAt?: string | null;
+    reviewedBy?: string | null;
     lastLogin: string | null;
     createdAt: string;
   };
@@ -219,9 +94,40 @@ function getBearer(req: Request): string {
   return match ? match[1].trim() : '';
 }
 
-function mapProfileRow(row: Record<string, unknown>, fallbackMobile?: string) {
+type ProfileApprovalStatus = 'active' | 'inactive' | 'pending' | 'rejected';
+
+function mapProfileRow(
+  row: Record<string, unknown>,
+  fallbackMobile?: string,
+  authApprovalMeta?: unknown
+) {
   const rowMobile = typeof row.mobile === 'string' && row.mobile.trim() ? row.mobile.trim() : '';
   const mobile = rowMobile || fallbackMobile || '';
+  const rawStatus = String(row.status || '').toLowerCase();
+  const rowApproval = String(row.approval_status || '').toLowerCase();
+  const metaApproval = String(authApprovalMeta || '').toLowerCase();
+  const registeredVia = (row.registered_via === 'admin' ? 'admin' : 'self') as 'self' | 'admin';
+  const lastLogin = typeof row.last_login === 'string' ? row.last_login : null;
+
+  let status: ProfileApprovalStatus = 'active';
+  if (rawStatus === 'active') {
+    status = 'active';
+  } else if (rawStatus === 'pending') {
+    status = 'pending';
+  } else if (rawStatus === 'rejected') {
+    status = 'rejected';
+  } else if (rawStatus === 'inactive') {
+    if (rowApproval === 'pending' || metaApproval === 'pending') {
+      status = 'pending';
+    } else if (rowApproval === 'rejected' || metaApproval === 'rejected') {
+      status = 'rejected';
+    } else if (registeredVia === 'self' && !lastLogin && rowApproval !== 'approved' && metaApproval !== 'approved') {
+      status = 'pending';
+    } else {
+      status = 'inactive';
+    }
+  }
+
   return {
     id: String(row.id || ''),
     username: String(row.username || ''),
@@ -229,12 +135,82 @@ function mapProfileRow(row: Record<string, unknown>, fallbackMobile?: string) {
     email: String(row.email || ''),
     ...(mobile ? { mobile } : {}),
     role: (row.role === 'admin' ? 'admin' : 'user') as 'admin' | 'user',
-    status: (row.status === 'inactive' ? 'inactive' : 'active') as 'active' | 'inactive',
+    status,
     mustChangePassword: Boolean(row.must_change_password),
-    registeredVia: (row.registered_via === 'admin' ? 'admin' : 'self') as 'self' | 'admin',
-    lastLogin: typeof row.last_login === 'string' ? row.last_login : null,
+    registeredVia,
+    reviewedAt: typeof row.reviewed_at === 'string' ? row.reviewed_at : null,
+    reviewedBy: typeof row.reviewed_by === 'string' ? row.reviewed_by : null,
+    lastLogin,
     createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
   };
+}
+
+async function setProfileApprovalStatusBestEffort(
+  writer: SupabaseClient,
+  admin: SupabaseClient | null,
+  uid: string,
+  targetStatus: ProfileApprovalStatus,
+  reviewerUsername?: string,
+  extraProfileUpdates: Record<string, unknown> = {}
+) {
+  const approvalLabel =
+    targetStatus === 'active'
+      ? 'approved'
+      : targetStatus === 'pending'
+        ? 'pending'
+        : targetStatus === 'rejected'
+          ? 'rejected'
+          : 'approved';
+  const nowIso = new Date().toISOString();
+
+  if (admin && uid) {
+    try {
+      const { data: existingAuth } = await admin.auth.admin.getUserById(uid);
+      await admin.auth.admin.updateUserById(uid, {
+        ...(targetStatus === 'active' ? { email_confirm: true } : {}),
+        user_metadata: {
+          ...(existingAuth?.user?.user_metadata || {}),
+          approval_status: approvalLabel,
+        },
+      });
+    } catch {
+      // ignore metadata sync error
+    }
+  }
+
+  const richUpdate: Record<string, unknown> = {
+    ...extraProfileUpdates,
+    status: targetStatus,
+    approval_status: approvalLabel,
+    ...(reviewerUsername ? { reviewed_at: nowIso, reviewed_by: reviewerUsername } : {}),
+  };
+
+  const { data: richData, error: richErr } = await writer
+    .from('profiles')
+    .update(richUpdate)
+    .eq('id', uid)
+    .select('*')
+    .maybeSingle();
+
+  if (!richErr && richData) {
+    return richData as Record<string, unknown>;
+  }
+
+  // Fallback for live databases where profiles_status_check or approval_status hasn't been migrated yet
+  const legacyStatus = targetStatus === 'active' ? 'active' : 'inactive';
+  const legacyUpdate: Record<string, unknown> = {
+    ...extraProfileUpdates,
+    status: legacyStatus,
+  };
+  const { data: legacyData, error: legacyErr } = await writer
+    .from('profiles')
+    .update(legacyUpdate)
+    .eq('id', uid)
+    .select('*')
+    .maybeSingle();
+
+  if (legacyErr) throw legacyErr;
+  return (legacyData || null) as Record<string, unknown> | null;
 }
 
 async function hasAnyAdmin(admin: SupabaseClient | null): Promise<{ known: boolean; exists: boolean }> {
@@ -767,7 +743,6 @@ export function attachSupabaseServer(app: Express) {
       'user_work',
       'cghs_rates',
       'bills',
-      'bill_documents',
       'user_drafts',
       'import_history',
       'system_config',
@@ -791,10 +766,6 @@ export function attachSupabaseServer(app: Express) {
         tables[table] = { ok: false, error: err instanceof Error ? err.message : 'Query failed' };
       }
     }
-
-    const storageStatus = serviceRoleValid && adminClient
-      ? await ensureBillDocumentsBucket(adminClient)
-      : { ok: false, public: false, error: 'Service role required to inspect storage buckets.' };
 
     let resolveEmailRpcOk = false;
     let resolveEmailRpcError: string | undefined;
@@ -827,8 +798,8 @@ export function attachSupabaseServer(app: Express) {
       },
       tables,
       storage: {
-        bucket: BILL_DOCS_BUCKET,
-        ...storageStatus,
+        enabled: false,
+        mode: 'text-only-ocr',
       },
       resolveEmailRpc: { ok: resolveEmailRpcOk, ...(resolveEmailRpcError ? { error: resolveEmailRpcError } : {}) },
     });
@@ -885,7 +856,11 @@ export function attachSupabaseServer(app: Express) {
       const metaMobile = normalizeMobileNumber(
         String(userData.user.user_metadata?.mobile || userData.user.phone || '')
       );
-      const profile = mapProfileRow(profileRow as Record<string, unknown>, metaMobile || undefined);
+      const profile = mapProfileRow(
+        profileRow as Record<string, unknown>,
+        metaMobile || undefined,
+        userData.user.user_metadata?.approval_status
+      );
 
       // Verify admin_roles table if available
       if (adminClient && profile.role === 'admin') {
@@ -904,8 +879,14 @@ export function attachSupabaseServer(app: Express) {
       }
 
       if (profile.status !== 'active') {
+        const denialMsg =
+          profile.status === 'pending'
+            ? 'Your account is Pending Administrator Approval.'
+            : profile.status === 'rejected'
+              ? 'Your registration request was rejected by an Administrator.'
+              : 'Account is inactive. Contact Administrator.';
         res.status(403).json({
-          error: 'Account is inactive or awaiting Administrator approval.',
+          error: denialMsg,
         });
         return;
       }
@@ -1151,6 +1132,7 @@ export function attachSupabaseServer(app: Express) {
             username: cleanUsername,
             full_name: cleanName,
             mobile: normalizedMobile,
+            approval_status: 'pending',
           },
         });
         if (createErr || !created.user) {
@@ -1167,6 +1149,7 @@ export function attachSupabaseServer(app: Express) {
               username: cleanUsername,
               full_name: cleanName,
               mobile: normalizedMobile,
+              approval_status: 'pending',
             },
           },
         });
@@ -1192,10 +1175,12 @@ export function attachSupabaseServer(app: Express) {
       await setProfileMobileBestEffort(admin, createdUserId, normalizedMobile);
 
       // Promote to active admin ONLY if INITIAL_ADMIN_EMAIL matches and no admin exists yet
+      let promotedAsInitialAdmin = false;
       if (admin) {
         const adminCheck = await hasAnyAdmin(admin);
         const shouldPromote = adminCheck.known && !adminCheck.exists && Boolean(initialAdminEmail && cleanEmail === initialAdminEmail);
         if (shouldPromote) {
+          promotedAsInitialAdmin = true;
           await admin
             .from('profiles')
             .upsert(
@@ -1210,31 +1195,48 @@ export function attachSupabaseServer(app: Express) {
               },
               { onConflict: 'id' }
             );
+          await setProfileApprovalStatusBestEffort(admin, admin, createdUserId, 'active');
           await setProfileMobileBestEffort(admin, createdUserId, normalizedMobile);
           await syncAdminRoleBestEffort(admin, createdUserId, true);
+        } else {
+          // Ensure every newly self-registered account always starts with Pending Approval status
+          await admin
+            .from('profiles')
+            .upsert(
+              {
+                id: createdUserId,
+                username: cleanUsername,
+                full_name: cleanName,
+                email: cleanEmail,
+                role: 'user',
+                status: 'inactive',
+                registered_via: 'self',
+              },
+              { onConflict: 'id' }
+            );
+          await setProfileApprovalStatusBestEffort(admin, admin, createdUserId, 'pending');
+          await setProfileMobileBestEffort(admin, createdUserId, normalizedMobile);
         }
       }
 
-      // Check whether admin approval is pending
-      let requireApproval = false;
-      if (admin) {
-        const { data: cfg } = await admin
-          .from('system_config')
-          .select('require_registration_approval')
-          .eq('id', 1)
-          .maybeSingle();
-        requireApproval = Boolean(cfg?.require_registration_approval);
+      if (admin && !promotedAsInitialAdmin) {
+        await admin.from('audit_logs').insert({
+          user_id: createdUserId,
+          username: cleanUsername,
+          action: 'USER_REGISTER_PENDING',
+          details: `New registration request submitted by ${cleanUsername} (Pending Admin Approval)`,
+          device: 'Web Browser',
+        });
       }
 
       res.json({
         ok: true,
         needsEmailConfirm,
-        requireApproval,
-        message: requireApproval
-          ? 'Account created. Administrator approval is required before signing in.'
-          : needsEmailConfirm
-            ? 'Account created! Please confirm your email address, then sign in.'
-            : 'Account registered successfully! You can now sign in.',
+        requireApproval: !promotedAsInitialAdmin,
+        approvalStatus: promotedAsInitialAdmin ? 'approved' : 'pending',
+        message: promotedAsInitialAdmin
+          ? 'Initial Administrator account registered! You can now sign in.'
+          : 'Registration submitted! Your account is Pending Administrator Approval. You cannot sign in until an Administrator approves your request.',
       });
     } catch (err) {
       console.error('Supabase register error:', err);
@@ -1387,21 +1389,38 @@ export function attachSupabaseServer(app: Express) {
       );
       const profile = mapProfileRow(
         profileRow as Record<string, unknown>,
-        metaMobile || undefined
+        metaMobile || undefined,
+        authData.user.user_metadata?.approval_status
       );
       if (profile.status !== 'active') {
-        await userClient.from('login_history').insert({
+        const denyReason =
+          profile.status === 'pending'
+            ? 'Account pending Administrator approval'
+            : profile.status === 'rejected'
+              ? 'Registration request rejected'
+              : 'Account deactivated';
+        await (admin || userClient).from('login_history').insert({
           user_id: authData.user.id,
           username: profile.username,
           success: false,
-          reason: 'Account inactive / pending approval',
+          reason: denyReason,
           device: cleanDevice,
         });
+        const denyError =
+          profile.status === 'pending'
+            ? 'Your account is Pending Administrator Approval. You can sign in once an Administrator approves your request.'
+            : profile.status === 'rejected'
+              ? 'Your registration request was rejected by an Administrator. Access denied.'
+              : 'Your account has been deactivated by an Administrator.';
+        const denyCode =
+          profile.status === 'pending'
+            ? 'PENDING_APPROVAL'
+            : profile.status === 'rejected'
+              ? 'ACCOUNT_REJECTED'
+              : 'ACCOUNT_INACTIVE';
         res.status(403).json({
-          error:
-            profile.registeredVia === 'self' && !profile.lastLogin
-              ? 'Your signup is pending Administrator approval.'
-              : 'Your account has been deactivated by an Administrator.',
+          error: denyError,
+          code: denyCode,
         });
         return;
       }
@@ -1444,7 +1463,7 @@ export function attachSupabaseServer(app: Express) {
   });
 
   app.post('/api/supabase/auth/refresh', requireSupabaseConfigured, async (req: Request, res: Response) => {
-    const { url, anonKey } = getSupabaseEnv();
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
     const { refreshToken } = req.body as { refreshToken?: string };
     if (!refreshToken) {
       res.status(400).json({ error: 'Missing refresh token.' });
@@ -1453,10 +1472,40 @@ export function attachSupabaseServer(app: Express) {
     try {
       const anon = createAnonClient(url, anonKey);
       const { data, error } = await anon.auth.refreshSession({ refresh_token: refreshToken });
-      if (error || !data.session) {
+      if (error || !data.session || !data.user) {
         res.status(401).json({ error: 'Session refresh expired. Please sign in again.' });
         return;
       }
+
+      const admin = createAdminClient(url, serviceRoleKey);
+      const userClient = createUserClient(url, anonKey, data.session.access_token);
+      const { data: profRow } = await (admin || userClient)
+        .from('profiles')
+        .select('*')
+        .eq('id', data.user.id)
+        .maybeSingle();
+
+      if (!profRow) {
+        res.status(403).json({ error: 'Account profile not found.' });
+        return;
+      }
+      const profile = mapProfileRow(
+        profRow as Record<string, unknown>,
+        undefined,
+        data.user.user_metadata?.approval_status
+      );
+      if (profile.status !== 'active') {
+        res.status(403).json({
+          error:
+            profile.status === 'pending'
+              ? 'Your account is Pending Administrator Approval.'
+              : profile.status === 'rejected'
+                ? 'Your registration request was rejected by an Administrator.'
+                : 'Account is inactive.',
+        });
+        return;
+      }
+
       res.json({
         accessToken: data.session.access_token,
         refreshToken: data.session.refresh_token,
@@ -2122,12 +2171,11 @@ export function attachSupabaseServer(app: Express) {
         offset += pageSize;
       }
 
-      const [billsRes, cfgRes, draftRes, importRes, docsRes] = await Promise.all([
+      const [billsRes, cfgRes, draftRes, importRes] = await Promise.all([
         client.from('bills').select('*').order('audit_date', { ascending: false }),
         client.from('system_config').select('*').eq('id', 1).maybeSingle(),
         client.from('user_drafts').select('*').eq('user_id', auth.uid).maybeSingle(),
         client.from('import_history').select('*').order('created_at', { ascending: false }).limit(50),
-        client.from('bill_documents').select('*').order('page_order', { ascending: true }),
       ]);
 
       if (billsRes.error) throw billsRes.error;
@@ -2135,45 +2183,6 @@ export function attachSupabaseServer(app: Express) {
 
       const { url, serviceRoleKey } = getSupabaseEnv();
       const adminClient = createAdminClient(url, serviceRoleKey);
-      const storageSigner = adminClient || client;
-
-      const docsByBillId = new Map<string, Array<Record<string, unknown>>>();
-      const docByStoragePath = new Map<string, Record<string, unknown>>();
-      const docById = new Map<string, Record<string, unknown>>();
-
-      if (!docsRes.error && Array.isArray(docsRes.data)) {
-        const signedList = await Promise.all(
-          docsRes.data.map(async (rawDoc: Record<string, unknown>) => {
-            const storagePath = String(rawDoc.storage_path || '');
-            const signedUrl = await createSignedDocUrl(storageSigner, storagePath);
-            return {
-              id: String(rawDoc.id || ''),
-              userId: String(rawDoc.user_id || ''),
-              billId: rawDoc.bill_id ? String(rawDoc.bill_id) : null,
-              draftScope: String(rawDoc.draft_scope || 'draft'),
-              bucketId: String(rawDoc.bucket_id || BILL_DOCS_BUCKET),
-              storagePath,
-              name: String(rawDoc.original_filename || 'document'),
-              type: String(rawDoc.file_type || 'application/octet-stream'),
-              size: Number(rawDoc.file_size) || 0,
-              pageOrder: Number(rawDoc.page_order) || 1,
-              source: String(rawDoc.source || 'desktop'),
-              signedUrl,
-              data: signedUrl,
-              createdAt: String(rawDoc.created_at || ''),
-            };
-          })
-        );
-        for (const d of signedList) {
-          if (d.id) docById.set(d.id, d);
-          if (d.storagePath) docByStoragePath.set(d.storagePath, d);
-          if (d.billId) {
-            const arr = docsByBillId.get(d.billId) || [];
-            arr.push(d);
-            docsByBillId.set(d.billId, arr);
-          }
-        }
-      }
 
       const bills = (billsRes.data || []).map((b: Record<string, unknown>) => {
         const billId = String(b.id);
@@ -2199,7 +2208,7 @@ export function attachSupabaseServer(app: Express) {
           auditedBy: String(b.audited_by || ''),
           createdAt: String(b.created_at || b.audit_date || new Date().toISOString()),
           updatedAt: String(b.updated_at || b.audit_date || new Date().toISOString()),
-          documents: docsByBillId.get(billId) || [],
+          documents: [],
         };
       });
 
@@ -2237,13 +2246,21 @@ export function attachSupabaseServer(app: Express) {
             : Promise.resolve({ data: null }),
         ]);
         const mobileByUid = new Map<string, string>();
+        const approvalByUid = new Map<string, unknown>();
         for (const au of authListRes?.data?.users || []) {
           const mob = normalizeMobileNumber(String(au.user_metadata?.mobile || au.phone || ''));
           if (mob) mobileByUid.set(au.id, mob);
+          if (au.user_metadata?.approval_status !== undefined) {
+            approvalByUid.set(au.id, au.user_metadata.approval_status);
+          }
         }
         if (usersRes.data) {
           users = usersRes.data.map((u: Record<string, unknown>) =>
-            mapProfileRow(u, mobileByUid.get(String(u.id || '')))
+            mapProfileRow(
+              u,
+              mobileByUid.get(String(u.id || '')),
+              approvalByUid.get(String(u.id || ''))
+            )
           );
         }
         if (auditRes.data) {
@@ -2272,7 +2289,7 @@ export function attachSupabaseServer(app: Express) {
             ...(typeof draftRow.draft_data === 'object' && draftRow.draft_data
               ? (draftRow.draft_data as Record<string, unknown>)
               : {}),
-            files: Array.isArray(draftRow.files_data) ? draftRow.files_data : [],
+            files: [],
           }
         : null;
 
@@ -2284,30 +2301,15 @@ export function attachSupabaseServer(app: Express) {
             .eq('id', `active-draft-${auth.uid}`)
             .maybeSingle();
           if (workRow && typeof workRow.content === 'object' && workRow.content) {
-            savedDraft = workRow.content as Record<string, unknown>;
+            savedDraft = { ...(workRow.content as Record<string, unknown>), files: [] };
           }
         } catch {
           // ignore if user_work table has not been migrated yet
         }
       }
 
-      if (savedDraft && Array.isArray(savedDraft.files)) {
-        const hydratedFiles = await Promise.all(
-          (savedDraft.files as Array<Record<string, unknown>>).map(async (f) => {
-            const existingDoc =
-              (typeof f.id === 'string' ? docById.get(f.id) : undefined) ||
-              (typeof f.storagePath === 'string' ? docByStoragePath.get(f.storagePath) : undefined);
-            if (existingDoc) {
-              return existingDoc;
-            }
-            if (typeof f.storagePath === 'string' && f.storagePath) {
-              const signedUrl = await createSignedDocUrl(storageSigner, f.storagePath);
-              return { ...f, signedUrl, data: signedUrl || String(f.data || '') };
-            }
-            return f;
-          })
-        );
-        savedDraft = { ...savedDraft, files: hydratedFiles };
+      if (savedDraft) {
+        savedDraft = { ...savedDraft, files: [] };
       }
 
       res.json({
@@ -2327,215 +2329,25 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
-  // ---------- SUPABASE STORAGE BUCKET DOCUMENT UPLOAD / SIGNED URL / DELETE ----------
-  app.post('/api/supabase/documents/upload', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
-    const auth = req.sbAuth!;
-    const { file, recordId, pageOrder } = req.body as {
-      file?: { name?: string; type?: string; dataUrl?: string; source?: string };
-      recordId?: string;
-      pageOrder?: number;
-    };
-
-    if (!file || !file.dataUrl) {
-      res.status(400).json({ error: 'Document file payload is required.' });
-      return;
-    }
-
-    const validation = parseAndValidateDocDataUrl(file.dataUrl, String(file.type || ''));
-    if (!validation.ok) {
-      res.status(400).json({ error: validation.error });
-      return;
-    }
-
-    const { url, serviceRoleKey } = getSupabaseEnv();
-    const adminClient = createAdminClient(url, serviceRoleKey);
-    const bucketCheck = await ensureBillDocumentsBucket(adminClient);
-    if (!bucketCheck.ok) {
-      res.status(500).json({ error: bucketCheck.error || 'Storage bucket is not available.' });
-      return;
-    }
-
-    const cleanRecordId = String(recordId || 'draft')
-      .trim()
-      .replace(/[^a-zA-Z0-9_-]/g, '') || 'draft';
-
-    let ownerUid = auth.uid;
-    let linkedBillId: string | null = null;
-    let draftScope: 'draft' | 'bill' = 'draft';
-
-    if (cleanRecordId !== 'draft') {
-      const { data: existingBill, error: billErr } = await auth.client
-        .from('bills')
-        .select('id, user_id')
-        .eq('id', cleanRecordId)
-        .maybeSingle();
-      if (billErr) {
-        res.status(500).json({ error: 'Failed to verify target bill ownership.' });
-        return;
-      }
-      if (existingBill) {
-        if (existingBill.user_id !== auth.uid && auth.profile.role !== 'admin') {
-          res.status(403).json({ error: 'Forbidden: you do not own this bill record.' });
-          return;
-        }
-        ownerUid = String(existingBill.user_id);
-        linkedBillId = String(existingBill.id);
-        draftScope = 'bill';
-      }
-    }
-
-    const docId = `doc-${crypto.randomUUID()}`;
-    const safeName = sanitizeDocFilename(String(file.name || 'document'), validation.mimeType);
-    const storagePath = `${ownerUid}/${linkedBillId || 'draft'}/${docId}_${safeName}`;
-
-    // Upload via user's authenticated client first (honoring Storage RLS); fallback to verified admin client only for admin-on-behalf-of-user uploads
-    const storageClient =
-      ownerUid === auth.uid ? auth.client : adminClient || auth.client;
-
-    const { error: uploadErr } = await storageClient.storage
-      .from(BILL_DOCS_BUCKET)
-      .upload(storagePath, validation.buffer, {
-        contentType: validation.mimeType,
-        upsert: false,
-      });
-
-    if (uploadErr) {
-      console.error('Supabase Storage upload error:', uploadErr);
-      res.status(500).json({
-        error: uploadErr.message || 'Failed to upload document to Supabase Storage bucket.',
-      });
-      return;
-    }
-
-    const docRow = {
-      id: docId,
-      user_id: ownerUid,
-      bill_id: linkedBillId,
-      draft_scope: draftScope,
-      bucket_id: BILL_DOCS_BUCKET,
-      storage_path: storagePath,
-      original_filename: String(file.name || safeName).slice(0, 200),
-      file_type: validation.mimeType,
-      file_size: validation.buffer.length,
-      page_order: Math.max(1, Number(pageOrder) || 1),
-      source: String(file.source || 'desktop').slice(0, 32),
-    };
-
-    const { error: dbErr } = await auth.client.from('bill_documents').insert(docRow);
-    if (dbErr) {
-      // Prevent orphaned storage object if DB insert fails
-      await (adminClient || storageClient).storage
-        .from(BILL_DOCS_BUCKET)
-        .remove([storagePath])
-        .catch(() => {});
-      console.error('bill_documents insert error:', dbErr);
-      res.status(500).json({
-        error: dbErr.message || 'Failed to save document metadata in database.',
-      });
-      return;
-    }
-
-    const signedUrl = await createSignedDocUrl(adminClient || storageClient, storagePath);
-
-    res.json({
-      ok: true,
-      document: {
-        id: docId,
-        userId: ownerUid,
-        billId: linkedBillId,
-        draftScope,
-        bucketId: BILL_DOCS_BUCKET,
-        storagePath,
-        name: docRow.original_filename,
-        type: docRow.file_type,
-        size: docRow.file_size,
-        pageOrder: docRow.page_order,
-        source: docRow.source,
-        signedUrl,
-        data: signedUrl,
-      },
+  // ---------- IMAGE STORAGE DISABLED (MEMORY-ONLY OCR; TEXT-ONLY PERSISTENCE) ----------
+  app.post('/api/supabase/documents/upload', requireSupabaseAuth, (_req: AuthedRequest, res: Response) => {
+    res.status(410).json({
+      error:
+        'Image storage upload is disabled. Uploaded documents are processed temporarily in memory for OCR extraction only.',
     });
   });
 
-  app.get('/api/supabase/documents/:docId/url', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
-    const auth = req.sbAuth!;
-    const docId = String(req.params.docId || '').trim();
-    if (!docId) {
-      res.status(400).json({ error: 'Document ID is required.' });
-      return;
-    }
-    try {
-      const { data: doc, error } = await auth.client
-        .from('bill_documents')
-        .select('*')
-        .eq('id', docId)
-        .maybeSingle();
-      if (error) throw error;
-      if (!doc) {
-        res.status(404).json({ error: 'Document not found or access denied.' });
-        return;
-      }
-
-      const { url, serviceRoleKey } = getSupabaseEnv();
-      const adminClient = createAdminClient(url, serviceRoleKey);
-      const signedUrl = await createSignedDocUrl(
-        adminClient || auth.client,
-        String(doc.storage_path || '')
-      );
-      if (!signedUrl) {
-        res.status(500).json({ error: 'Unable to generate signed download URL.' });
-        return;
-      }
-      res.json({ ok: true, signedUrl });
-    } catch (err) {
-      console.error('Signed URL error:', err);
-      res.status(500).json({ error: 'Failed to retrieve document access URL.' });
-    }
+  app.get('/api/supabase/documents/:docId/url', requireSupabaseAuth, (_req: AuthedRequest, res: Response) => {
+    res.status(410).json({
+      error: 'Original document images are not stored on the server.',
+    });
   });
 
-  app.delete('/api/supabase/documents/:docId', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
-    const auth = req.sbAuth!;
-    const docId = String(req.params.docId || '').trim();
-    if (!docId) {
-      res.status(400).json({ error: 'Document ID is required.' });
-      return;
-    }
-    try {
-      const { data: doc, error: findErr } = await auth.client
-        .from('bill_documents')
-        .select('*')
-        .eq('id', docId)
-        .maybeSingle();
-      if (findErr) throw findErr;
-      if (!doc) {
-        res.status(404).json({ error: 'Document not found or access denied.' });
-        return;
-      }
-
-      const { error: delErr } = await auth.client
-        .from('bill_documents')
-        .delete()
-        .eq('id', docId);
-      if (delErr) throw delErr;
-
-      const storagePath = String(doc.storage_path || '');
-      if (storagePath) {
-        const { url, serviceRoleKey } = getSupabaseEnv();
-        const adminClient = createAdminClient(url, serviceRoleKey);
-        await (adminClient || auth.client).storage
-          .from(String(doc.bucket_id || BILL_DOCS_BUCKET))
-          .remove([storagePath])
-          .catch(() => {});
-      }
-
-      res.json({ ok: true });
-    } catch (err) {
-      console.error('Delete document error:', err);
-      res.status(500).json({ error: 'Failed to delete document.' });
-    }
+  app.delete('/api/supabase/documents/:docId', requireSupabaseAuth, (_req: AuthedRequest, res: Response) => {
+    res.json({ ok: true });
   });
 
-  // ---------- USER IN-PROGRESS WORK / DRAFT & UPLOADED FILES SYNC ----------
+  // ---------- USER IN-PROGRESS WORK / DRAFT TEXT-ONLY SYNC ----------
   app.put('/api/supabase/draft', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
     const { draft } = req.body as { draft?: Record<string, unknown> };
@@ -2545,24 +2357,7 @@ export function attachSupabaseServer(app: Express) {
     }
 
     try {
-      const rawFiles = Array.isArray(draft.files) ? (draft.files as Array<Record<string, unknown>>) : [];
-      // Persist lightweight Storage references in DB (strip ephemeral signedUrl & huge base64 when storagePath exists)
-      const compactFiles = rawFiles.map((f, idx) => {
-        if (typeof f.storagePath === 'string' && f.storagePath) {
-          return {
-            id: String(f.id || ''),
-            name: String(f.name || `Page_${idx + 1}`),
-            type: String(f.type || 'application/octet-stream'),
-            size: Number(f.size) || 0,
-            storagePath: f.storagePath,
-            bucketId: String(f.bucketId || BILL_DOCS_BUCKET),
-            pageOrder: idx + 1,
-            source: String(f.source || 'desktop'),
-          };
-        }
-        return f;
-      });
-
+      // Never store uploaded images or file payloads in draft storage; retain text & audit data only
       const draftWithoutFiles = { ...draft };
       delete draftWithoutFiles.files;
       const nowIso = new Date().toISOString();
@@ -2571,7 +2366,7 @@ export function attachSupabaseServer(app: Express) {
         {
           user_id: auth.uid,
           draft_data: draftWithoutFiles,
-          files_data: compactFiles,
+          files_data: [],
           updated_at: nowIso,
         },
         { onConflict: 'user_id' }
@@ -2589,7 +2384,7 @@ export function attachSupabaseServer(app: Express) {
             id: `active-draft-${auth.uid}`,
             user_id: auth.uid,
             title,
-            content: { ...draftWithoutFiles, files: compactFiles },
+            content: { ...draftWithoutFiles, files: [] },
             updated_at: nowIso,
           },
           { onConflict: 'id' }
@@ -2605,7 +2400,7 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
-  // ---------- BILLS CRUD (UID-PRESERVING + STORAGE DOCUMENT LINKING) ----------
+  // ---------- BILLS CRUD (UID-PRESERVING; TEXT & AUDIT DATA ONLY — NO IMAGE STORAGE) ----------
   app.post('/api/supabase/bills', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
     const { bill } = req.body as { bill?: Record<string, unknown> };
@@ -2681,69 +2476,7 @@ export function attachSupabaseServer(app: Express) {
       }
       if (error) throw error;
 
-      // Link uploaded documents to this bill and organize Storage path as <user_id>/<bill_id>/<filename>
-      const rawDocs = Array.isArray(bill.documents)
-        ? (bill.documents as Array<Record<string, unknown>>)
-        : [];
-      const linkedDocuments: Array<Record<string, unknown>> = [];
-
-      for (let i = 0; i < rawDocs.length; i++) {
-        const d = rawDocs[i];
-        const docId = typeof d.id === 'string' ? d.id.trim() : '';
-        if (!docId) continue;
-
-        const { data: existingDoc } = await auth.client
-          .from('bill_documents')
-          .select('*')
-          .eq('id', docId)
-          .maybeSingle();
-
-        if (!existingDoc) continue;
-
-        let finalPath = String(existingDoc.storage_path || '');
-        const targetPrefix = `${ownerUid}/${billId}/`;
-        if (finalPath && !finalPath.startsWith(targetPrefix)) {
-          const fileNamePart = path.posix.basename(finalPath);
-          const nextPath = `${targetPrefix}${fileNamePart}`;
-          const storageActor = ownerUid === auth.uid ? auth.client : adminClient || auth.client;
-          const { error: moveErr } = await storageActor.storage
-            .from(BILL_DOCS_BUCKET)
-            .move(finalPath, nextPath);
-          if (!moveErr) {
-            finalPath = nextPath;
-          }
-        }
-
-        await auth.client
-          .from('bill_documents')
-          .update({
-            bill_id: billId,
-            draft_scope: 'bill',
-            storage_path: finalPath,
-            page_order: i + 1,
-            updated_at: nowIso,
-          })
-          .eq('id', docId);
-
-        const signedUrl = await createSignedDocUrl(adminClient || auth.client, finalPath);
-        linkedDocuments.push({
-          id: docId,
-          userId: ownerUid,
-          billId,
-          draftScope: 'bill',
-          bucketId: String(existingDoc.bucket_id || BILL_DOCS_BUCKET),
-          storagePath: finalPath,
-          name: String(existingDoc.original_filename || d.name || 'document'),
-          type: String(existingDoc.file_type || d.type || 'application/octet-stream'),
-          size: Number(existingDoc.file_size) || 0,
-          pageOrder: i + 1,
-          source: String(existingDoc.source || d.source || 'desktop'),
-          signedUrl,
-          data: signedUrl,
-        });
-      }
-
-      // Also persist saved work snapshot in user_work cleanly keyed by bill id (prevents duplicates)
+      // Persist extracted text & audit snapshot in user_work cleanly keyed by bill id (never store images)
       try {
         const workWriter =
           ownerUid === auth.uid ? auth.client : adminClient || auth.client;
@@ -2752,7 +2485,7 @@ export function attachSupabaseServer(app: Express) {
             id: `bill-${row.id}`,
             user_id: ownerUid,
             title: `${row.bill_ref} · ${row.emp_name}`,
-            content: { ...row, documents: linkedDocuments },
+            content: { ...row, documents: [] },
             updated_at: nowIso,
           },
           { onConflict: 'id' }
@@ -2789,7 +2522,7 @@ export function attachSupabaseServer(app: Express) {
           auditedBy: row.audited_by,
           createdAt: row.created_at || row.audit_date,
           updatedAt: row.updated_at,
-          documents: linkedDocuments,
+          documents: [],
         },
       });
     } catch (err) {
@@ -2806,11 +2539,6 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
     try {
-      const { data: linkedDocs } = await auth.client
-        .from('bill_documents')
-        .select('id, bucket_id, storage_path')
-        .eq('bill_id', billId);
-
       const { data: deletedRows, error } = await auth.client
         .from('bills')
         .delete()
@@ -2820,20 +2548,6 @@ export function attachSupabaseServer(app: Express) {
       if (!deletedRows || deletedRows.length === 0) {
         res.status(404).json({ error: 'Bill not found or access denied.' });
         return;
-      }
-
-      if (Array.isArray(linkedDocs) && linkedDocs.length > 0) {
-        const { url, serviceRoleKey } = getSupabaseEnv();
-        const adminClient = createAdminClient(url, serviceRoleKey);
-        const paths = linkedDocs
-          .map((d) => String(d.storage_path || ''))
-          .filter(Boolean);
-        if (paths.length > 0) {
-          await (adminClient || auth.client).storage
-            .from(BILL_DOCS_BUCKET)
-            .remove(paths)
-            .catch(() => {});
-        }
       }
 
       try {
@@ -2982,7 +2696,7 @@ export function attachSupabaseServer(app: Express) {
       mobile?: string;
       password?: string;
       role?: 'admin' | 'user';
-      status?: 'active' | 'inactive';
+      status?: ProfileApprovalStatus;
     };
 
     const cleanUsername = String(username || '').trim();
@@ -3004,6 +2718,10 @@ export function attachSupabaseServer(app: Express) {
     }
 
     try {
+      const targetStatus: ProfileApprovalStatus =
+        status === 'inactive' || status === 'pending' || status === 'rejected'
+          ? status
+          : 'active';
       const { data: created, error: createErr } = await admin.auth.admin.createUser({
         email: cleanEmail,
         password: rawPassword,
@@ -3012,6 +2730,12 @@ export function attachSupabaseServer(app: Express) {
           username: cleanUsername,
           full_name: cleanName,
           mobile: normalizedMobile,
+          approval_status:
+            targetStatus === 'pending'
+              ? 'pending'
+              : targetStatus === 'rejected'
+                ? 'rejected'
+                : 'approved',
         },
       });
       if (createErr || !created.user) {
@@ -3026,14 +2750,21 @@ export function attachSupabaseServer(app: Express) {
           full_name: cleanName,
           email: cleanEmail,
           role: role === 'admin' ? 'admin' : 'user',
-          status: status === 'inactive' ? 'inactive' : 'active',
+          status: targetStatus === 'active' ? 'active' : 'inactive',
           registered_via: 'admin',
         },
         { onConflict: 'id' }
       );
       if (profErr) throw profErr;
+      await setProfileApprovalStatusBestEffort(
+        admin,
+        admin,
+        created.user.id,
+        targetStatus,
+        req.sbAuth!.profile.username
+      );
       await setProfileMobileBestEffort(admin, created.user.id, normalizedMobile);
-      await syncAdminRoleBestEffort(admin, created.user.id, role === 'admin');
+      await syncAdminRoleBestEffort(admin, created.user.id, role === 'admin' && targetStatus === 'active');
 
       res.json({ ok: true, id: created.user.id });
     } catch (err) {
@@ -3042,11 +2773,124 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
+  app.post('/api/supabase/admin/users/:username/approve', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const targetUsername = String(req.params.username || '').trim();
+    if (!targetUsername) {
+      res.status(400).json({ error: 'Target username is required.' });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const writer = admin || req.sbAuth!.client;
+
+    try {
+      const { data: targetRow, error: findErr } = await writer
+        .from('profiles')
+        .select('*')
+        .ilike('username', targetUsername)
+        .maybeSingle();
+      if (findErr) throw findErr;
+      if (!targetRow) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+
+      const updatedRow = await setProfileApprovalStatusBestEffort(
+        writer,
+        admin,
+        String(targetRow.id),
+        'active',
+        req.sbAuth!.profile.username
+      );
+      if (admin && targetRow.role === 'admin') {
+        await syncAdminRoleBestEffort(admin, String(targetRow.id), true);
+      }
+      await writer.from('audit_logs').insert({
+        user_id: req.sbAuth!.uid,
+        username: req.sbAuth!.profile.username,
+        action: 'USER_APPROVE',
+        details: `Administrator ${req.sbAuth!.profile.username} approved registration for ${String(targetRow.username)}`,
+        device: 'Web Browser',
+      });
+
+      res.json({
+        ok: true,
+        user: mapProfileRow(updatedRow || targetRow, undefined, 'approved'),
+      });
+    } catch (err) {
+      console.error('Admin approve user error:', err);
+      res.status(500).json({ error: 'Failed to approve user account.' });
+    }
+  });
+
+  app.post('/api/supabase/admin/users/:username/reject', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const targetUsername = String(req.params.username || '').trim();
+    if (!targetUsername) {
+      res.status(400).json({ error: 'Target username is required.' });
+      return;
+    }
+    if (targetUsername.toLowerCase() === req.sbAuth!.profile.username.toLowerCase()) {
+      res.status(400).json({ error: 'Cannot reject your own active Administrator account.' });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const writer = admin || req.sbAuth!.client;
+
+    try {
+      const { data: targetRow, error: findErr } = await writer
+        .from('profiles')
+        .select('*')
+        .ilike('username', targetUsername)
+        .maybeSingle();
+      if (findErr) throw findErr;
+      if (!targetRow) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      if (
+        String(targetRow.id) === req.sbAuth!.uid ||
+        String(targetRow.username || '').toLowerCase() === 'admin'
+      ) {
+        res.status(400).json({ error: 'Cannot reject primary system admin or your own active account.' });
+        return;
+      }
+
+      const updatedRow = await setProfileApprovalStatusBestEffort(
+        writer,
+        admin,
+        String(targetRow.id),
+        'rejected',
+        req.sbAuth!.profile.username
+      );
+      if (admin) {
+        await syncAdminRoleBestEffort(admin, String(targetRow.id), false);
+      }
+      await writer.from('audit_logs').insert({
+        user_id: req.sbAuth!.uid,
+        username: req.sbAuth!.profile.username,
+        action: 'USER_REJECT',
+        details: `Administrator ${req.sbAuth!.profile.username} rejected registration for ${String(targetRow.username)}`,
+        device: 'Web Browser',
+      });
+
+      res.json({
+        ok: true,
+        user: mapProfileRow(updatedRow || targetRow, undefined, 'rejected'),
+      });
+    } catch (err) {
+      console.error('Admin reject user error:', err);
+      res.status(500).json({ error: 'Failed to reject user account.' });
+    }
+  });
+
   app.put('/api/supabase/admin/users/:username', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
     const targetUsername = String(req.params.username || '').trim();
     const { role, status, fullName, email, mobile } = req.body as {
       role?: 'admin' | 'user';
-      status?: 'active' | 'inactive';
+      status?: ProfileApprovalStatus;
       fullName?: string;
       email?: string;
       mobile?: string;
@@ -3061,25 +2905,44 @@ export function attachSupabaseServer(app: Express) {
     const writer = admin || req.sbAuth!.client;
 
     try {
-      const updates: Record<string, unknown> = {};
-      if (role === 'admin' || role === 'user') updates.role = role;
-      if (status === 'active' || status === 'inactive') updates.status = status;
-      if (typeof fullName === 'string' && fullName.trim()) updates.full_name = fullName.trim();
-      if (typeof email === 'string' && email.trim()) updates.email = email.trim().toLowerCase();
-
-      const { data: updatedProf, error } = await writer
+      const { data: existingProf, error: findErr } = await writer
         .from('profiles')
-        .update(updates)
-        .eq('username', targetUsername)
-        .select('id, role, status')
+        .select('*')
+        .ilike('username', targetUsername)
         .maybeSingle();
-      if (error) throw error;
-      if (!updatedProf) {
+      if (findErr) throw findErr;
+      if (!existingProf) {
         res.status(404).json({ error: 'User not found.' });
         return;
       }
 
-      if (admin && updatedProf?.id && (role === 'admin' || role === 'user')) {
+      const extraUpdates: Record<string, unknown> = {};
+      if (role === 'admin' || role === 'user') extraUpdates.role = role;
+      if (typeof fullName === 'string' && fullName.trim()) extraUpdates.full_name = fullName.trim();
+      if (typeof email === 'string' && email.trim()) extraUpdates.email = email.trim().toLowerCase();
+
+      let updatedProf: Record<string, unknown> | null = existingProf as Record<string, unknown>;
+      if (status === 'active' || status === 'inactive' || status === 'pending' || status === 'rejected') {
+        updatedProf = await setProfileApprovalStatusBestEffort(
+          writer,
+          admin,
+          String(existingProf.id),
+          status,
+          req.sbAuth!.profile.username,
+          extraUpdates
+        );
+      } else if (Object.keys(extraUpdates).length > 0) {
+        const { data: upd, error: updErr } = await writer
+          .from('profiles')
+          .update(extraUpdates)
+          .eq('id', existingProf.id)
+          .select('*')
+          .maybeSingle();
+        if (updErr) throw updErr;
+        if (upd) updatedProf = upd as Record<string, unknown>;
+      }
+
+      if (admin && updatedProf?.id && (role === 'admin' || role === 'user' || status)) {
         await syncAdminRoleBestEffort(
           admin,
           String(updatedProf.id),
@@ -3158,7 +3021,11 @@ export function attachSupabaseServer(app: Express) {
 
   app.delete('/api/supabase/admin/users/:username', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
     const targetUsername = String(req.params.username || '').trim();
-    if (!targetUsername || targetUsername === req.sbAuth!.profile.username) {
+    if (
+      !targetUsername ||
+      targetUsername.toLowerCase() === req.sbAuth!.profile.username.toLowerCase() ||
+      targetUsername.toLowerCase() === 'admin'
+    ) {
       res.status(400).json({ error: 'Cannot delete this user.' });
       return;
     }
@@ -3175,14 +3042,25 @@ export function attachSupabaseServer(app: Express) {
     try {
       const { data: prof } = await admin
         .from('profiles')
-        .select('id')
-        .eq('username', targetUsername)
+        .select('id, username')
+        .ilike('username', targetUsername)
         .maybeSingle();
 
       if (prof?.id) {
+        if (String(prof.id) === req.sbAuth!.uid) {
+          res.status(400).json({ error: 'Cannot delete your own active Administrator account.' });
+          return;
+        }
         await syncAdminRoleBestEffort(admin, String(prof.id), false);
         await admin.from('profiles').delete().eq('id', String(prof.id));
         await admin.auth.admin.deleteUser(String(prof.id));
+        await admin.from('audit_logs').insert({
+          user_id: req.sbAuth!.uid,
+          username: req.sbAuth!.profile.username,
+          action: 'USER_DELETE',
+          details: `Administrator ${req.sbAuth!.profile.username} deleted user ${String(prof.username || targetUsername)}`,
+          device: 'Web Browser',
+        });
       }
       res.json({ ok: true });
     } catch (err) {

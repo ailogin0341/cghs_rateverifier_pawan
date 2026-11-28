@@ -1,5 +1,17 @@
 import React, { useState } from 'react';
-import { Calculator, Database, FileSpreadsheet, FileText, IndianRupee, MinusCircle, Plus } from 'lucide-react';
+import {
+  Calculator,
+  Check,
+  Clock,
+  Database,
+  FileSpreadsheet,
+  FileText,
+  IndianRupee,
+  MinusCircle,
+  Plus,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import { AppPage, BillRecord, SystemConfig, User } from '../types/cghs';
 import { computeWard, inr } from '../utils/calculations';
 
@@ -8,6 +20,9 @@ interface DashboardPageProps {
   bills: BillRecord[];
   masterCount: number;
   config: SystemConfig;
+  users?: User[];
+  onApproveUser?: (username: string) => Promise<boolean>;
+  onRejectUser?: (username: string) => Promise<boolean>;
   onNavigate: (page: AppPage) => void;
   onLoadBillForEdit: (billId: string) => void;
   onLogAudit: (action: string, details: string) => void;
@@ -18,6 +33,9 @@ export function DashboardPage({
   bills,
   masterCount,
   config,
+  users = [],
+  onApproveUser,
+  onRejectUser,
   onNavigate,
   onLoadBillForEdit,
   onLogAudit,
@@ -27,6 +45,29 @@ export function DashboardPage({
   const [tier, setTier] = useState('TIER II');
   const [facility, setFacility] = useState('NABH');
   const [wardOverride, setWardOverride] = useState('');
+  const [processingUsername, setProcessingUsername] = useState<string | null>(null);
+
+  const pendingUsers =
+    currentUser.role === 'admin'
+      ? users
+          .filter((u) => u.status === 'pending')
+          .slice()
+          .sort(
+            (a, b) =>
+              new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          )
+      : [];
+
+  const handleReviewUser = async (username: string, decision: 'approve' | 'reject') => {
+    const handler = decision === 'approve' ? onApproveUser : onRejectUser;
+    if (!handler || processingUsername) return;
+    setProcessingUsername(username);
+    try {
+      await handler(username);
+    } finally {
+      setProcessingUsername(null);
+    }
+  };
 
   const autoWard = computeWard(basicPay, config);
   const activeWardDisplay = wardOverride
@@ -62,6 +103,97 @@ export function DashboardPage({
 
   return (
     <div className="space-y-6">
+      {/* Admin Pending Registration Requests */}
+      {currentUser.role === 'admin' && (
+        <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-2.5">
+              <UserCheck className="w-4 h-4 text-amber-700" />
+              <h3 className="font-display font-bold text-slate-900 text-base">
+                Pending User Registration Requests
+              </h3>
+              <span className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded tabular-nums">
+                {pendingUsers.length} Pending
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('userMgmt')}
+              className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
+            >
+              Manage All Users
+            </button>
+          </div>
+
+          {pendingUsers.length === 0 ? (
+            <div className="px-5 py-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+              <Clock className="w-4 h-4 text-slate-400" />
+              <span>No pending user registration requests right now.</span>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 text-slate-600 text-xs font-semibold border-b border-slate-200">
+                  <tr>
+                    <th className="px-4 py-3 text-left">Applicant</th>
+                    <th className="px-4 py-3 text-left">Username</th>
+                    <th className="px-4 py-3 text-left">Email & Mobile</th>
+                    <th className="px-4 py-3 text-left">Requested On</th>
+                    <th className="px-4 py-3 text-left">Status</th>
+                    <th className="px-4 py-3 text-right">Decision</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {pendingUsers.map((u) => {
+                    const isBusy = processingUsername === u.username;
+                    return (
+                      <tr key={u.username} className="hover:bg-slate-50">
+                        <td className="px-4 py-3 font-medium text-slate-900">{u.fullName}</td>
+                        <td className="px-4 py-3 font-mono text-xs text-slate-800">{u.username}</td>
+                        <td className="px-4 py-3 text-xs text-slate-600">
+                          <div>{u.email || '—'}</div>
+                          {u.mobile && (
+                            <div className="font-mono text-[11px] text-slate-500">{u.mobile}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-xs tabular-nums text-slate-500">
+                          {u.createdAt ? new Date(u.createdAt).toLocaleString('en-IN') : '—'}
+                        </td>
+                        <td className="px-4 py-3 text-xs font-semibold text-amber-700">
+                          Pending Approval
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={Boolean(processingUsername)}
+                              onClick={() => void handleReviewUser(u.username, 'approve')}
+                              className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg inline-flex items-center gap-1"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>{isBusy ? 'Processing...' : 'Approve'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(processingUsername)}
+                              onClick={() => void handleReviewUser(u.username, 'reject')}
+                              className="px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Reject</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Quick Ward Entitlement Calculator */}
       <section className="bg-white rounded-xl border border-slate-200 p-5">
         <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">

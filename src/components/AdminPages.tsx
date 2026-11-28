@@ -296,7 +296,7 @@ export function AdminSettingsPage({
             onChange={(e) => setRequireApproval(e.target.checked)}
             className="rounded border-slate-300"
           />
-          <span>Require Admin approval before newly registered users can sign in</span>
+          <span>Enforce Admin approval before newly registered users can sign in</span>
         </label>
         <button
           type="button"
@@ -379,6 +379,8 @@ interface UserManagementPageProps {
   users: User[];
   currentUser: User;
   onUpdateUsers: (next: User[], auditAction: string, auditDetails: string, toastMsg: string) => void;
+  onApproveUser?: (username: string) => Promise<boolean>;
+  onRejectUser?: (username: string) => Promise<boolean>;
   onCreateSupabaseUser?: (payload: {
     username: string;
     fullName: string;
@@ -399,10 +401,14 @@ export function UserManagementPage({
   users,
   currentUser,
   onUpdateUsers,
+  onApproveUser,
+  onRejectUser,
   onCreateSupabaseUser,
   onResetSupabasePassword,
   onToast,
 }: UserManagementPageProps) {
+  const [statusFilter, setStatusFilter] = useState<'all' | UserStatus>('all');
+  const [reviewingUser, setReviewingUser] = useState<string | null>(null);
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editIdx, setEditIdx] = useState(-1);
   const [username, setUsername] = useState('');
@@ -416,6 +422,26 @@ export function UserManagementPage({
 
   const [resetIdx, setResetIdx] = useState<number | null>(null);
   const [resetPwd, setResetPwd] = useState('');
+
+  const pendingCount = users.filter((u) => u.status === 'pending').length;
+  const rejectedCount = users.filter((u) => u.status === 'rejected').length;
+  const activeCount = users.filter((u) => u.status === 'active').length;
+  const inactiveCount = users.filter((u) => u.status === 'inactive').length;
+
+  const filteredUsers = users
+    .map((u, originalIndex) => ({ user: u, originalIndex }))
+    .filter(({ user }) => (statusFilter === 'all' ? true : user.status === statusFilter));
+
+  const handleReviewDecision = async (targetUsername: string, decision: 'approve' | 'reject') => {
+    const fn = decision === 'approve' ? onApproveUser : onRejectUser;
+    if (!fn || reviewingUser) return;
+    setReviewingUser(targetUsername);
+    try {
+      await fn(targetUsername);
+    } finally {
+      setReviewingUser(null);
+    }
+  };
 
   const openAdd = () => {
     setEditIdx(-1);
@@ -584,26 +610,53 @@ export function UserManagementPage({
 
   return (
     <div className="space-y-4">
-      <div className="bg-white rounded-xl border border-slate-200 p-5 flex items-center justify-between flex-wrap gap-3">
-        <div>
-          <h3 className="font-display font-bold text-slate-900 flex items-center gap-2 text-base">
-            <Users className="w-5 h-5 text-blue-700" />
-            <span>System & Registered Users</span>
-          </h3>
-          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-            Total: {users.length} · Self-Registered:{' '}
-            {users.filter((u) => u.registeredVia === 'self').length} · Inactive/Pending:{' '}
-            {users.filter((u) => u.status === 'inactive').length}
-          </p>
+      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+        <div className="flex items-center justify-between flex-wrap gap-3">
+          <div>
+            <h3 className="font-display font-bold text-slate-900 flex items-center gap-2 text-base">
+              <Users className="w-5 h-5 text-blue-700" />
+              <span>System &amp; Registered Users</span>
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+              Total: {users.length} · Pending Approval: {pendingCount} · Active: {activeCount} · Rejected: {rejectedCount}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={openAdd}
+            className="bg-blue-700 hover:bg-blue-800 text-white px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add User</span>
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={openAdd}
-          className="bg-blue-700 hover:bg-blue-800 text-white px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add User</span>
-        </button>
+
+        <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-slate-100">
+          {(
+            [
+              { key: 'all', label: `All (${users.length})` },
+              { key: 'pending', label: `Pending Approval (${pendingCount})` },
+              { key: 'active', label: `Active (${activeCount})` },
+              { key: 'rejected', label: `Rejected (${rejectedCount})` },
+              { key: 'inactive', label: `Inactive (${inactiveCount})` },
+            ] as Array<{ key: 'all' | UserStatus; label: string }>
+          ).map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setStatusFilter(tab.key)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                statusFilter === tab.key
+                  ? 'bg-blue-700 text-white'
+                  : tab.key === 'pending' && pendingCount > 0
+                    ? 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
@@ -623,138 +676,181 @@ export function UserManagementPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {users.map((u, idx) => {
-                const isLocked = Boolean(u.lockedUntil && new Date(u.lockedUntil) > new Date());
-                return (
-                  <tr key={u.username} className="hover:bg-slate-50">
-                    <td className="px-4 py-3 font-mono text-slate-900">{u.username}</td>
-                    <td className="px-4 py-3 font-medium text-slate-900">{u.fullName}</td>
-                    <td className="px-4 py-3 text-xs text-slate-600">{u.email || '—'}</td>
-                    <td className="px-4 py-3 text-xs font-mono text-slate-600">{u.mobile || '—'}</td>
-                    <td className="px-4 py-3 text-xs font-medium text-slate-700 capitalize">
-                      {u.role}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      <div className="font-medium text-slate-700">
-                        {u.registeredVia === 'self' ? 'Self-Registered' : 'Admin Created'}
-                      </div>
-                      <div className="text-[11px] text-slate-400 tabular-nums">
-                        {u.createdAt ? new Date(u.createdAt).toLocaleDateString('en-IN') : '—'}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      <span
-                        className={`font-semibold ${
-                          u.status === 'active' ? 'text-emerald-700' : 'text-red-700'
-                        }`}
-                      >
-                        {u.status === 'active'
-                          ? 'Active'
-                          : u.registeredVia === 'self' && !u.lastLogin
-                            ? 'Pending / Inactive'
-                            : 'Inactive'}
-                      </span>
-                      {u.mustChangePassword && (
-                        <span className="text-amber-700 ml-2">· Must Change Password</span>
-                      )}
-                      {isLocked && <span className="text-red-700 ml-2">· Locked</span>}
-                    </td>
-                    <td className="px-4 py-3 text-xs tabular-nums text-slate-500">
-                      {u.lastLogin ? new Date(u.lastLogin).toLocaleString('en-IN') : 'Never'}
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openEdit(idx)}
-                          title="Edit"
-                          className="p-1.5 text-blue-700 hover:bg-blue-50 rounded"
-                        >
-                          <Edit2 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setResetIdx(idx);
-                            setResetPwd('');
-                          }}
-                          title="Reset Password"
-                          className="p-1.5 text-amber-700 hover:bg-amber-50 rounded"
-                        >
-                          <KeyRound className="w-4 h-4" />
-                        </button>
-                        {isLocked && (
+              {filteredUsers.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="px-4 py-8 text-center text-xs text-slate-500">
+                    No user accounts match the selected filter.
+                  </td>
+                </tr>
+              ) : (
+                filteredUsers.map(({ user: u, originalIndex: idx }) => {
+                  const isLocked = Boolean(u.lockedUntil && new Date(u.lockedUntil) > new Date());
+                  const isReviewing = reviewingUser === u.username;
+                  const statusLabel =
+                    u.status === 'active'
+                      ? 'Active'
+                      : u.status === 'pending'
+                        ? 'Pending Approval'
+                        : u.status === 'rejected'
+                          ? 'Rejected'
+                          : 'Inactive';
+                  const statusColor =
+                    u.status === 'active'
+                      ? 'text-emerald-700'
+                      : u.status === 'pending'
+                        ? 'text-amber-700'
+                        : 'text-red-700';
+
+                  return (
+                    <tr key={u.username} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-mono text-slate-900">{u.username}</td>
+                      <td className="px-4 py-3 font-medium text-slate-900">{u.fullName}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600">{u.email || '—'}</td>
+                      <td className="px-4 py-3 text-xs font-mono text-slate-600">{u.mobile || '—'}</td>
+                      <td className="px-4 py-3 text-xs font-medium text-slate-700 capitalize">
+                        {u.role}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        <div className="font-medium text-slate-700">
+                          {u.registeredVia === 'self' ? 'Self-Registered' : 'Admin Created'}
+                        </div>
+                        <div className="text-[11px] text-slate-400 tabular-nums">
+                          {u.createdAt ? new Date(u.createdAt).toLocaleDateString('en-IN') : '—'}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <span className={`font-semibold ${statusColor}`}>{statusLabel}</span>
+                        {u.mustChangePassword && (
+                          <span className="text-amber-700 ml-2">· Must Change Password</span>
+                        )}
+                        {isLocked && <span className="text-red-700 ml-2">· Locked</span>}
+                      </td>
+                      <td className="px-4 py-3 text-xs tabular-nums text-slate-500">
+                        {u.lastLogin ? new Date(u.lastLogin).toLocaleString('en-IN') : 'Never'}
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {u.username !== currentUser.username && u.status === 'pending' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={Boolean(reviewingUser)}
+                                onClick={() => void handleReviewDecision(u.username, 'approve')}
+                                className="px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md inline-flex items-center gap-1"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>{isReviewing ? '...' : 'Approve'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(reviewingUser)}
+                                onClick={() => void handleReviewDecision(u.username, 'reject')}
+                                className="px-2.5 py-1 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md inline-flex items-center gap-1"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>Reject</span>
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openEdit(idx)}
+                            title="Edit"
+                            className="p-1.5 text-blue-700 hover:bg-blue-50 rounded"
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
-                              const next = users.map((usr, i) =>
-                                i === idx ? { ...usr, failedAttempts: 0, lockedUntil: null } : usr
-                              );
-                              onUpdateUsers(
-                                next,
-                                'USER_UNLOCK',
-                                `Unlocked user ${u.username}`,
-                                `${u.username} unlocked.`
-                              );
+                              setResetIdx(idx);
+                              setResetPwd('');
                             }}
-                            title="Unlock user"
-                            className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded"
+                            title="Reset Password"
+                            className="p-1.5 text-amber-700 hover:bg-amber-50 rounded"
                           >
-                            <Unlock className="w-4 h-4" />
+                            <KeyRound className="w-4 h-4" />
                           </button>
-                        )}
-                        {u.username !== currentUser.username ? (
-                          <>
+                          {isLocked && (
                             <button
                               type="button"
                               onClick={() => {
-                                const nextStatus: UserStatus =
-                                  u.status === 'active' ? 'inactive' : 'active';
                                 const next = users.map((usr, i) =>
-                                  i === idx ? { ...usr, status: nextStatus } : usr
+                                  i === idx ? { ...usr, failedAttempts: 0, lockedUntil: null } : usr
                                 );
                                 onUpdateUsers(
                                   next,
-                                  'USER_STATUS',
-                                  `Changed ${u.username} to ${nextStatus}`,
-                                  `User ${nextStatus}.`
+                                  'USER_UNLOCK',
+                                  `Unlocked user ${u.username}`,
+                                  `${u.username} unlocked.`
                                 );
                               }}
-                              title={u.status === 'active' ? 'Deactivate' : 'Activate'}
-                              className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
+                              title="Unlock user"
+                              className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded"
                             >
-                              {u.status === 'active' ? (
-                                <Ban className="w-4 h-4" />
-                              ) : (
-                                <Check className="w-4 h-4" />
-                              )}
+                              <Unlock className="w-4 h-4" />
                             </button>
-                            {u.username !== 'admin' && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onUpdateUsers(
-                                    users.filter((_, i) => i !== idx),
-                                    'USER_DELETE',
-                                    `Deleted user ${u.username}`,
-                                    `User ${u.username} deleted.`
-                                  );
-                                }}
-                                title="Delete"
-                                className="p-1.5 text-red-600 hover:bg-red-50 rounded"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            )}
-                          </>
-                        ) : (
-                          <span className="text-xs text-slate-400 pl-1">(You)</span>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                          )}
+                          {u.username !== currentUser.username ? (
+                            <>
+                              {u.status !== 'pending' && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(reviewingUser)}
+                                  onClick={() => {
+                                    if (u.status !== 'active' && onApproveUser) {
+                                      void handleReviewDecision(u.username, 'approve');
+                                      return;
+                                    }
+                                    const nextStatus: UserStatus =
+                                      u.status === 'active' ? 'inactive' : 'active';
+                                    const next = users.map((usr, i) =>
+                                      i === idx ? { ...usr, status: nextStatus } : usr
+                                    );
+                                    onUpdateUsers(
+                                      next,
+                                      'USER_STATUS',
+                                      `Changed ${u.username} to ${nextStatus}`,
+                                      `User ${nextStatus}.`
+                                    );
+                                  }}
+                                  title={u.status === 'active' ? 'Deactivate' : 'Approve / Activate'}
+                                  className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
+                                >
+                                  {u.status === 'active' ? (
+                                    <Ban className="w-4 h-4" />
+                                  ) : (
+                                    <Check className="w-4 h-4 text-emerald-700" />
+                                  )}
+                                </button>
+                              )}
+                              {u.username !== 'admin' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onUpdateUsers(
+                                      users.filter((_, i) => i !== idx),
+                                      'USER_DELETE',
+                                      `Deleted user ${u.username}`,
+                                      `User ${u.username} deleted.`
+                                    );
+                                  }}
+                                  title="Delete"
+                                  className="p-1.5 text-red-600 hover:bg-red-50 rounded"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-xs text-slate-400 pl-1">(You)</span>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
             </tbody>
           </table>
         </div>
@@ -859,7 +955,9 @@ export function UserManagementPage({
                     onChange={(e) => setStatus(e.target.value as UserStatus)}
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   >
-                    <option value="active">Active</option>
+                    <option value="active">Active (Approved)</option>
+                    <option value="pending">Pending Approval</option>
+                    <option value="rejected">Rejected</option>
                     <option value="inactive">Inactive</option>
                   </select>
                 </div>

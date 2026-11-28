@@ -7,6 +7,7 @@ import {
   Lock,
   LogIn,
   Shield,
+  Smartphone,
   User as UserIcon,
   UserPlus,
 } from 'lucide-react';
@@ -113,10 +114,19 @@ export function LoginScreen({
           </div>
 
           <div className="mt-10 pt-6 border-t border-white/15 text-xs text-slate-300 flex items-center justify-between gap-4 flex-wrap">
-            <span>CISF Medical Cell</span>
-            <span className="text-slate-200 font-medium">
-              Developed by ASI/Min Pawan Kr. Choubey
-            </span>
+            <span>CISF Unit ASG Nagpur</span>
+            <div className="flex flex-col sm:items-end gap-1">
+              <span className="text-slate-200 font-medium">
+                Developed by{' '}
+                <span className="italic font-bold text-red-500">
+                  ASI/Min Pawan Kr. Choubey
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-slate-200 font-medium">
+                <Smartphone className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+                <span>+91 7021257563</span>
+              </span>
+            </div>
           </div>
         </div>
 

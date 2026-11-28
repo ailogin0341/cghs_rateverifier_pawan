@@ -53,7 +53,6 @@ import {
   SystemConfig,
   ToastMessage,
   ToastType,
-  UploadedBillFile,
   User,
 } from './types/cghs';
 import { getDeviceId, hashPassword, verifyPassword } from './utils/crypto';
@@ -254,9 +253,11 @@ export default function App() {
         email: string;
         mobile?: string;
         role: 'admin' | 'user';
-        status: 'active' | 'inactive';
+        status: 'active' | 'inactive' | 'pending' | 'rejected';
         mustChangePassword?: boolean;
         registeredVia: 'self' | 'admin';
+        reviewedAt?: string | null;
+        reviewedBy?: string | null;
         lastLogin: string | null;
         createdAt: string;
       };
@@ -265,14 +266,17 @@ export default function App() {
       config?: Partial<SystemConfig> | null;
       importHistory?: ImportHistoryEntry[];
       users?: Array<{
+        id?: string;
         username: string;
         fullName: string;
         email: string;
         mobile?: string;
         role: 'admin' | 'user';
-        status: 'active' | 'inactive';
+        status: 'active' | 'inactive' | 'pending' | 'rejected';
         mustChangePassword?: boolean;
         registeredVia: 'self' | 'admin';
+        reviewedAt?: string | null;
+        reviewedBy?: string | null;
         lastLogin: string | null;
         createdAt: string;
       }>;
@@ -281,7 +285,7 @@ export default function App() {
       savedDraft?: Partial<AuditDraft> | null;
     };
 
-    if (!boot.profile) return null;
+    if (!boot.profile || boot.profile.status !== 'active') return null;
 
     setPersisted((prev) => ({
       ...prev,
@@ -302,7 +306,9 @@ export default function App() {
       loginHistory: Array.isArray(boot.loginHistory) ? boot.loginHistory : [],
     }));
 
-    const nextDraft = boot.savedDraft ? { ...INITIAL_DRAFT, ...boot.savedDraft } : INITIAL_DRAFT;
+    const nextDraft: AuditDraft = boot.savedDraft
+      ? { ...INITIAL_DRAFT, ...boot.savedDraft, files: [] }
+      : INITIAL_DRAFT;
     lastSyncedDraftJsonRef.current = JSON.stringify(nextDraft);
     setDraft(nextDraft);
     if (boot.savedDraft) {
@@ -544,11 +550,13 @@ export default function App() {
       draftSavingInFlightRef.current = true;
       setDraftSaveStatus('saving');
 
+      const textOnlyDraft: AuditDraft = { ...draftPayload, files: [] };
+
       const attemptSave = async (): Promise<boolean> => {
         try {
           const resp = await sbFetch('/api/supabase/draft', {
             method: 'PUT',
-            body: JSON.stringify({ draft: draftPayload }),
+            body: JSON.stringify({ draft: textOnlyDraft }),
           });
           return resp.ok;
         } catch {
@@ -563,7 +571,7 @@ export default function App() {
           ok = await attemptSave();
         }
         if (ok) {
-          lastSyncedDraftJsonRef.current = JSON.stringify(draftPayload);
+          lastSyncedDraftJsonRef.current = JSON.stringify(textOnlyDraft);
         }
         setDraftSaveStatus(ok ? 'saved' : 'error');
         return ok;
@@ -585,92 +593,18 @@ export default function App() {
     return ok;
   }, [supabaseEnabled, currentUser, draft, persistDraftWithRetry, addToast]);
 
-  const handleUploadDocument = useCallback(
-    async (
-      file: UploadedBillFile,
-      recordId = 'draft',
-      pageOrder = 1
-    ): Promise<UploadedBillFile> => {
-      if (!supabaseEnabled || !sbAccessTokenRef.current) {
-        return file;
-      }
-      const resp = await sbFetch('/api/supabase/documents/upload', {
-        method: 'POST',
-        body: JSON.stringify({
-          file: {
-            name: file.name,
-            type: file.type,
-            dataUrl: file.data,
-            source: file.source || 'desktop',
-          },
-          recordId,
-          pageOrder,
-        }),
-      });
-      const body = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        document?: UploadedBillFile;
-        error?: string;
-      };
-      if (!resp.ok || !body.document) {
-        throw new Error(body.error || 'Document upload failed.');
-      }
-      return body.document;
-    },
-    [supabaseEnabled, sbFetch]
-  );
-
-  const handleDeleteDocument = useCallback(
-    async (docId: string): Promise<void> => {
-      if (!supabaseEnabled || !sbAccessTokenRef.current || !docId) return;
-      const resp = await sbFetch(`/api/supabase/documents/${encodeURIComponent(docId)}`, {
-        method: 'DELETE',
-      });
-      if (!resp.ok) {
-        const body = (await resp.json().catch(() => ({}))) as { error?: string };
-        addToast(body.error || 'Failed to delete document from storage.', 'error');
-      }
-    },
-    [supabaseEnabled, sbFetch, addToast]
-  );
-
-  const handleRefreshDocumentUrl = useCallback(
-    async (docId: string): Promise<string | null> => {
-      if (!supabaseEnabled || !sbAccessTokenRef.current || !docId) return null;
-      try {
-        const resp = await sbFetch(`/api/supabase/documents/${encodeURIComponent(docId)}/url`);
-        const body = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          signedUrl?: string;
-        };
-        if (resp.ok && body.signedUrl) {
-          setDraft((prev) => ({
-            ...prev,
-            files: prev.files.map((f) =>
-              f.id === docId ? { ...f, signedUrl: body.signedUrl, data: body.signedUrl! } : f
-            ),
-          }));
-          return body.signedUrl;
-        }
-      } catch {
-        // ignore refresh failure
-      }
-      return null;
-    },
-    [supabaseEnabled, sbFetch]
-  );
-
-  // Auto-save active work draft & uploaded bill documents to Supabase across sessions
+  // Auto-save active work draft text & audit data to Supabase across sessions (never images)
   useEffect(() => {
     if (!supabaseEnabled || !currentUser || !draftHydratedRef.current || !sbAccessTokenRef.current) {
       return;
     }
-    const serialized = JSON.stringify(draft);
+    const textOnlyDraft: AuditDraft = { ...draft, files: [] };
+    const serialized = JSON.stringify(textOnlyDraft);
     if (serialized === lastSyncedDraftJsonRef.current) {
       return;
     }
     const timer = window.setTimeout(() => {
-      void persistDraftWithRetry(draft);
+      void persistDraftWithRetry(textOnlyDraft);
     }, 1200);
     return () => window.clearTimeout(timer);
   }, [draft, supabaseEnabled, currentUser, persistDraftWithRetry]);
@@ -749,7 +683,7 @@ export default function App() {
             email: string;
             mobile?: string;
             role: 'admin' | 'user';
-            status: 'active' | 'inactive';
+            status: 'active' | 'inactive' | 'pending' | 'rejected';
             registeredVia: 'self' | 'admin';
             lastLogin: string | null;
             createdAt: string;
@@ -758,6 +692,17 @@ export default function App() {
         };
         if (!resp.ok || !data.accessToken || !data.user) {
           return { ok: false, error: data.error || 'Invalid email/username or password.' };
+        }
+        if (data.user.status !== 'active') {
+          return {
+            ok: false,
+            error:
+              data.user.status === 'pending'
+                ? 'Your account is Pending Administrator Approval. You cannot sign in until approved.'
+                : data.user.status === 'rejected'
+                  ? 'Your registration request was rejected by an Administrator. Access denied.'
+                  : 'Your account has been deactivated by an Administrator.',
+          };
         }
 
         sbAccessTokenRef.current = data.accessToken;
@@ -812,13 +757,21 @@ export default function App() {
     }
 
     if (user.status !== 'active') {
-      appendLoginHistory(username, false, 'Account inactive');
-      const isPendingApproval = user.registeredVia === 'self' && !user.lastLogin;
+      const reasonLabel =
+        user.status === 'pending'
+          ? 'Pending Administrator approval'
+          : user.status === 'rejected'
+            ? 'Registration rejected'
+            : 'Account inactive';
+      appendLoginHistory(username, false, reasonLabel);
       return {
         ok: false,
-        error: isPendingApproval
-          ? 'Your registration is pending Administrator activation. Contact admin.'
-          : 'Account is deactivated. Contact administrator.',
+        error:
+          user.status === 'pending'
+            ? 'Your account is Pending Administrator Approval. You cannot sign in until an Administrator approves your request.'
+            : user.status === 'rejected'
+              ? 'Your registration request was rejected by an Administrator. Access denied.'
+              : 'Account is deactivated. Contact administrator.',
       };
     }
 
@@ -1175,7 +1128,11 @@ export default function App() {
         if (!resp.ok) {
           return { ok: false, error: data.error || 'Registration failed.' };
         }
-        addToast(data.message || 'Account registered! You can now sign in.', 'success');
+        addToast(
+          data.message ||
+            'Registration submitted! Your account is Pending Administrator Approval.',
+          'success'
+        );
         return { ok: true };
       } catch {
         return { ok: false, error: 'Network error while creating account.' };
@@ -1197,7 +1154,6 @@ export default function App() {
       return { ok: false, error: 'An account with this email already exists.' };
     }
 
-    const requireApproval = Boolean(persisted.config.requireRegistrationApproval);
     const passwordHash = await hashPassword(payload.password);
     const newUser: User = {
       username: trimmedUser,
@@ -1206,7 +1162,7 @@ export default function App() {
       email: trimmedEmail,
       mobile: trimmedMobile,
       role: 'user',
-      status: requireApproval ? 'inactive' : 'active',
+      status: 'pending',
       mustChangePassword: false,
       failedAttempts: 0,
       lockedUntil: null,
@@ -1222,14 +1178,12 @@ export default function App() {
     });
 
     appendAudit(
-      'USER_REGISTER',
-      `New user ${trimmedUser} registered (${requireApproval ? 'pending approval' : 'active'})`,
+      'USER_REGISTER_PENDING',
+      `New user ${trimmedUser} registered (Pending Approval)`,
       trimmedUser
     );
     addToast(
-      requireApproval
-        ? 'Registration submitted. Administrator approval is required before sign-in.'
-        : 'Account registered successfully! You can now sign in.',
+      'Registration submitted! Your account is Pending Administrator Approval before sign-in.',
       'success'
     );
     return { ok: true };
@@ -1298,6 +1252,84 @@ export default function App() {
     setSidebarOpen(false);
   };
 
+  const handleReviewUserApproval = async (
+    targetUsername: string,
+    decision: 'approve' | 'reject'
+  ): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      addToast('Administrator privileges required.', 'error');
+      return false;
+    }
+    const nextStatus: 'active' | 'rejected' = decision === 'approve' ? 'active' : 'rejected';
+    if (supabaseEnabled) {
+      try {
+        const resp = await sbFetch(
+          `/api/supabase/admin/users/${encodeURIComponent(targetUsername)}/${decision}`,
+          { method: 'POST' }
+        );
+        const data = (await resp.json()) as { error?: string; user?: Partial<User> };
+        if (!resp.ok) {
+          addToast(data.error || `Failed to ${decision} user ${targetUsername}.`, 'error');
+          return false;
+        }
+        setPersisted((prev) => ({
+          ...prev,
+          users: prev.users.map((u) =>
+            u.username.toLowerCase() === targetUsername.toLowerCase()
+              ? {
+                  ...u,
+                  status: nextStatus,
+                  reviewedAt: data.user?.reviewedAt ?? new Date().toISOString(),
+                  reviewedBy: data.user?.reviewedBy ?? currentUser.username,
+                }
+              : u
+          ),
+        }));
+        addToast(
+          decision === 'approve'
+            ? `User ${targetUsername} approved. They can now sign in.`
+            : `Registration request for ${targetUsername} rejected.`,
+          decision === 'approve' ? 'success' : 'info'
+        );
+        return true;
+      } catch {
+        addToast(`Unable to ${decision} user ${targetUsername}. Check connection.`, 'error');
+        return false;
+      }
+    }
+
+    setPersisted((prev) => {
+      const nextUsers = prev.users.map((u) =>
+        u.username.toLowerCase() === targetUsername.toLowerCase()
+          ? {
+              ...u,
+              status: nextStatus,
+              reviewedAt: new Date().toISOString(),
+              reviewedBy: currentUser.username,
+            }
+          : u
+      );
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+    appendAudit(
+      decision === 'approve' ? 'USER_APPROVE' : 'USER_REJECT',
+      `Administrator ${currentUser.username} ${decision}d ${targetUsername}`
+    );
+    addToast(
+      decision === 'approve'
+        ? `User ${targetUsername} approved. They can now sign in.`
+        : `Registration request for ${targetUsername} rejected.`,
+      decision === 'approve' ? 'success' : 'info'
+    );
+    return true;
+  };
+
+  const handleApproveUser = (targetUsername: string) =>
+    handleReviewUserApproval(targetUsername, 'approve');
+  const handleRejectUser = (targetUsername: string) =>
+    handleReviewUserApproval(targetUsername, 'reject');
+
   const handleSaveBill = async (bill: BillRecord): Promise<boolean> => {
     if (savingBillRef.current) return false;
     savingBillRef.current = true;
@@ -1310,6 +1342,7 @@ export default function App() {
 
       let savedBill: BillRecord = {
         ...bill,
+        documents: [],
         userId: bill.userId || currentUser?.id,
         updatedAt: new Date().toISOString(),
       };
@@ -1403,7 +1436,7 @@ export default function App() {
       tier: bill.tier,
       facility: bill.facility,
       entries: bill.entries,
-      files: Array.isArray(bill.documents) ? bill.documents : [],
+      files: [],
     };
     setDraft(loadedDraft);
     setDraftSessionId((n) => n + 1);
@@ -1540,7 +1573,9 @@ export default function App() {
       const data = JSON.parse(jsonText) as Partial<PersistedState>;
       const next: PersistedState = {
         users: Array.isArray(data.users) && data.users.length > 0 ? data.users : persisted.users,
-        bills: Array.isArray(data.bills) ? data.bills : persisted.bills,
+        bills: Array.isArray(data.bills)
+          ? data.bills.map((b) => ({ ...b, documents: [] }))
+          : persisted.bills,
         cghsMaster: Array.isArray(data.cghsMaster) ? data.cghsMaster : persisted.cghsMaster,
         config: data.config ? { ...DEFAULT_CONFIG, ...data.config } : persisted.config,
         auditLog: Array.isArray(data.auditLog) ? data.auditLog : persisted.auditLog,
@@ -1644,6 +1679,9 @@ export default function App() {
   }
 
   const isAdmin = currentUser.role === 'admin';
+  const pendingApprovalCount = isAdmin
+    ? persisted.users.filter((u) => u.status === 'pending').length
+    : 0;
   const todayLabel = new Date().toLocaleDateString('en-IN', {
     weekday: 'short',
     day: 'numeric',
@@ -1771,10 +1809,17 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleNavigate('userMgmt')}
-                className={navItemClass('userMgmt')}
+                className={`${navItemClass('userMgmt')} justify-between`}
               >
-                <Users className="w-4 h-4 shrink-0" />
-                <span>User Management</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Users className="w-4 h-4 shrink-0" />
+                  <span>User Management</span>
+                </span>
+                {pendingApprovalCount > 0 && (
+                  <span className="text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums">
+                    {pendingApprovalCount}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1912,6 +1957,9 @@ export default function App() {
               bills={persisted.bills}
               masterCount={persisted.cghsMaster.length}
               config={persisted.config}
+              users={isAdmin ? persisted.users : []}
+              onApproveUser={isAdmin ? handleApproveUser : undefined}
+              onRejectUser={isAdmin ? handleRejectUser : undefined}
               onNavigate={handleNavigate}
               onLoadBillForEdit={handleLoadBillForEdit}
               onLogAudit={appendAudit}
@@ -1931,9 +1979,6 @@ export default function App() {
               savingBill={savingBill}
               draftSaveStatus={draftSaveStatus}
               onSaveDraft={handleSaveDraftManual}
-              onUploadDocument={handleUploadDocument}
-              onDeleteDocument={handleDeleteDocument}
-              onRefreshDocumentUrl={handleRefreshDocumentUrl}
               onSaveBill={handleSaveBill}
               onLogAudit={appendAudit}
               onToast={addToast}
@@ -1996,6 +2041,8 @@ export default function App() {
             <UserManagementPage
               users={persisted.users}
               currentUser={currentUser}
+              onApproveUser={handleApproveUser}
+              onRejectUser={handleRejectUser}
               onCreateSupabaseUser={
                 supabaseEnabled
                   ? async (payload) => {

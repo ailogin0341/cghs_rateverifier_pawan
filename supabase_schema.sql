@@ -13,9 +13,12 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   email TEXT NOT NULL,
   mobile TEXT,
   role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('active', 'inactive', 'pending', 'rejected')),
+  approval_status TEXT NOT NULL DEFAULT 'approved' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
   registered_via TEXT NOT NULL DEFAULT 'self' CHECK (registered_via IN ('self', 'admin')),
   must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
+  reviewed_at TIMESTAMPTZ,
+  reviewed_by TEXT,
   last_login TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -24,6 +27,42 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS mobile TEXT;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'approved';
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS reviewed_by TEXT;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.profiles'::regclass
+      AND conname = 'profiles_status_check'
+  ) THEN
+    ALTER TABLE public.profiles DROP CONSTRAINT profiles_status_check;
+  END IF;
+  ALTER TABLE public.profiles
+    ADD CONSTRAINT profiles_status_check
+    CHECK (status IN ('active', 'inactive', 'pending', 'rejected'));
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.profiles'::regclass
+      AND conname = 'profiles_approval_status_check'
+  ) THEN
+    ALTER TABLE public.profiles
+      ADD CONSTRAINT profiles_approval_status_check
+      CHECK (approval_status IN ('pending', 'approved', 'rejected'));
+  END IF;
+END $$;
+
+UPDATE public.profiles
+SET approval_status = 'approved'
+WHERE status = 'active' AND (approval_status IS NULL OR approval_status <> 'approved');
+
+UPDATE public.profiles
+SET status = 'pending',
+    approval_status = 'pending'
+WHERE status = 'inactive' AND registered_via = 'self' AND last_login IS NULL;
 
 -- 2. ADMIN ROLES (Server-managed table — only trusted backend can grant/revoke)
 CREATE TABLE IF NOT EXISTS public.admin_roles (
@@ -137,7 +176,7 @@ CREATE TABLE IF NOT EXISTS public.system_config (
   session_timeout INTEGER NOT NULL DEFAULT 30,
   max_attempts INTEGER NOT NULL DEFAULT 5,
   lockout_duration INTEGER NOT NULL DEFAULT 15,
-  require_registration_approval BOOLEAN NOT NULL DEFAULT FALSE,
+  require_registration_approval BOOLEAN NOT NULL DEFAULT TRUE,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -247,6 +286,9 @@ BEGIN
   IF auth.uid() IS NOT NULL AND NOT public.is_admin() THEN
     NEW.role := OLD.role;
     NEW.status := OLD.status;
+    NEW.approval_status := OLD.approval_status;
+    NEW.reviewed_at := OLD.reviewed_at;
+    NEW.reviewed_by := OLD.reviewed_by;
     NEW.registered_via := OLD.registered_via;
   END IF;
   RETURN NEW;
@@ -278,7 +320,7 @@ $$;
 
 GRANT EXECUTE ON FUNCTION public.resolve_login_email(TEXT) TO anon, authenticated;
 
--- Normal self-signups always create role = 'user' (admin setup is strictly server-controlled)
+-- Normal self-signups always create role = 'user' with Pending Approval status
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -286,16 +328,10 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_require_approval BOOLEAN := FALSE;
   v_username TEXT;
   v_full_name TEXT;
   v_mobile TEXT;
 BEGIN
-  SELECT COALESCE(require_registration_approval, FALSE)
-    INTO v_require_approval
-  FROM public.system_config
-  WHERE id = 1;
-
   v_username := COALESCE(
     NULLIF(TRIM(NEW.raw_user_meta_data->>'username'), ''),
     SPLIT_PART(COALESCE(NEW.email, ''), '@', 1),
@@ -308,7 +344,7 @@ BEGIN
   v_mobile := NULLIF(TRIM(COALESCE(NEW.raw_user_meta_data->>'mobile', '')), '');
 
   INSERT INTO public.profiles (
-    id, username, full_name, email, mobile, role, status, registered_via
+    id, username, full_name, email, mobile, role, status, approval_status, registered_via
   )
   VALUES (
     NEW.id,
@@ -317,7 +353,8 @@ BEGIN
     LOWER(COALESCE(NEW.email, '')),
     v_mobile,
     'user',
-    CASE WHEN v_require_approval THEN 'inactive' ELSE 'active' END,
+    'pending',
+    'pending',
     'self'
   )
   ON CONFLICT (id) DO NOTHING;

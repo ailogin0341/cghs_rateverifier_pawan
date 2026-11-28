@@ -1,5 +1,5 @@
 export type UserRole = 'admin' | 'user';
-export type UserStatus = 'active' | 'inactive';
+export type UserStatus = 'active' | 'inactive' | 'pending' | 'rejected';
 
 export interface User {
   id?: string;
@@ -16,6 +16,8 @@ export interface User {
   lastLogin: string | null;
   lastPasswordChange?: string;
   registeredVia?: 'self' | 'admin';
+  reviewedAt?: string | null;
+  reviewedBy?: string | null;
   createdAt: string;
 }
 

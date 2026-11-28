@@ -22,7 +22,7 @@ export const DEFAULT_CONFIG: SystemConfig = {
   maxAttempts: 5,
   lockoutDuration: 15,
   adminSecretKey: 'CISF-ADMIN-2026',
-  requireRegistrationApproval: false,
+  requireRegistrationApproval: true,
 };
 
 export function createDefaultAdminUser(): User {
@@ -103,7 +103,12 @@ export function loadPersistedState(): PersistedState {
         fullName: String(item.fullName || item.username || 'User'),
         email: userEmail,
         role: (item.role === 'admin' ? 'admin' : 'user') as UserRole,
-        status: (item.status === 'inactive' ? 'inactive' : 'active') as UserStatus,
+        status: (item.status === 'pending' ||
+        item.status === 'rejected' ||
+        item.status === 'inactive' ||
+        item.status === 'active'
+          ? item.status
+          : 'active') as UserStatus,
         mustChangePassword: Boolean(item.mustChangePassword),
         failedAttempts: Number(item.failedAttempts) || 0,
         lockedUntil: typeof item.lockedUntil === 'string' ? item.lockedUntil : null,
@@ -111,6 +116,8 @@ export function loadPersistedState(): PersistedState {
         lastPasswordChange:
           typeof item.lastPasswordChange === 'string' ? item.lastPasswordChange : undefined,
         registeredVia: (item.registeredVia === 'self' ? 'self' : 'admin') as 'self' | 'admin',
+        reviewedAt: typeof item.reviewedAt === 'string' ? item.reviewedAt : null,
+        reviewedBy: typeof item.reviewedBy === 'string' ? item.reviewedBy : null,
         createdAt:
           typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
       };
@@ -147,7 +154,10 @@ export function loadPersistedState(): PersistedState {
 export function savePersistedState(state: Partial<PersistedState>): void {
   try {
     if (state.users !== undefined) localStorage.setItem('cghs_users', JSON.stringify(state.users));
-    if (state.bills !== undefined) localStorage.setItem('cghs_bills', JSON.stringify(state.bills));
+    if (state.bills !== undefined) {
+      const textOnlyBills = state.bills.map((b) => ({ ...b, documents: [] }));
+      localStorage.setItem('cghs_bills', JSON.stringify(textOnlyBills));
+    }
     if (state.cghsMaster !== undefined)
       localStorage.setItem('cghs_master', JSON.stringify(state.cghsMaster));
     if (state.config !== undefined) localStorage.setItem('cghs_config', JSON.stringify(state.config));

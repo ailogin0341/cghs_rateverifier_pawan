@@ -986,10 +986,8 @@ export function RegisterUserModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3">
-          <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-xs text-blue-900">
-            {requireApproval
-              ? 'New registrations are saved in Admin User Management and require Administrator activation before sign-in.'
-              : 'Your account will be registered as an Auditor and managed by the System Administrator.'}
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
+            All new user registrations enter <strong>Pending Approval</strong> status. You will be able to sign in once an Administrator approves your request.
           </div>
 
           <div>
