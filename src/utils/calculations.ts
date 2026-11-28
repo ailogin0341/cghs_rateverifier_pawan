@@ -377,26 +377,13 @@ export function exportBillPdf(
   const doc = new jsPDF();
   doc.setFontSize(14);
   doc.setFont('helvetica', 'bold');
-  doc.text('CISF CGHS MEDICAL BILL AUDIT REPORT', 105, 15, { align: 'center' });
-  doc.setFontSize(9);
+  doc.text('CISF/CGHS MEDICAL CLAIM', 105, 15, { align: 'center' });
+  doc.setFontSize(10);
   doc.setFont('helvetica', 'normal');
-  doc.text(
-    'Central Industrial Security Force • Medical Reimbursement Cell',
-    105,
-    21,
-    { align: 'center' }
-  );
+  doc.text('CISF Unit', 105, 22, { align: 'center' });
+  doc.text('........................................', 105, 27, { align: 'center' });
 
-  let y = 30;
-  doc.text(`Bill Ref: ${meta.billRef || 'Bill'}`, 14, y);
-  doc.text(`Date: ${new Date().toLocaleDateString('en-IN')}`, 140, y);
-  y += 5;
-  doc.text(`Employee: ${meta.empName || 'N/A'}`, 14, y);
-  doc.text(`CISF No: ${meta.cisfNo || 'N/A'}`, 140, y);
-  y += 5;
-  doc.text(`Hospital: ${meta.hospital || 'N/A'}`, 14, y);
-  doc.text(`Ward: ${meta.ward || 'N/A'}`, 140, y);
-  y += 8;
+  const y = 34;
 
   const rows: (string | number)[][] = entries.map((e, i) => {
     const c = calcCeiling(e);
@@ -454,9 +441,19 @@ export function exportBillPdf(
     },
   });
 
-  const finalY = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40) + 10;
+  let finalY =
+    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40) + 14;
+  const pageHeight = doc.internal.pageSize.getHeight();
+  if (finalY > pageHeight - 20) {
+    doc.addPage();
+    finalY = 25;
+  }
+
+  doc.setFontSize(9);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`Checked by: ${meta.auditedBy || ''}`, 14, finalY);
+  doc.text('DDO Signature', 196, finalY, { align: 'right' });
   doc.setFontSize(8);
-  doc.text(`Audited By: ${meta.auditedBy}`, 14, finalY);
   doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, 14, finalY + 5);
   doc.save(`CGHS_Audit_${meta.billRef || 'Bill'}_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
