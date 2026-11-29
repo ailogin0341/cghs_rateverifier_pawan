@@ -134,15 +134,27 @@ export function maskAccountNo(normalizedAccount: string): string {
   return `${'*'.repeat(Math.max(4, normalizedAccount.length - 4))}${normalizedAccount.slice(-4)}`;
 }
 
+export function hashAccountNoWithSecret(
+  cisfNoNorm: string,
+  accountNoNorm: string,
+  secret: string
+): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`cisf-medical-claim:v1:${cisfNoNorm}:${accountNoNorm}`)
+    .digest('hex');
+}
+
 export function hashAccountNo(
   cisfNoNorm: string,
   accountNoNorm: string,
   explicitServiceRoleKey?: string
 ): string {
-  return crypto
-    .createHmac('sha256', getClaimHashSecret(explicitServiceRoleKey))
-    .update(`cisf-medical-claim:v1:${cisfNoNorm}:${accountNoNorm}`)
-    .digest('hex');
+  return hashAccountNoWithSecret(
+    cisfNoNorm,
+    accountNoNorm,
+    getClaimHashSecret(explicitServiceRoleKey)
+  );
 }
 
 function constantTimeHexEqual(a: string, b: string): boolean {
@@ -1599,7 +1611,18 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       }
 
       const scope = buildClaimUploadScope(req.sbAuth!, forceUserScope);
-      const parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
+      let parsed: ParsedClaimExcelResult;
+      try {
+        parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
+      } catch (parseErr) {
+        res.status(400).json({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : 'Unable to parse uploaded Excel file.',
+        });
+        return;
+      }
       if (parsed.validRows.length === 0) {
         res.status(400).json({
           error:
@@ -2075,10 +2098,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     } catch (err) {
       console.error('Claim Excel import error:', err);
       res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to import medical claims. Existing records were preserved.',
+        error: 'Failed to import medical claims. Existing records were preserved.',
       });
     }
   };
@@ -2528,12 +2548,26 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     try {
-      const expectedAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
+      const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
       const rows = await loadClaimsForCisf(admin, normCisf);
 
-      const matchedRows = rows.filter((r) =>
-        constantTimeHexEqual(String(r.account_hash || ''), expectedAccountHash)
+      let activeMatchHash = primaryAccountHash;
+      let matchedRows = rows.filter((r) =>
+        constantTimeHexEqual(String(r.account_hash || ''), primaryAccountHash)
       );
+
+      // Preserve verification compatibility for existing claim rows hashed prior to adding CLAIM_HASH_SECRET
+      const cleanSvcKey = cleanEnvValue(serviceRoleKey);
+      if (matchedRows.length === 0 && cleanSvcKey && cleanSvcKey !== getClaimHashSecret(serviceRoleKey)) {
+        const legacyAccountHash = hashAccountNoWithSecret(normCisf, normAccount, cleanSvcKey);
+        const legacyMatches = rows.filter((r) =>
+          constantTimeHexEqual(String(r.account_hash || ''), legacyAccountHash)
+        );
+        if (legacyMatches.length > 0) {
+          matchedRows = legacyMatches;
+          activeMatchHash = legacyAccountHash;
+        }
+      }
 
       if (matchedRows.length === 0) {
         recordFailedAttempt(failKey);
@@ -2547,7 +2581,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
       const { token, expiresAt } = signClaimSessionToken(
         normCisf,
-        expectedAccountHash,
+        activeMatchHash,
         serviceRoleKey
       );
       const { personnel, summary, claims } = summarizeClaimsForClient(matchedRows);

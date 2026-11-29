@@ -656,13 +656,19 @@ async function getLoginLockoutPolicy(admin: SupabaseClient | null): Promise<{ ma
   return { maxAttempts: 5, lockoutMinutes: 15 };
 }
 
-const OTP_SIGNING_SECRET =
-  String(process.env.OTP_SECRET || process.env.CLAIM_SESSION_SECRET || '').trim() ||
-  crypto.randomBytes(32).toString('hex');
+const EPHEMERAL_OTP_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getOtpSigningSecret(): string {
+  return (
+    cleanEnvValue(process.env.OTP_SECRET) ||
+    cleanEnvValue(process.env.CLAIM_SESSION_SECRET) ||
+    EPHEMERAL_OTP_SIGNING_SECRET
+  );
+}
 
 function hashOtpChallenge(uid: string, mobile: string, otp: string): string {
   return crypto
-    .createHmac('sha256', OTP_SIGNING_SECRET)
+    .createHmac('sha256', getOtpSigningSecret())
     .update(`${uid}:${mobile}:${otp}`)
     .digest('hex');
 }
@@ -693,7 +699,7 @@ const resetIpRateWindow = new Map<string, RateWindowEntry>();
 
 function hashMobileResetToken(uid: string, mobile: string, token: string): string {
   return crypto
-    .createHmac('sha256', OTP_SIGNING_SECRET)
+    .createHmac('sha256', getOtpSigningSecret())
     .update(`mobile-reset:${uid}:${mobile}:${token}`)
     .digest('hex');
 }
