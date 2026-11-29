@@ -1,12 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { attachMobileScannerServer } from './mobileScanServer.ts';
-import { attachSupabaseServer } from './supabaseServer.ts';
+import { attachSupabaseServer, verifySupabaseSessionIfConfigured } from './supabaseServer.ts';
 import { attachSystemScannerServer } from './systemScanServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -57,7 +57,6 @@ function getGeminiApiKey(): string {
     process.env.GOOGLE_API_KEY,
     process.env.GOOGLE_GEMINI_API_KEY,
     process.env.GOOGLE_GENERATIVE_AI_API_KEY,
-    process.env.VITE_GEMINI_API_KEY,
   ];
   for (const raw of candidates) {
     const cleaned = cleanEnvValue(raw);
@@ -253,9 +252,121 @@ export interface CreateAppOptions {
   httpServer?: http.Server;
 }
 
+const ALLOWED_OCR_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf']);
+const ocrRateWindow = new Map<string, { count: number; resetAt: number }>();
+
+function getTrustedOrigins(req: Request): Set<string> {
+  const trusted = new Set<string>();
+  const host = String(req.get('host') || '').trim();
+  if (host && /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(host)) {
+    trusted.add(`http://${host}`);
+    trusted.add(`https://${host}`);
+  }
+  for (const rawUrl of [process.env.APP_URL, process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '']) {
+    const val = String(rawUrl || '').trim();
+    if (!val || val === 'MY_APP_URL') continue;
+    try {
+      trusted.add(new URL(val).origin);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return trusted;
+}
+
+function isOriginAllowed(origin: string, req: Request): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const trusted = getTrustedOrigins(req);
+    if (trusted.has(parsed.origin)) return true;
+    const h = parsed.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1') return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', true);
+
+  // Security headers across all HTML and API responses (iframe-preview compatible)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    res.setHeader('X-XSS-Protection', '0');
+    if (req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.VERCEL) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    res.setHeader(
+      'Content-Security-Policy',
+      [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "img-src 'self' data: blob:",
+        "connect-src 'self' ws: wss: https://*.supabase.co https://api.openai.com",
+        "frame-src 'self' blob: data:",
+        "object-src 'self' blob: data:",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.usercontent.goog",
+      ].join('; ')
+    );
+    next();
+  });
+
+  // Block direct HTTP access to dotfiles, SQL schema, server sources, and config files
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const p = (req.path || '').toLowerCase();
+    const isHiddenDotPath = p.split('/').some((seg) => seg.startsWith('.'));
+    const blockedServerFile =
+      p === '/server.ts' ||
+      p === '/supabaseserver.ts' ||
+      p === '/claimportalserver.ts' ||
+      p === '/mobilescanserver.ts' ||
+      p === '/systemscanserver.ts' ||
+      p === '/supabase_schema.sql' ||
+      p === '/walkthrough.md' ||
+      p === '/package.json' ||
+      p === '/package-lock.json' ||
+      p === '/bun.lock' ||
+      p === '/tsconfig.json' ||
+      p === '/vercel.json' ||
+      p.endsWith('.sql') ||
+      (process.env.NODE_ENV === 'production' && (p.endsWith('.ts') || p.endsWith('.tsx')));
+    if (isHiddenDotPath || blockedServerFile) {
+      res.status(404).send('Not found');
+      return;
+    }
+    next();
+  });
+
+  // Strict CORS origin validation for API endpoints
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const origin = String(req.headers.origin || '').trim();
+    if (origin) {
+      if (!isOriginAllowed(origin, req)) {
+        res.status(403).json({ error: 'Cross-origin request denied by server policy.' });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-cghs-user');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '50mb' }));
 
   if (options.httpServer) {
@@ -274,9 +385,31 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({ ok: true, runtime: process.env.VERCEL ? 'vercel-serverless' : 'node' });
   });
 
-  app.post('/api/extract-bill', async (req: Request, res: Response) => {
+  app.post('/api/extract-bill', verifySupabaseSessionIfConfigured, async (req: Request, res: Response) => {
     const startedAt = Date.now();
     try {
+      const rateKey =
+        (req as { sbAuth?: { uid?: string } }).sbAuth?.uid ||
+        String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+        req.ip ||
+        'unknown';
+      const now = Date.now();
+      if (ocrRateWindow.size > 3000) {
+        for (const [k, v] of ocrRateWindow.entries()) {
+          if (v.resetAt <= now) ocrRateWindow.delete(k);
+        }
+      }
+      const rEntry = ocrRateWindow.get(rateKey);
+      if (rEntry && rEntry.resetAt > now) {
+        if (rEntry.count >= 25) {
+          res.status(429).json({ error: 'Too many OCR requests. Please wait a few minutes before trying again.' });
+          return;
+        }
+        rEntry.count += 1;
+      } else {
+        ocrRateWindow.set(rateKey, { count: 1, resetAt: now + 15 * 60 * 1000 });
+      }
+
       const { files, rawText, pageOffset } = req.body as {
         files?: UploadedFilePayload[];
         rawText?: string;
@@ -286,6 +419,36 @@ export function createApp(options: CreateAppOptions = {}) {
       if ((!files || files.length === 0) && (!rawText || !rawText.trim())) {
         res.status(400).json({ error: 'No bill files or text provided.' });
         return;
+      }
+
+      if (files && (!Array.isArray(files) || files.length > 25)) {
+        res.status(400).json({ error: 'Maximum 25 bill files are allowed per extraction batch.' });
+        return;
+      }
+
+      if (rawText && String(rawText).length > 200_000) {
+        res.status(400).json({ error: 'Pasted bill text exceeds 200,000 characters limit.' });
+        return;
+      }
+
+      if (files && files.length > 0) {
+        for (const f of files) {
+          if (!f || typeof f.data !== 'string' || !f.data.trim()) {
+            res.status(400).json({ error: 'Each uploaded bill file must include valid base64 data.' });
+            return;
+          }
+          const { mimeType, base64 } = parseDataUrl(f.data, f.type);
+          const cleanMime = mimeType.toLowerCase();
+          if (!ALLOWED_OCR_MIMES.has(cleanMime)) {
+            res.status(400).json({ error: `Unsupported file type (${cleanMime}). Only JPEG, PNG, WEBP, or PDF are allowed.` });
+            return;
+          }
+          const approxBytes = Math.floor((base64.length * 3) / 4);
+          if (approxBytes <= 0 || approxBytes > 15 * 1024 * 1024) {
+            res.status(413).json({ error: 'Each bill file must be between 1 byte and 15 MB.' });
+            return;
+          }
+        }
       }
 
       const ai = createGeminiClient();
@@ -405,13 +568,14 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ items: allItems, billMeta: mergedMeta, elapsedMs: Date.now() - startedAt });
     } catch (err) {
       const status = extractErrorStatus(err);
-      const rawMessage = err instanceof Error ? err.message : 'Failed to extract bill.';
       const message =
         status === 429
           ? 'API rate limit (429) reached temporarily on the OCR service.'
           : status === 504
             ? 'OCR timed out (504) while reading this document. Please retry or split large multi-page PDFs into smaller pages.'
-            : rawMessage;
+            : status === 503
+              ? 'OCR service is not configured or temporarily unavailable.'
+              : 'Unable to extract bill items from the uploaded document.';
       console.error('Bill extraction error:', err);
       res.status(status).json({ error: message });
     } finally {

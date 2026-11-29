@@ -200,3 +200,24 @@ export function getRememberedUsername(): string | null {
     return null;
   }
 }
+
+export function purgeLocalAuthArtifacts(): void {
+  try {
+    const keys = [
+      'cghs_users',
+      'cghs_session_user',
+      'cghs_session_token',
+      'cghs_config',
+      'cghs_bills',
+      'cghs_auditLog',
+      'cghs_loginHistory',
+      'cghs_importHistory',
+      'cghs_master',
+    ];
+    for (const k of keys) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}

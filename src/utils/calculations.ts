@@ -295,6 +295,16 @@ export function generateDemoEntries(): AuditEntry[] {
   }));
 }
 
+function sanitizeExcelCellText(value: unknown): string {
+  const s = String(value ?? '');
+  if (!s) return '';
+  const trimmedStart = s.trimStart();
+  if (/^[=+\-@\t\r]/.test(trimmedStart)) {
+    return `'${s}`;
+  }
+  return s;
+}
+
 export function exportAuditExcel(
   entries: AuditEntry[],
   meta: {
@@ -311,19 +321,19 @@ export function exportAuditExcel(
     const d = calcDeduction(e, c);
     return {
       'Sr. No.': i + 1,
-      Date: e.date,
-      'Nature of Treatment': e.treatment,
-      'Standardized CGHS Name': e.cghsName || '',
+      Date: sanitizeExcelCellText(e.date),
+      'Nature of Treatment': sanitizeExcelCellText(e.treatment),
+      'Standardized CGHS Name': sanitizeExcelCellText(e.cghsName || ''),
       Qty: e.qty,
       'Billed Rate': e.billedRate,
       'Billed Amount': e.billedAmount,
-      'CGHS Code': e.cghsCode || '',
-      'CGHS Rate': e.cghsRate !== null ? e.cghsRate : '',
+      'CGHS Code': sanitizeExcelCellText(e.cghsCode || ''),
+      'CGHS Rate': typeof e.cghsRate === 'number' ? e.cghsRate : sanitizeExcelCellText(e.cghsRate ?? ''),
       'CGHS Ceiling': c !== null ? c : '',
       Deduction: d,
       'Net Payable': p !== null ? p : '',
-      Status: e.status,
-      Remarks: e.remarks || '',
+      Status: sanitizeExcelCellText(e.status),
+      Remarks: sanitizeExcelCellText(e.remarks || ''),
     };
   });
 
@@ -342,24 +352,25 @@ export function exportAuditExcel(
   });
 
   const sheet2 = [
-    { Field: 'Employee Name', Value: meta.empName },
-    { Field: 'Hospital', Value: meta.hospital },
-    { Field: 'Ward Entitlement', Value: meta.ward },
+    { Field: 'Employee Name', Value: sanitizeExcelCellText(meta.empName) },
+    { Field: 'Hospital', Value: sanitizeExcelCellText(meta.hospital) },
+    { Field: 'Ward Entitlement', Value: sanitizeExcelCellText(meta.ward) },
     { Field: 'Total Entries', Value: entries.length },
     { Field: 'Total Billed Amount', Value: totalBilled.toFixed(2) },
     { Field: 'Total CGHS Ceiling', Value: totalCeiling.toFixed(2) },
     { Field: 'Total Deduction', Value: totalDeduction.toFixed(2) },
     { Field: 'Net Amount Payable', Value: totalPayable.toFixed(2) },
     { Field: 'Audit Date', Value: new Date().toLocaleString('en-IN') },
-    { Field: 'Audited By', Value: meta.auditedBy },
+    { Field: 'Audited By', Value: sanitizeExcelCellText(meta.auditedBy) },
   ];
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheet1), 'Audited Bill');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheet2), 'Audit Summary');
+  const safeBillRef = String(meta.billRef || 'Bill').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 40);
   XLSX.writeFile(
     wb,
-    `CGHS_Audit_${meta.billRef || 'Bill'}_${new Date().toISOString().slice(0, 10)}.xlsx`
+    `CGHS_Audit_${safeBillRef || 'Bill'}_${new Date().toISOString().slice(0, 10)}.xlsx`
   );
 }
 
@@ -461,14 +472,14 @@ export function exportBillPdf(
 export function exportMasterExcel(master: CghsRate[]): void {
   const ws = XLSX.utils.json_to_sheet(
     master.map((r) => ({
-      SNo: r.sno,
-      'Procedure Name': r.procedure_name,
-      Speciality: r.speciality_classification,
-      Tier: r.tier,
-      Facility: r.facility,
-      Ward: r.ward,
-      'CGHS Code': r.cghs_code,
-      Rate: r.rate,
+      SNo: sanitizeExcelCellText(r.sno),
+      'Procedure Name': sanitizeExcelCellText(r.procedure_name),
+      Speciality: sanitizeExcelCellText(r.speciality_classification),
+      Tier: sanitizeExcelCellText(r.tier),
+      Facility: sanitizeExcelCellText(r.facility),
+      Ward: sanitizeExcelCellText(r.ward),
+      'CGHS Code': sanitizeExcelCellText(r.cghs_code),
+      Rate: typeof r.rate === 'number' ? r.rate : sanitizeExcelCellText(r.rate ?? ''),
     }))
   );
   const wb = XLSX.utils.book_new();
@@ -480,9 +491,35 @@ export function parseMasterExcelBuffer(
   buffer: ArrayBuffer,
   fileName: string
 ): { imported: CghsRate[]; skippedHeaders: number } {
+  const ext = fileName.toLowerCase().split('.').pop() || '';
+  if (ext !== 'xlsx' && ext !== 'xls') {
+    throw new Error('Only .xlsx and .xls Excel files are supported.');
+  }
   const data = new Uint8Array(buffer);
-  const wb = XLSX.read(data, { type: 'array' });
+  if (data.length === 0 || data.length > 25 * 1024 * 1024) {
+    throw new Error('Excel file size must be between 1 byte and 25 MB.');
+  }
+  const isZip = data.length >= 4 && data[0] === 0x50 && data[1] === 0x4b && (data[2] === 0x03 || data[2] === 0x05);
+  const isOle2 =
+    data.length >= 8 &&
+    data[0] === 0xd0 &&
+    data[1] === 0xcf &&
+    data[2] === 0x11 &&
+    data[3] === 0xe0;
+  if ((ext === 'xlsx' && !isZip) || (ext === 'xls' && !isOle2 && !isZip)) {
+    throw new Error(`Invalid .${ext} Excel file format.`);
+  }
+
+  const wb = XLSX.read(data, {
+    type: 'array',
+    cellFormula: false,
+    cellHTML: false,
+    sheetRows: 50005,
+  });
   const ws = wb.Sheets[wb.SheetNames[0]];
+  if (!ws || !ws['!ref']) {
+    throw new Error('Excel worksheet is empty.');
+  }
   const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
     defval: '',
     raw: false,

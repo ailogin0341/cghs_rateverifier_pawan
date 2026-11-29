@@ -412,9 +412,16 @@ BEGIN
     CREATE POLICY admin_roles_select_own_or_admin ON public.admin_roles FOR SELECT TO authenticated USING (auth.uid() = user_id OR public.is_admin());
   END IF;
 
-  -- USER WORK (Users manage own work; authorized admins can view)
+  -- USER WORK (Users manage own work; block client-side spoofing of internal claim portal fallback keys)
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='user_work' AND policyname='user_work_own_all') THEN
-    CREATE POLICY user_work_own_all ON public.user_work FOR ALL TO authenticated USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+    CREATE POLICY user_work_own_all ON public.user_work
+      FOR ALL TO authenticated
+      USING (auth.uid() = user_id AND id NOT LIKE '__claim_portal__::%')
+      WITH CHECK (auth.uid() = user_id AND id NOT LIKE '__claim_portal__::%');
+  ELSE
+    ALTER POLICY user_work_own_all ON public.user_work
+      USING (auth.uid() = user_id AND id NOT LIKE '__claim_portal__::%')
+      WITH CHECK (auth.uid() = user_id AND id NOT LIKE '__claim_portal__::%');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='user_work' AND policyname='user_work_admin_select') THEN
     CREATE POLICY user_work_admin_select ON public.user_work FOR SELECT TO authenticated USING (public.is_admin());
@@ -942,40 +949,34 @@ GRANT EXECUTE ON FUNCTION public.import_medical_claims_batch(
   TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB, UUID, TEXT
 ) TO service_role;
 
--- Strict RLS: Personnel NEVER read medical_claims directly via anon/client SDK.
--- Authenticated users can view shared upload history and manage uploads through backend RBAC; Admins retain full management.
+-- Strict RLS: Personnel NEVER read or mutate medical_claims directly via anon/client SDK.
+-- All claim imports, deduplication, and status verification run through authorized backend routes using service_role.
 ALTER TABLE public.medical_claims ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.claim_import_history ENABLE ROW LEVEL SECURITY;
 
 DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='medical_claims' AND policyname='medical_claims_admin_only') THEN
-    CREATE POLICY medical_claims_admin_only ON public.medical_claims
-      FOR ALL TO authenticated
-      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
-      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
-  ELSE
-    ALTER POLICY medical_claims_admin_only ON public.medical_claims
-      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
-      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
-  END IF;
+  DROP POLICY IF EXISTS medical_claims_admin_only ON public.medical_claims;
+  CREATE POLICY medical_claims_admin_only ON public.medical_claims
+    FOR SELECT TO authenticated
+    USING (public.is_admin());
 
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='claim_import_history' AND policyname='claim_import_history_admin_only') THEN
-    CREATE POLICY claim_import_history_admin_only ON public.claim_import_history
-      FOR SELECT TO authenticated
-      USING (TRUE);
-  ELSE
-    ALTER POLICY claim_import_history_admin_only ON public.claim_import_history
-      USING (TRUE);
-  END IF;
+  DROP POLICY IF EXISTS claim_import_history_admin_only ON public.claim_import_history;
+  CREATE POLICY claim_import_history_admin_only ON public.claim_import_history
+    FOR SELECT TO authenticated
+    USING (TRUE);
 END $$;
 
 REVOKE ALL ON public.medical_claims FROM anon;
 REVOKE ALL ON public.claim_import_history FROM anon;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.medical_claims TO authenticated, service_role;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_import_history TO authenticated, service_role;
+REVOKE INSERT, UPDATE, DELETE ON public.medical_claims FROM authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.claim_import_history FROM authenticated;
+GRANT SELECT ON public.medical_claims TO authenticated;
+GRANT SELECT ON public.claim_import_history TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.medical_claims TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_import_history TO service_role;
 
--- Private Storage bucket for uploaded claim Excel archives (optional storage)
+-- Private Storage bucket for uploaded claim Excel archives (server-managed via service_role; admin read/manage only)
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'claim-excels',
@@ -1000,21 +1001,21 @@ BEGIN
       FOR ALL TO authenticated
       USING (
         bucket_id = 'claim-excels'
-        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+        AND public.is_admin()
       )
       WITH CHECK (
         bucket_id = 'claim-excels'
-        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+        AND public.is_admin()
       );
   ELSE
     ALTER POLICY claim_excels_admin_all ON storage.objects
       USING (
         bucket_id = 'claim-excels'
-        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+        AND public.is_admin()
       )
       WITH CHECK (
         bucket_id = 'claim-excels'
-        AND ((storage.foldername(name))[1] = auth.uid()::text OR public.is_admin())
+        AND public.is_admin()
       );
   END IF;
 END $$;

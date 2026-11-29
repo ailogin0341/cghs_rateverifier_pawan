@@ -54,6 +54,7 @@ interface SystemScannerModalProps {
   open: boolean;
   username: string;
   billRef: string;
+  authedFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   onClose: () => void;
   onAddDocuments: (files: UploadedBillFile[], autoOcr: boolean) => void;
 }
@@ -68,6 +69,7 @@ export function SystemScannerModal({
   open,
   username,
   billRef,
+  authedFetch,
   onClose,
   onAddDocuments,
 }: SystemScannerModalProps) {
@@ -106,8 +108,14 @@ export function SystemScannerModal({
     setDiscovering(true);
     setScanError('');
     try {
-      const resp = await fetch('/api/system-scanner/devices');
-      const data = (await resp.json()) as DeviceDiscoveryResponse;
+      const doFetch = authedFetch || fetch;
+      const resp = await doFetch('/api/system-scanner/devices');
+      const data = (await resp.json()) as DeviceDiscoveryResponse & { error?: string };
+      if (!resp.ok) {
+        setScanError(data.error || 'Authentication required for system scanner.');
+        setDiscovery(null);
+        return;
+      }
       setDiscovery(data);
       if (data.devices && data.devices.length > 0) {
         setSelectedDeviceId((prev) =>
@@ -121,7 +129,7 @@ export function SystemScannerModal({
     } finally {
       setDiscovering(false);
     }
-  }, []);
+  }, [authedFetch]);
 
   useEffect(() => {
     if (open) {
@@ -179,7 +187,8 @@ export function SystemScannerModal({
     setScanning(true);
     setScanError('');
     try {
-      const resp = await fetch('/api/system-scanner/scan', {
+      const doFetch = authedFetch || fetch;
+      const resp = await doFetch('/api/system-scanner/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

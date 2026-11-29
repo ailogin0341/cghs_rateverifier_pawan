@@ -79,6 +79,7 @@ interface NewAuditPageProps {
   config: SystemConfig;
   currentUser: User;
   supabaseEnabled?: boolean;
+  authedFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   savingBill?: boolean;
   draftSaveStatus?: 'idle' | 'saving' | 'saved' | 'error';
   onSaveDraft?: () => Promise<boolean> | void;
@@ -99,6 +100,7 @@ export function NewAuditPage({
   config,
   currentUser,
   supabaseEnabled = false,
+  authedFetch,
   savingBill = false,
   draftSaveStatus = 'idle',
   onSaveDraft,
@@ -442,7 +444,8 @@ export function NewAuditPage({
     },
     signal?: AbortSignal
   ): Promise<{ entries: AuditEntry[]; billMeta?: ExtractedBillMeta }> => {
-    const resp = await fetch('/api/extract-bill', {
+    const doFetch = authedFetch || fetch;
+    const resp = await doFetch('/api/extract-bill', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -817,7 +820,8 @@ export function NewAuditPage({
         ).catch(() => {});
       }
 
-      const resp = await fetch('/api/mobile-scan/sessions', {
+      const doFetch = authedFetch || fetch;
+      const resp = await doFetch('/api/mobile-scan/sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2429,6 +2433,7 @@ export function NewAuditPage({
         open={systemScannerOpen}
         username={currentUser.username}
         billRef={draft.billRef}
+        authedFetch={authedFetch}
         onClose={() => setSystemScannerOpen(false)}
         onAddDocuments={handleIncomingSystemScanFiles}
       />

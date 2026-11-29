@@ -570,8 +570,95 @@ async function setProfileMobileBestEffort(
   }
 }
 
+const MAX_RATE_LIMIT_MAP_SIZE = 5000;
+
+interface RateWindowEntry {
+  count: number;
+  resetAt: number;
+}
+
+const loginIpRateWindow = new Map<string, RateWindowEntry>();
+const loginFailTrackers = new Map<string, { fails: number; lockedUntil: number; updatedAt: number }>();
+const registerIpRateWindow = new Map<string, RateWindowEntry>();
+const refreshIpRateWindow = new Map<string, RateWindowEntry>();
+const mobileVerifyRateWindow = new Map<string, RateWindowEntry>();
+
+function pruneMapIfNeeded<V>(map: Map<string, V>, isExpired: (v: V, now: number) => boolean, now: number) {
+  if (map.size < MAX_RATE_LIMIT_MAP_SIZE) return;
+  for (const [k, v] of map.entries()) {
+    if (isExpired(v, now)) map.delete(k);
+  }
+  if (map.size >= MAX_RATE_LIMIT_MAP_SIZE) {
+    const excess = map.size - Math.floor(MAX_RATE_LIMIT_MAP_SIZE * 0.8);
+    let removed = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+function getRequestIp(req: Request): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || String(req.ip || req.socket.remoteAddress || 'unknown');
+}
+
+function consumeIpRateLimit(
+  map: Map<string, RateWindowEntry>,
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  pruneMapIfNeeded(map, (v, t) => v.resetAt <= t, now);
+  const entry = map.get(key);
+  if (!entry || entry.resetAt <= now) {
+    map.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (entry.count >= maxRequests) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  entry.count += 1;
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+let cachedAuthPolicy: { maxAttempts: number; lockoutMinutes: number; expiresAt: number } = {
+  maxAttempts: 5,
+  lockoutMinutes: 15,
+  expiresAt: 0,
+};
+
+async function getLoginLockoutPolicy(admin: SupabaseClient | null): Promise<{ maxAttempts: number; lockoutMinutes: number }> {
+  const now = Date.now();
+  if (cachedAuthPolicy.expiresAt > now) {
+    return { maxAttempts: cachedAuthPolicy.maxAttempts, lockoutMinutes: cachedAuthPolicy.lockoutMinutes };
+  }
+  if (admin) {
+    try {
+      const { data } = await admin
+        .from('system_config')
+        .select('max_attempts, lockout_duration')
+        .eq('id', 1)
+        .maybeSingle();
+      if (data) {
+        const maxAttempts = Math.min(20, Math.max(3, Number(data.max_attempts) || 5));
+        const lockoutMinutes = Math.min(120, Math.max(5, Number(data.lockout_duration) || 15));
+        cachedAuthPolicy = { maxAttempts, lockoutMinutes, expiresAt: now + 60_000 };
+        return { maxAttempts, lockoutMinutes };
+      }
+    } catch {
+      // fall through to defaults
+    }
+  }
+  cachedAuthPolicy = { maxAttempts: 5, lockoutMinutes: 15, expiresAt: now + 30_000 };
+  return { maxAttempts: 5, lockoutMinutes: 15 };
+}
+
 const OTP_SIGNING_SECRET =
-  String(process.env.OTP_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+  String(process.env.OTP_SECRET || process.env.CLAIM_SESSION_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
 
 function hashOtpChallenge(uid: string, mobile: string, otp: string): string {
   return crypto
@@ -591,7 +678,7 @@ interface PendingOtpChallenge {
 }
 
 const pendingPasswordOtps = new Map<string, PendingOtpChallenge>();
-const otpIpRateWindow = new Map<string, { count: number; resetAt: number }>();
+const otpIpRateWindow = new Map<string, RateWindowEntry>();
 
 interface PendingMobileResetToken {
   uid: string;
@@ -602,7 +689,7 @@ interface PendingMobileResetToken {
 }
 
 const pendingMobileResetTokens = new Map<string, PendingMobileResetToken>();
-const resetIpRateWindow = new Map<string, { count: number; resetAt: number }>();
+const resetIpRateWindow = new Map<string, RateWindowEntry>();
 
 function hashMobileResetToken(uid: string, mobile: string, token: string): string {
   return crypto
@@ -636,6 +723,104 @@ function isSecretKeyFormat(key: string): boolean {
     }
   }
   return false;
+}
+
+export function isSupabaseConfiguredOnServer(): boolean {
+  const { url, anonKey } = getSupabaseEnv();
+  return Boolean(url && anonKey && !isSecretKeyFormat(anonKey));
+}
+
+async function resolveAuthenticatedContext(req: AuthedRequest, res: Response): Promise<boolean> {
+  const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+  if (!url || !anonKey || isSecretKeyFormat(anonKey)) {
+    res.status(503).json({ error: 'Supabase is not configured.' });
+    return false;
+  }
+
+  const token = getBearer(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return false;
+  }
+
+  try {
+    const anon = createAnonClient(url, anonKey);
+    const { data: userData, error: userErr } = await anon.auth.getUser(token);
+    if (userErr || !userData.user) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return false;
+    }
+
+    const userClient = createUserClient(url, anonKey, token);
+    const adminClient = createAdminClient(url, serviceRoleKey);
+    const reader = adminClient || userClient;
+
+    const [profResult, adminRoleResult] = await Promise.all([
+      reader.from('profiles').select('*').eq('id', userData.user.id).maybeSingle(),
+      adminClient
+        ? adminClient
+            .from('admin_roles')
+            .select('role')
+            .eq('user_id', userData.user.id)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: { code: 'SKIP' } }),
+    ]);
+
+    const { data: profileRow, error: profErr } = profResult;
+    if (profErr || !profileRow) {
+      res.status(403).json({ error: 'User profile not found. Please register first.' });
+      return false;
+    }
+
+    const metaMobile = normalizeMobileNumber(
+      String(userData.user.user_metadata?.mobile || userData.user.phone || '')
+    );
+    const profile = mapProfileRow(
+      profileRow as Record<string, unknown>,
+      metaMobile || undefined,
+      userData.user.user_metadata?.approval_status
+    );
+
+    if (adminClient && profile.role === 'admin' && !adminRoleResult.error) {
+      profile.role = adminRoleResult.data?.role === 'admin' ? 'admin' : 'user';
+    }
+
+    if (profile.status !== 'active') {
+      const denialMsg =
+        profile.status === 'pending'
+          ? 'Your account is Pending Administrator Approval.'
+          : profile.status === 'rejected'
+            ? 'Your registration request was rejected by an Administrator.'
+            : 'Account is inactive. Contact Administrator.';
+      res.status(403).json({ error: denialMsg });
+      return false;
+    }
+
+    req.sbAuth = {
+      uid: userData.user.id,
+      email: String(userData.user.email || profile.email),
+      accessToken: token,
+      profile,
+      client: userClient,
+    };
+    return true;
+  } catch {
+    res.status(401).json({ error: 'Unable to verify authentication session.' });
+    return false;
+  }
+}
+
+export async function verifySupabaseSessionIfConfigured(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  if (!isSupabaseConfiguredOnServer()) {
+    next();
+    return;
+  }
+  const ok = await resolveAuthenticatedContext(req, res);
+  if (ok) next();
 }
 
 export function attachSupabaseServer(app: Express) {
@@ -675,7 +860,32 @@ export function attachSupabaseServer(app: Express) {
     });
   });
 
-  app.get('/api/supabase/health', async (_req: Request, res: Response) => {
+  const requireSupabaseConfigured = (_req: Request, res: Response, next: NextFunction) => {
+    const { url, anonKey } = getSupabaseEnv();
+    if (!url || !anonKey) {
+      res.status(503).json({
+        error:
+          'Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+    next();
+  };
+
+  const requireSupabaseAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    const ok = await resolveAuthenticatedContext(req, res);
+    if (ok) next();
+  };
+
+  const requireAdminRole = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.sbAuth || req.sbAuth.profile.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator privileges required.' });
+      return;
+    }
+    next();
+  };
+
+  app.get('/api/supabase/health', requireSupabaseAuth, requireAdminRole, async (_req: Request, res: Response) => {
     const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
     if (!url || !anonKey) {
       res.status(503).json({
@@ -729,11 +939,11 @@ export function attachSupabaseServer(app: Express) {
         const { error: listErr } = await adminClient.auth.admin.listUsers({ page: 1, perPage: 1 });
         serviceRoleValid = !listErr;
         if (listErr) {
-          serviceRoleError = listErr.message || 'Service role key verification failed.';
+          serviceRoleError = 'Service role key verification failed.';
         }
-      } catch (err) {
+      } catch {
         serviceRoleValid = false;
-        serviceRoleError = err instanceof Error ? err.message : 'Service role check failed.';
+        serviceRoleError = 'Service role check failed.';
       }
     }
 
@@ -761,12 +971,12 @@ export function attachSupabaseServer(app: Express) {
           .select('*', { count: 'exact' })
           .limit(0);
         if (error) {
-          tables[table] = { ok: false, error: error.message || `Error code: ${error.code || 'unknown'}` };
+          tables[table] = { ok: false, error: `Query failed (${error.code || 'unknown'})` };
         } else {
           tables[table] = { ok: true, count: count ?? 0 };
         }
-      } catch (err) {
-        tables[table] = { ok: false, error: err instanceof Error ? err.message : 'Query failed' };
+      } catch {
+        tables[table] = { ok: false, error: 'Query failed' };
       }
     }
 
@@ -777,12 +987,12 @@ export function attachSupabaseServer(app: Express) {
         p_identifier: '__healthcheck_probe__',
       });
       if (error) {
-        resolveEmailRpcError = error.message;
+        resolveEmailRpcError = 'RPC probe failed';
       } else {
         resolveEmailRpcOk = true;
       }
-    } catch (err) {
-      resolveEmailRpcError = err instanceof Error ? err.message : 'RPC failed';
+    } catch {
+      resolveEmailRpcError = 'RPC failed';
     }
 
     const coreTablesOk = (
@@ -808,111 +1018,14 @@ export function attachSupabaseServer(app: Express) {
     });
   });
 
-  const requireSupabaseConfigured = (_req: Request, res: Response, next: NextFunction) => {
-    const { url, anonKey } = getSupabaseEnv();
-    if (!url || !anonKey) {
-      res.status(503).json({
-        error:
-          'Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_ANON_KEY in Settings > Secrets.',
-      });
-      return;
-    }
-    next();
-  };
-
-  const requireSupabaseAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
-    if (!url || !anonKey) {
-      res.status(503).json({ error: 'Supabase is not configured.' });
-      return;
-    }
-
-    const token = getBearer(req);
-    if (!token) {
-      res.status(401).json({ error: 'Authentication required. Please sign in.' });
-      return;
-    }
-
-    try {
-      const anon = createAnonClient(url, anonKey);
-      const { data: userData, error: userErr } = await anon.auth.getUser(token);
-      if (userErr || !userData.user) {
-        res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-        return;
-      }
-
-      const userClient = createUserClient(url, anonKey, token);
-      const adminClient = createAdminClient(url, serviceRoleKey);
-      const reader = adminClient || userClient;
-
-      const [profResult, adminRoleResult] = await Promise.all([
-        reader.from('profiles').select('*').eq('id', userData.user.id).maybeSingle(),
-        adminClient
-          ? adminClient
-              .from('admin_roles')
-              .select('role')
-              .eq('user_id', userData.user.id)
-              .maybeSingle()
-          : Promise.resolve({ data: null, error: { code: 'SKIP' } }),
-      ]);
-
-      const { data: profileRow, error: profErr } = profResult;
-
-      if (profErr || !profileRow) {
-        res.status(403).json({ error: 'User profile not found. Please register first.' });
-        return;
-      }
-
-      const metaMobile = normalizeMobileNumber(
-        String(userData.user.user_metadata?.mobile || userData.user.phone || '')
-      );
-      const profile = mapProfileRow(
-        profileRow as Record<string, unknown>,
-        metaMobile || undefined,
-        userData.user.user_metadata?.approval_status
-      );
-
-      // Verify admin_roles table if available
-      if (adminClient && profile.role === 'admin' && !adminRoleResult.error) {
-        profile.role = adminRoleResult.data?.role === 'admin' ? 'admin' : 'user';
-      }
-
-      if (profile.status !== 'active') {
-        const denialMsg =
-          profile.status === 'pending'
-            ? 'Your account is Pending Administrator Approval.'
-            : profile.status === 'rejected'
-              ? 'Your registration request was rejected by an Administrator.'
-              : 'Account is inactive. Contact Administrator.';
-        res.status(403).json({
-          error: denialMsg,
-        });
-        return;
-      }
-
-      req.sbAuth = {
-        uid: userData.user.id,
-        email: String(userData.user.email || profile.email),
-        accessToken: token,
-        profile,
-        client: userClient,
-      };
-      next();
-    } catch {
-      res.status(401).json({ error: 'Unable to verify authentication session.' });
-    }
-  };
-
-  const requireAdminRole = (req: AuthedRequest, res: Response, next: NextFunction) => {
-    if (!req.sbAuth || req.sbAuth.profile.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator privileges required.' });
-      return;
-    }
-    next();
-  };
-
   // ---------- ONE-TIME INITIAL ADMIN SETUP ----------
   app.post('/api/supabase/auth/setup-admin', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const ipLimit = consumeIpRateLimit(registerIpRateWindow, `setup:${getRequestIp(req)}`, 10, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      res.status(429).json({ error: 'Too many setup attempts. Please wait and try again.' });
+      return;
+    }
+
     const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
     const admin = createAdminClient(url, serviceRoleKey);
     if (!admin) {
@@ -984,7 +1097,8 @@ export function attachSupabaseServer(app: Express) {
         },
       });
       if (createErr || !created.user) {
-        res.status(400).json({ error: createErr?.message || 'Unable to create Administrator account.' });
+        console.error('Setup admin createUser error:', createErr);
+        res.status(400).json({ error: 'Unable to create Administrator account. Verify input fields and try again.' });
         return;
       }
 
@@ -1006,7 +1120,8 @@ export function attachSupabaseServer(app: Express) {
         .maybeSingle();
 
       if (profErr || !profileRow) {
-        res.status(500).json({ error: profErr?.message || 'Failed to save admin profile.' });
+        console.error('Setup admin profile upsert error:', profErr);
+        res.status(500).json({ error: 'Failed to save admin profile.' });
         return;
       }
 
@@ -1042,6 +1157,14 @@ export function attachSupabaseServer(app: Express) {
 
   // ---------- AUTH ROUTES ----------
   app.post('/api/supabase/auth/register', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const ipLimit = consumeIpRateLimit(registerIpRateWindow, `reg:${getRequestIp(req)}`, 10, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      res.status(429).json({
+        error: `Too many registration requests. Please try again after ${Math.ceil(ipLimit.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+
     const { url, anonKey, serviceRoleKey, initialAdminEmail } = getSupabaseEnv();
     const { fullName, username, email, mobile, password } = req.body as {
       fullName?: string;
@@ -1135,7 +1258,8 @@ export function attachSupabaseServer(app: Express) {
           },
         });
         if (createErr || !created.user) {
-          res.status(400).json({ error: createErr?.message || 'Unable to create account.' });
+          console.error('Register createUser error:', createErr);
+          res.status(400).json({ error: 'Unable to create account with provided details.' });
           return;
         }
         createdUserId = created.user.id;
@@ -1154,7 +1278,8 @@ export function attachSupabaseServer(app: Express) {
         });
 
         if (signUpErr) {
-          res.status(400).json({ error: signUpErr.message });
+          console.error('Register signUp error:', signUpErr);
+          res.status(400).json({ error: 'Unable to register account. Check inputs or sign in if already registered.' });
           return;
         }
         if (!signUpData.user) {
@@ -1244,6 +1369,15 @@ export function attachSupabaseServer(app: Express) {
   });
 
   app.post('/api/supabase/auth/login', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const clientIp = getRequestIp(req);
+    const ipLimit = consumeIpRateLimit(loginIpRateWindow, clientIp, 25, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      res.status(429).json({
+        error: `Too many sign-in attempts from this network. Please try again after ${Math.ceil(ipLimit.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+
     const { url, anonKey, serviceRoleKey, initialAdminEmail } = getSupabaseEnv();
     const { identifier, password, device } = req.body as {
       identifier?: string;
@@ -1262,6 +1396,32 @@ export function attachSupabaseServer(app: Express) {
 
     const anon = createAnonClient(url, anonKey);
     const admin = createAdminClient(url, serviceRoleKey);
+    const lockoutPolicy = await getLoginLockoutPolicy(admin);
+    const failKey = `${clientIp}:${rawIdentifier.toLowerCase()}`;
+    const now = Date.now();
+    pruneMapIfNeeded(loginFailTrackers, (v, t) => v.lockedUntil < t && t - v.updatedAt > 30 * 60 * 1000, now);
+    const existingTracker = loginFailTrackers.get(failKey);
+    if (existingTracker && existingTracker.lockedUntil > now) {
+      const waitMin = Math.max(1, Math.ceil((existingTracker.lockedUntil - now) / 60_000));
+      res.status(429).json({
+        error: `Too many failed sign-in attempts. Account login temporarily locked for ${waitMin} minute(s).`,
+      });
+      return;
+    }
+
+    const recordLoginFail = () => {
+      const tNow = Date.now();
+      const prev = loginFailTrackers.get(failKey);
+      const nextFails = (!prev || prev.lockedUntil < tNow && tNow - prev.updatedAt > lockoutPolicy.lockoutMinutes * 60_000)
+        ? 1
+        : prev.fails + 1;
+      const lockedUntil =
+        nextFails >= lockoutPolicy.maxAttempts
+          ? tNow + lockoutPolicy.lockoutMinutes * 60_000
+          : 0;
+      loginFailTrackers.set(failKey, { fails: nextFails, lockedUntil, updatedAt: tNow });
+      return { lockedUntil, fails: nextFails };
+    };
 
     try {
       let loginEmail = rawIdentifier;
@@ -1274,6 +1434,7 @@ export function attachSupabaseServer(app: Express) {
             .ilike('username', rawIdentifier)
             .maybeSingle();
           if (!prof?.email) {
+            recordLoginFail();
             res.status(401).json({ error: 'Invalid username/email or password.' });
             return;
           }
@@ -1283,6 +1444,7 @@ export function attachSupabaseServer(app: Express) {
             p_identifier: rawIdentifier,
           });
           if (rpcErr || !resolvedEmail) {
+            recordLoginFail();
             res.status(401).json({
               error:
                 rpcErr
@@ -1301,11 +1463,12 @@ export function attachSupabaseServer(app: Express) {
       });
 
       if (authErr || !authData.session || !authData.user) {
+        const lockInfo = recordLoginFail();
         if (admin) {
           await admin.from('login_history').insert({
             username: rawIdentifier,
             success: false,
-            reason: authErr?.message || 'Invalid credentials',
+            reason: lockInfo.lockedUntil > 0 ? 'Account temporarily locked after failed attempts' : 'Invalid credentials',
             device: cleanDevice,
           });
         }
@@ -1316,9 +1479,17 @@ export function attachSupabaseServer(app: Express) {
           });
           return;
         }
+        if (lockInfo.lockedUntil > 0) {
+          res.status(429).json({
+            error: `Too many failed sign-in attempts. Please wait ${lockoutPolicy.lockoutMinutes} minute(s) before trying again.`,
+          });
+          return;
+        }
         res.status(401).json({ error: 'Invalid email/username or password.' });
         return;
       }
+
+      loginFailTrackers.delete(failKey);
 
       const accessToken = authData.session.access_token;
       const userClient = createUserClient(url, anonKey, accessToken);
@@ -1476,6 +1647,12 @@ export function attachSupabaseServer(app: Express) {
   });
 
   app.post('/api/supabase/auth/refresh', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const ipLimit = consumeIpRateLimit(refreshIpRateWindow, `ref:${getRequestIp(req)}`, 40, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      res.status(429).json({ error: 'Too many token refresh requests. Please wait briefly.' });
+      return;
+    }
+
     const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
     const { refreshToken } = req.body as { refreshToken?: string };
     if (!refreshToken) {
@@ -1562,7 +1739,8 @@ export function attachSupabaseServer(app: Express) {
           password: newPassword,
         });
         if (updErr) {
-          res.status(400).json({ error: updErr.message });
+          console.error('Admin update password error:', updErr);
+          res.status(400).json({ error: 'Unable to update password. Please choose a different strong password.' });
           return;
         }
         try {
@@ -1583,7 +1761,8 @@ export function attachSupabaseServer(app: Express) {
           password: newPassword,
         });
         if (updErr) {
-          res.status(400).json({ error: updErr.message });
+          console.error('Self update password error:', updErr);
+          res.status(400).json({ error: 'Unable to update password. Please choose a different strong password.' });
           return;
         }
       }
@@ -1633,7 +1812,8 @@ export function attachSupabaseServer(app: Express) {
         password: rawNewPwd,
       });
       if (error) {
-        res.status(400).json({ error: error.message });
+        console.error('First password change error:', error);
+        res.status(400).json({ error: 'Unable to update initial password.' });
         return;
       }
       try {
@@ -1668,17 +1848,11 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
 
-    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
-    const now = Date.now();
-    const ipEntry = otpIpRateWindow.get(clientIp);
-    if (ipEntry && ipEntry.resetAt > now) {
-      if (ipEntry.count >= 8) {
-        res.status(429).json({ error: 'Too many verification attempts. Please try again in 15 minutes.' });
-        return;
-      }
-      ipEntry.count += 1;
-    } else {
-      otpIpRateWindow.set(clientIp, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    const clientIp = getRequestIp(req);
+    const ipLimit = consumeIpRateLimit(otpIpRateWindow, clientIp, 6, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      res.status(429).json({ error: 'Too many verification attempts. Please try again in 15 minutes.' });
+      return;
     }
 
     const { identifier, mobile } = req.body as { identifier?: string; mobile?: string };
@@ -1692,6 +1866,12 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
 
+    const mobLimit = consumeIpRateLimit(mobileVerifyRateWindow, normalizedMobile, 4, 15 * 60 * 1000);
+    if (!mobLimit.allowed) {
+      res.status(429).json({ error: 'Too many recovery attempts for this mobile number. Try again in 15 minutes.' });
+      return;
+    }
+
     try {
       const matchedAccount = await findActiveAccountByRegisteredMobile(
         admin,
@@ -1702,14 +1882,16 @@ export function attachSupabaseServer(app: Express) {
       if (!matchedAccount) {
         res.status(400).json({
           error:
-            'No active account matches this registered mobile number. Only the mobile number given during registration can reset the password.',
+            'Verification failed. Check that the registered mobile number and account details are correct.',
         });
         return;
       }
 
+      const now = Date.now();
       for (const [k, v] of pendingMobileResetTokens.entries()) {
         if (v.expiresAt < now) pendingMobileResetTokens.delete(k);
       }
+      pruneMapIfNeeded(pendingMobileResetTokens, (v, t) => v.expiresAt < t, now);
 
       const resetToken = crypto.randomBytes(24).toString('hex');
       const digest = hashMobileResetToken(matchedAccount.uid, normalizedMobile, resetToken);
@@ -1722,11 +1904,22 @@ export function attachSupabaseServer(app: Express) {
         expiresAt: now + 5 * 60 * 1000,
       });
 
+      try {
+        await admin.from('audit_logs').insert({
+          user_id: matchedAccount.uid,
+          username: matchedAccount.username,
+          action: 'MOBILE_RECOVERY_VERIFIED',
+          details: `Registered mobile verified for recovery from IP ${clientIp}`,
+          device: 'Web Browser',
+        });
+      } catch {
+        // non-fatal audit write
+      }
+
       res.json({
         ok: true,
         resetToken,
-        username: matchedAccount.username,
-        message: `Mobile number matched for account "${matchedAccount.username}". Enter your new password below.`,
+        message: 'Registered mobile number verified. Enter your new password below.',
       });
     } catch (err) {
       console.error('Mobile verification error:', err);
@@ -1744,17 +1937,11 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
 
-    const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown');
-    const now = Date.now();
-    const ipEntry = resetIpRateWindow.get(clientIp);
-    if (ipEntry && ipEntry.resetAt > now) {
-      if (ipEntry.count >= 10) {
-        res.status(429).json({ error: 'Too many password reset attempts. Please try again in 15 minutes.' });
-        return;
-      }
-      ipEntry.count += 1;
-    } else {
-      resetIpRateWindow.set(clientIp, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    const clientIp = getRequestIp(req);
+    const ipLimit = consumeIpRateLimit(resetIpRateWindow, clientIp, 8, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      res.status(429).json({ error: 'Too many password reset attempts. Please try again in 15 minutes.' });
+      return;
     }
 
     const { identifier, mobile, resetToken, newPassword } = req.body as {
@@ -1768,6 +1955,7 @@ export function attachSupabaseServer(app: Express) {
     const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
     const cleanToken = String(resetToken || '').trim();
     const rawNewPwd = String(newPassword || '');
+    const now = Date.now();
 
     if (!normalizedMobile || !/^[a-f0-9]{48}$/.test(cleanToken)) {
       res.status(401).json({
@@ -1791,7 +1979,7 @@ export function attachSupabaseServer(app: Express) {
 
       if (!matchedAccount) {
         res.status(401).json({
-          error: 'No active account matches this registered mobile number.',
+          error: 'Verification session is invalid or expired.',
         });
         return;
       }
@@ -1823,7 +2011,8 @@ export function attachSupabaseServer(app: Express) {
         password: rawNewPwd,
       });
       if (updErr) {
-        res.status(400).json({ error: updErr.message });
+        console.error('Mobile reset updateUserById error:', updErr);
+        res.status(400).json({ error: 'Unable to update password. Please choose a different strong password.' });
         return;
       }
 
@@ -1974,7 +2163,8 @@ export function attachSupabaseServer(app: Express) {
         redirectTo ? { redirectTo } : undefined
       );
       if (resetErr) {
-        res.status(502).json({ error: resetErr.message });
+        console.error('Supabase resetPasswordForEmail error:', resetErr);
+        res.status(502).json({ error: 'Failed to send password reset email.' });
         return;
       }
 
@@ -1999,7 +2189,7 @@ export function attachSupabaseServer(app: Express) {
     } catch (err) {
       console.error('OTP request error:', err);
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to send reset verification.',
+        error: 'Failed to send reset verification.',
       });
     }
   });
@@ -2080,7 +2270,8 @@ export function attachSupabaseServer(app: Express) {
         password: rawNewPwd,
       });
       if (updErr) {
-        res.status(400).json({ error: updErr.message });
+        console.error('OTP verify updateUserById error:', updErr);
+        res.status(400).json({ error: 'Unable to update password.' });
         return;
       }
 
@@ -2118,13 +2309,15 @@ export function attachSupabaseServer(app: Express) {
           password: rawNewPwd,
         });
         if (error) {
-          res.status(400).json({ error: error.message });
+          console.error('Recovery update password error:', error);
+          res.status(400).json({ error: 'Unable to update password.' });
           return;
         }
       } else {
         const { error } = await req.sbAuth!.client.auth.updateUser({ password: rawNewPwd });
         if (error) {
-          res.status(400).json({ error: error.message });
+          console.error('Recovery user password error:', error);
+          res.status(400).json({ error: 'Unable to update password.' });
           return;
         }
       }
@@ -2798,7 +2991,8 @@ export function attachSupabaseServer(app: Express) {
         },
       });
       if (createErr || !created.user) {
-        res.status(400).json({ error: createErr?.message || 'Unable to create user account.' });
+        console.error('Admin createUser error:', createErr);
+        res.status(400).json({ error: 'Unable to create user account. Username or email may already exist.' });
         return;
       }
 
@@ -3061,7 +3255,8 @@ export function attachSupabaseServer(app: Express) {
         password: rawPwd,
       });
       if (updErr) {
-        res.status(400).json({ error: updErr.message });
+        console.error('Admin reset password error:', updErr);
+        res.status(400).json({ error: 'Unable to update user password.' });
         return;
       }
       await admin.from('audit_logs').insert({

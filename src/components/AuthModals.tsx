@@ -652,8 +652,7 @@ export function ForgotPasswordModal({
         ) : (
           <form onSubmit={handleSubmitLocal} className="space-y-3">
             <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-xs text-blue-900">
-              Local password resets require the Admin Secret Key (default:{' '}
-              <code className="font-mono font-semibold">CISF-ADMIN-2026</code> unless changed in Admin Settings).
+              Local password resets require the Admin Secret Key configured in Admin Settings.
             </div>
 
             <div>

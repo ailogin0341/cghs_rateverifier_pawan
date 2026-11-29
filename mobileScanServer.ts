@@ -6,6 +6,10 @@ import path from 'path';
 import type { Duplex } from 'stream';
 import type { Express, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  isSupabaseConfiguredOnServer,
+  verifySupabaseSessionIfConfigured,
+} from './supabaseServer.ts';
 
 export type MobileConnectionStatus =
   | 'waiting'
@@ -62,8 +66,32 @@ const SESSION_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes active session TTL
 const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per file
 const MAX_SESSION_BYTES = 50 * 1024 * 1024; // 50 MB per session
 const MAX_BATCH_FILES = 10;
+const MAX_ACTIVE_SESSIONS = 200;
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'application/pdf']);
+const pairIpRateWindow = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIp(req: Request): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || String(req.ip || req.socket.remoteAddress || 'unknown');
+}
+
+function checkPairIpRateLimit(ip: string): boolean {
+  const now = Date.now();
+  if (pairIpRateWindow.size > 3000) {
+    for (const [k, v] of pairIpRateWindow.entries()) {
+      if (v.resetAt <= now) pairIpRateWindow.delete(k);
+    }
+  }
+  const entry = pairIpRateWindow.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    pairIpRateWindow.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    return true;
+  }
+  if (entry.count >= 25) return false;
+  entry.count += 1;
+  return true;
+}
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -162,10 +190,30 @@ function getLanIpv4Addresses(): string[] {
   return [...preferred, ...fallback];
 }
 
-function buildPublicOrigin(req: Request): string {
-  const fwdProtoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  const fwdHostHeader = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-  let host = fwdHostHeader || req.get('host') || 'localhost:3000';
+const SAFE_HOST_REGEX = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
+
+export function buildPublicOrigin(req: Request): string {
+  // Prefer configured APP_URL / VERCEL_URL outside local localhost LAN development
+  const configuredAppUrl = String(process.env.APP_URL || '').trim();
+  if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
+    try {
+      const parsed = new URL(configuredAppUrl);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        const cfgHost = parsed.host;
+        const isCfgLocal = cfgHost.startsWith('localhost') || cfgHost.startsWith('127.0.0.1');
+        if (!isCfgLocal) {
+          return parsed.origin;
+        }
+      }
+    } catch {
+      // fall back to validated request host
+    }
+  }
+
+  const rawHostHeader = String(req.get('host') || '').trim();
+  const safeHost = SAFE_HOST_REGEX.test(rawHostHeader) ? rawHostHeader : 'localhost:3000';
+  let host = safeHost;
+
   const isLocal = host.startsWith('localhost') || host.startsWith('127.0.0.1');
   if (isLocal) {
     const lanIps = getLanIpv4Addresses();
@@ -174,7 +222,11 @@ function buildPublicOrigin(req: Request): string {
       host = `${lanIps[0]}${portPart}`;
     }
   }
-  const proto = fwdProtoHeader || (isLocal ? req.protocol || 'http' : 'https');
+
+  const rawFwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const proto = rawFwdProto === 'http' || rawFwdProto === 'https'
+    ? rawFwdProto
+    : (isLocal ? (req.protocol === 'https' ? 'https' : 'http') : 'https');
   return `${proto}://${host}`;
 }
 
@@ -287,7 +339,7 @@ export function attachMobileScannerServer(app: Express, httpServer: http.Server)
   }
 
   // 1. Desktop creates a unique, short-lived QR session bound to the logged-in user & active bill draft
-  app.post('/api/mobile-scan/sessions', (req: Request, res: Response) => {
+  app.post('/api/mobile-scan/sessions', verifySupabaseSessionIfConfigured, (req: Request, res: Response) => {
     const { username, fullName, draftSessionId, billRef } = req.body as {
       username?: string;
       fullName?: string;
@@ -295,9 +347,29 @@ export function attachMobileScannerServer(app: Express, httpServer: http.Server)
       billRef?: string;
     };
 
-    const cleanUser = String(username || '').trim();
+    const sbAuth = (req as { sbAuth?: { profile?: { username?: string; fullName?: string } } }).sbAuth;
+    const cleanUser = isSupabaseConfiguredOnServer()
+      ? String(sbAuth?.profile?.username || '').trim()
+      : String(username || '').trim();
+    const cleanFullName = isSupabaseConfiguredOnServer()
+      ? String(sbAuth?.profile?.fullName || cleanUser).trim()
+      : String(fullName || cleanUser).trim();
+
     if (!cleanUser) {
       res.status(401).json({ error: 'Authenticated user is required to start a mobile scan session.' });
+      return;
+    }
+
+    // Prune expired sessions before checking cap
+    const now = Date.now();
+    for (const [sid, s] of sessions.entries()) {
+      if ((!s.qrTokenUsed && now > s.qrExpiresAt) || now > s.expiresAt) {
+        terminateSession(s, 'expired');
+        sessions.delete(sid);
+      }
+    }
+    if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+      res.status(503).json({ error: 'Too many active scanning sessions. Please disconnect unused sessions and try again.' });
       return;
     }
 
@@ -314,14 +386,13 @@ export function attachMobileScannerServer(app: Express, httpServer: http.Server)
       if (!collision) break;
       pairCode = String(crypto.randomInt(100000, 1000000));
     }
-    const now = Date.now();
 
     const session: MobileScanSession = {
       sessionId,
       ownerUsername: cleanUser,
-      ownerFullName: String(fullName || cleanUser).trim(),
+      ownerFullName: cleanFullName,
       draftSessionId: Number(draftSessionId) || 1,
-      billRef: String(billRef || '').trim(),
+      billRef: String(billRef || '').slice(0, 80).trim(),
       desktopTokenHash: sha256Hex(desktopToken),
       qrTokenHash: sha256Hex(qrToken),
       pairCodeHash: sha256Hex(pairCode),
@@ -361,6 +432,12 @@ export function attachMobileScannerServer(app: Express, httpServer: http.Server)
 
   // 2. Mobile pairs via single-use QR token OR 6-digit Pair Code
   app.post('/api/mobile-scan/pair', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    if (!checkPairIpRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many pairing attempts. Please wait 15 minutes and try again.' });
+      return;
+    }
+
     const { sessionId, token, pairCode, deviceLabel } = req.body as {
       sessionId?: string;
       token?: string;

@@ -218,6 +218,18 @@ function checkRateLimit(
   increment = true
 ): { allowed: boolean; retryAfterSeconds: number } {
   const now = Date.now();
+  if (map.size > 5000) {
+    for (const [k, v] of map.entries()) {
+      if (v.resetAt <= now) map.delete(k);
+    }
+    if (map.size > 5000) {
+      let deleted = 0;
+      for (const k of map.keys()) {
+        map.delete(k);
+        if (++deleted >= 1000) break;
+      }
+    }
+  }
   const entry = map.get(key);
   if (!entry || entry.resetAt <= now) {
     if (increment) {
@@ -414,6 +426,33 @@ function normalizeExplicitStatus(raw: string): '' | DerivedClaimStatus {
   return '';
 }
 
+function hasValidExcelMagicBytes(buffer: Buffer, ext: string): boolean {
+  if (!buffer || buffer.length < 4) return false;
+  if (ext === 'xlsx') {
+    // ZIP container: PK\x03\x04 or empty ZIP PK\x05\x06
+    const isPk34 = buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04;
+    const isPk56 = buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x05 && buffer[3] === 0x06;
+    return isPk34 || isPk56;
+  }
+  if (ext === 'xls') {
+    // OLE2 Compound Binary File: D0 CF 11 E0 A1 B1 1A E1
+    const isOle2 =
+      buffer.length >= 8 &&
+      buffer[0] === 0xd0 &&
+      buffer[1] === 0xcf &&
+      buffer[2] === 0x11 &&
+      buffer[3] === 0xe0 &&
+      buffer[4] === 0xa1 &&
+      buffer[5] === 0xb1 &&
+      buffer[6] === 0x1a &&
+      buffer[7] === 0xe1;
+    // Older BIFF5/XMl-XLS spreadsheet edge cases (valid BIFF BOF record)
+    const isBiff = buffer[0] === 0x09 && (buffer[1] === 0x08 || buffer[1] === 0x04 || buffer[1] === 0x02);
+    return isOle2 || isBiff;
+  }
+  return false;
+}
+
 export function parseMedicalClaimsExcel(
   buffer: Buffer,
   fileName: string,
@@ -423,8 +462,21 @@ export function parseMedicalClaimsExcel(
   if (ext !== 'xlsx' && ext !== 'xls') {
     throw new Error('Only .xlsx and .xls Excel files are supported.');
   }
+  if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+    throw new Error('Excel file size must be between 1 byte and 20 MB.');
+  }
+  if (!hasValidExcelMagicBytes(buffer, ext)) {
+    throw new Error(`Uploaded file does not match a valid .${ext} Excel binary signature.`);
+  }
 
-  const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true, cellNF: true });
+  const workbook = XLSX.read(buffer, {
+    type: 'buffer',
+    cellDates: true,
+    cellNF: true,
+    cellFormula: false,
+    cellHTML: false,
+    sheetRows: 50005,
+  });
   const sheetName = workbook.SheetNames.find((name) => {
     const sheet = workbook.Sheets[name];
     return Boolean(sheet && sheet['!ref']);
@@ -440,6 +492,12 @@ export function parseMedicalClaimsExcel(
   }
 
   const range = XLSX.utils.decode_range(ref);
+  if (range.e.r - range.s.r > 50000) {
+    throw new Error('Excel sheet exceeds the maximum limit of 50,000 rows per upload.');
+  }
+  if (range.e.c - range.s.c > 200) {
+    throw new Error('Excel sheet exceeds maximum allowed column count (200).');
+  }
   if (range.e.c < 11) {
     throw new Error(
       'Excel sheet must contain Columns A (CISF No.), B (Rank), C (Name), H (Amount Claimed), K (Amount Passed), and L (Account No.).'
@@ -2183,10 +2241,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     } catch (err) {
       console.error('Claim import history error:', err);
       res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Unable to load claim import history.',
+        error: 'Unable to load claim import history.',
       });
     }
   };

@@ -5,6 +5,10 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import type { Express, Request, Response } from 'express';
+import {
+  isSupabaseConfiguredOnServer,
+  verifySupabaseSessionIfConfigured,
+} from './supabaseServer.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -151,16 +155,14 @@ export function attachSystemScannerServer(app: Express) {
               : 'No WIA scanner detected on this Windows PC. Ensure printer is powered on and connected via USB/Wi-Fi, or import a scanned file below.',
         };
       } catch (err) {
+        console.error('Windows WIA enumeration failed:', err);
         return {
           platform,
           isCloudHosted,
           driverAvailable: false,
           driverName: 'Windows WIA',
           devices: [],
-          hint:
-            err instanceof Error
-              ? `Windows WIA query failed (${err.message}). You can still import scanned bills or use a USB document camera below.`
-              : 'Unable to query Windows WIA scanners.',
+          hint: 'Unable to query Windows WIA scanners. You can still import scanned bills or use a USB document camera below.',
         };
       }
     }
@@ -232,12 +234,12 @@ export function attachSystemScannerServer(app: Express) {
     };
   }
 
-  app.get('/api/system-scanner/devices', async (_req: Request, res: Response) => {
+  app.get('/api/system-scanner/devices', verifySupabaseSessionIfConfigured, async (_req: Request, res: Response) => {
     const result = await enumerateScanners();
     res.json(result);
   });
 
-  app.post('/api/system-scanner/scan', async (req: Request, res: Response) => {
+  app.post('/api/system-scanner/scan', verifySupabaseSessionIfConfigured, async (req: Request, res: Response) => {
     const { username, deviceId, dpi, colorMode } = req.body as {
       username?: string;
       deviceId?: string;
@@ -245,7 +247,12 @@ export function attachSystemScannerServer(app: Express) {
       colorMode?: string;
     };
 
-    if (!String(username || '').trim()) {
+    const sbUser = (req as { sbAuth?: { profile?: { username?: string } } }).sbAuth?.profile?.username;
+    const actorUsername = isSupabaseConfiguredOnServer()
+      ? String(sbUser || '').trim()
+      : String(username || '').trim();
+
+    if (!actorUsername) {
       res.status(401).json({ error: 'Authenticated user session is required to scan.' });
       return;
     }
@@ -351,9 +358,9 @@ export function attachSystemScannerServer(app: Express) {
         },
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Hardware scan failed.';
+      console.error('Printer scan failed:', err);
       res.status(500).json({
-        error: `Printer scan failed: ${msg}`,
+        error: 'Printer scan failed. Check scanner connection and try again.',
       });
     } finally {
       await fs.unlink(tempOutPath).catch(() => {});

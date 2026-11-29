@@ -144,6 +144,20 @@ export function getPasswordStrength(pwd: string): {
   return { score, ...level };
 }
 
+function secureRandomInt(maxExclusive: number): number {
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    const arr = new Uint32Array(1);
+    const limit = Math.floor(0x100000000 / maxExclusive) * maxExclusive;
+    let rand = 0;
+    do {
+      window.crypto.getRandomValues(arr);
+      rand = arr[0];
+    } while (rand >= limit);
+    return rand % maxExclusive;
+  }
+  return Math.floor(Math.random() * maxExclusive);
+}
+
 export function generateRandomPassword(): string {
   const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
   const lower = 'abcdefghjkmnpqrstuvwxyz';
@@ -151,27 +165,41 @@ export function generateRandomPassword(): string {
   const special = '!@#$%&*';
   const all = upper + lower + digits + special;
 
-  // Guarantee all required character classes
-  let pwd =
-    upper[Math.floor(Math.random() * upper.length)] +
-    lower[Math.floor(Math.random() * lower.length)] +
-    digits[Math.floor(Math.random() * digits.length)] +
-    special[Math.floor(Math.random() * special.length)];
+  // Guarantee all required character classes using CSPRNG
+  const chars = [
+    upper[secureRandomInt(upper.length)],
+    lower[secureRandomInt(lower.length)],
+    digits[secureRandomInt(digits.length)],
+    special[secureRandomInt(special.length)],
+  ];
 
   for (let i = 0; i < 8; i++) {
-    pwd += all[Math.floor(Math.random() * all.length)];
+    chars.push(all[secureRandomInt(all.length)]);
   }
-  return pwd
-    .split('')
-    .sort(() => Math.random() - 0.5)
-    .join('');
+  // Fisher-Yates shuffle using CSPRNG
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = secureRandomInt(i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
 }
 
 export function getDeviceId(): string {
   try {
     let deviceId = localStorage.getItem('cghs_device_id');
     if (!deviceId) {
-      deviceId = 'DEV-' + Math.random().toString(36).slice(2, 11).toUpperCase();
+      if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+        const bytes = new Uint8Array(6);
+        window.crypto.getRandomValues(bytes);
+        deviceId =
+          'DEV-' +
+          Array.from(bytes)
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('')
+            .toUpperCase();
+      } else {
+        deviceId = 'DEV-' + Math.random().toString(36).slice(2, 11).toUpperCase();
+      }
       localStorage.setItem('cghs_device_id', deviceId);
     }
     return deviceId;

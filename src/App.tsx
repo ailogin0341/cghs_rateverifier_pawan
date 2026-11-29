@@ -65,6 +65,7 @@ import {
   getRememberedUsername,
   loadPersistedState,
   PersistedState,
+  purgeLocalAuthArtifacts,
   savePersistedState,
   saveRememberedSession,
 } from './utils/storage';
@@ -428,6 +429,7 @@ export default function App() {
             );
           }
           if (active && status.enabled) {
+            purgeLocalAuthArtifacts();
             setSupabaseEnabled(true);
             setNeedsInitialAdmin(Boolean(status.needsInitialAdmin));
 
@@ -2088,6 +2090,7 @@ export default function App() {
               config={persisted.config}
               currentUser={currentUser}
               supabaseEnabled={supabaseEnabled}
+              authedFetch={supabaseEnabled ? sbFetch : undefined}
               savingBill={savingBill}
               draftSaveStatus={draftSaveStatus}
               onSaveDraft={handleSaveDraftManual}
