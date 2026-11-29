@@ -326,7 +326,7 @@ export function LoginScreen({
               <div className="mt-2.5 flex items-center justify-center gap-3">
                 <span className="h-[2px] w-10 sm:w-16 bg-gradient-to-r from-transparent to-[#EAB308]" />
                 <p className="text-sm sm:text-base font-bold italic text-[#0F2F5E]">
-                  Your Health, Our Priority
+                  Transparency is our priority
                 </p>
                 <span className="h-[2px] w-10 sm:w-16 bg-gradient-to-l from-transparent to-[#EAB308]" />
               </div>
