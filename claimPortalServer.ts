@@ -321,6 +321,13 @@ function readWorksheetCellText(ws: XLSX.WorkSheet, row: number, col: number): st
         return cleanW;
       }
     }
+    // Preserve leading zeros when Excel stores a fixed-width zero-padded format (e.g. "000000000", "00000000000")
+    if (typeof cell.z === 'string' && Number.isInteger(cell.v) && cell.v >= 0) {
+      const cleanZ = cell.z.trim().replace(/^"(.*)"$/, '$1');
+      if (/^0+$/.test(cleanZ)) {
+        return String(Math.round(cell.v)).padStart(cleanZ.length, '0');
+      }
+    }
     if (Number.isInteger(cell.v)) {
       return cell.v.toLocaleString('en-US', {
         useGrouping: false,
@@ -417,7 +424,7 @@ export function parseMedicalClaimsExcel(
     throw new Error('Only .xlsx and .xls Excel files are supported.');
   }
 
-  const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true });
+  const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true, cellNF: true });
   const sheetName = workbook.SheetNames.find((name) => {
     const sheet = workbook.Sheets[name];
     return Boolean(sheet && sheet['!ref']);
@@ -491,7 +498,7 @@ export function parseMedicalClaimsExcel(
   const rejectedRows: RejectedClaimRow[] = [];
   const warnings: string[] = [];
   const seenClaimKeys = new Set<string>();
-  const cisfOccurrenceMap = new Map<string, number>();
+  const sigOccurrenceMap = new Map<string, number>();
   const cisfAccountConsistencyMap = new Map<string, Set<string>>();
   let duplicateCount = 0;
   let totalDataRows = 0;
@@ -581,14 +588,28 @@ export function parseMedicalClaimsExcel(
       continue;
     }
 
-    const prevSeq = cisfOccurrenceMap.get(cisfNorm) || 0;
-    const nextSeq = prevSeq + 1;
-    cisfOccurrenceMap.set(cisfNorm, nextSeq);
-
+    const accountHash = hashAccountNo(cisfNorm, accountNorm, explicitServiceRoleKey);
     const cleanClaimRef = claimRef.trim();
-    const claimKey = cleanClaimRef
-      ? `REF:${cisfNorm}:${cleanClaimRef.toUpperCase().replace(/\s+/g, '')}`
-      : `ROW:${cisfNorm}:${nextSeq}`;
+    const cleanRank = rawRank.trim() || '-';
+    const cleanName = rawName.trim();
+
+    const baseSignature = buildCanonicalClaimBaseSignature({
+      cisfNoNorm: cisfNorm,
+      accountHash,
+      rank: cleanRank,
+      personnelName: cleanName,
+      amountClaimed: claimedCell.value,
+      claimRef: cleanClaimRef,
+    });
+
+    let claimKey: string;
+    if (cleanClaimRef) {
+      claimKey = baseSignature;
+    } else {
+      const nextOcc = (sigOccurrenceMap.get(baseSignature) || 0) + 1;
+      sigOccurrenceMap.set(baseSignature, nextOcc);
+      claimKey = `${baseSignature}:${nextOcc}`;
+    }
 
     if (seenClaimKeys.has(claimKey)) {
       duplicateCount += 1;
@@ -598,13 +619,12 @@ export function parseMedicalClaimsExcel(
         name: rawName,
         reason: cleanClaimRef
           ? `Duplicate Claim ID "${cleanClaimRef}" for CISF No. ${rawCisf}`
-          : `Duplicate claim key generated at row ${excelRowNum}`,
+          : `Duplicate claim record detected at row ${excelRowNum}`,
       });
       continue;
     }
     seenClaimKeys.add(claimKey);
 
-    const accountHash = hashAccountNo(cisfNorm, accountNorm, explicitServiceRoleKey);
     const seenAccts = cisfAccountConsistencyMap.get(cisfNorm) || new Set<string>();
     seenAccts.add(accountHash);
     cisfAccountConsistencyMap.set(cisfNorm, seenAccts);
@@ -750,21 +770,11 @@ interface ClaimUploadScope {
 }
 
 function buildClaimUploadScope(auth: SupabaseAuthContext, forceUserScope = false): ClaimUploadScope {
-  const isUserScoped = forceUserScope || auth.profile.role !== 'admin';
   const uid = auth.uid;
-  if (isUserScoped) {
-    return {
-      mode: 'user',
-      uid,
-      username: auth.profile.username,
-      ownerScope: `user:${uid}`,
-      uploadedByUserId: uid,
-      workClaimPrefix: `${WORK_USER_ROOT_PREFIX}${uid}::cisf::`,
-      workHistoryPrefix: `${WORK_USER_ROOT_PREFIX}${uid}::history::`,
-    };
-  }
+  const effectiveRole: 'admin' | 'user' =
+    !forceUserScope && auth.profile.role === 'admin' ? 'admin' : 'user';
   return {
-    mode: 'admin',
+    mode: effectiveRole,
     uid,
     username: auth.profile.username,
     ownerScope: 'admin',
@@ -774,8 +784,8 @@ function buildClaimUploadScope(auth: SupabaseAuthContext, forceUserScope = false
   };
 }
 
-function scopeClaimKeyForOwner(rawClaimKey: string, scope: ClaimUploadScope): string {
-  return scope.mode === 'user' ? `U:${scope.uid}:${rawClaimKey}` : rawClaimKey;
+function scopeClaimKeyForOwner(rawClaimKey: string, _scope: ClaimUploadScope): string {
+  return rawClaimKey;
 }
 
 function isMissingClaimColumnOrTableError(
@@ -793,9 +803,129 @@ function isMissingClaimColumnOrTableError(
   );
 }
 
+function normalizeIdentityPart(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ');
+}
+
+function buildCanonicalClaimBaseSignature(input: {
+  cisfNoNorm: string;
+  accountHash: string;
+  rank: string;
+  personnelName: string;
+  amountClaimed: number;
+  claimRef?: string;
+}): string {
+  const cisfNorm = normalizeCisfNo(input.cisfNoNorm);
+  const acctHash = String(input.accountHash || '').trim().toLowerCase();
+  const refNorm = normalizeIdentityPart(input.claimRef).replace(/\s+/g, '');
+  if (refNorm) {
+    return `REF:${cisfNorm}:${acctHash.slice(0, 12)}:${refNorm}`;
+  }
+
+  const rankNorm = normalizeIdentityPart(input.rank || '-');
+  const nameNorm = normalizeIdentityPart(input.personnelName);
+  const claimedPaise = Math.round(roundCurrency(input.amountClaimed) * 100);
+  const sigHex = crypto
+    .createHash('sha256')
+    .update(`${cisfNorm}|${acctHash}|${rankNorm}|${nameNorm}|${claimedPaise}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `CLM:${sigHex}`;
+}
+
+function isCanonicalClaimKey(claimKey: string, baseSignature: string): boolean {
+  if (!claimKey) return false;
+  if (baseSignature.startsWith('REF:')) {
+    return claimKey === baseSignature;
+  }
+  return claimKey.startsWith(`${baseSignature}:`) && /^\d+$/.test(claimKey.slice(baseSignature.length + 1));
+}
+
+function haveClaimFieldsChanged(
+  existing: Record<string, unknown>,
+  incoming: {
+    cisf_no: string;
+    cisf_no_norm: string;
+    rank: string;
+    personnel_name: string;
+    amount_claimed: number;
+    amount_passed: number;
+    account_hash: string;
+    claim_ref: string;
+    claim_status_override: string;
+    remarks: string;
+    hospital_name: string;
+  }
+): boolean {
+  if (String(existing.cisf_no || '').trim() !== incoming.cisf_no.trim()) return true;
+  if (normalizeCisfNo(String(existing.cisf_no_norm || '')) !== incoming.cisf_no_norm) return true;
+  if (String(existing.rank || '-').trim() !== (incoming.rank.trim() || '-')) return true;
+  if (String(existing.personnel_name || '').trim() !== incoming.personnel_name.trim()) return true;
+  if (roundCurrency(Number(existing.amount_claimed) || 0) !== roundCurrency(incoming.amount_claimed)) {
+    return true;
+  }
+  if (roundCurrency(Number(existing.amount_passed) || 0) !== roundCurrency(incoming.amount_passed)) {
+    return true;
+  }
+  if (String(existing.account_hash || '').trim() !== incoming.account_hash.trim()) return true;
+  if (String(existing.claim_ref || '').trim() !== incoming.claim_ref.trim()) return true;
+  if (
+    String(existing.claim_status_override || '').trim() !==
+    incoming.claim_status_override.trim()
+  ) {
+    return true;
+  }
+  if (String(existing.remarks || '').trim() !== incoming.remarks.trim()) return true;
+  if (String(existing.hospital_name || '').trim() !== incoming.hospital_name.trim()) return true;
+  return false;
+}
+
+let claimWriteMutex: Promise<void> = Promise.resolve();
+function withClaimWriteLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = claimWriteMutex.then(task, task);
+  claimWriteMutex = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
 function deterministicFallbackUuid(seed: string): string {
   const hex = crypto.createHash('sha256').update(seed).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+async function fetchAllPrimaryMedicalClaims(
+  admin: SupabaseClient,
+  selectColumns = '*'
+): Promise<{ rows: Array<Record<string, unknown>>; tableMissing: boolean }> {
+  const allRows: Array<Record<string, unknown>> = [];
+  const pageSize = 1000;
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await admin
+      .from('medical_claims')
+      .select(selectColumns)
+      .range(offset, offset + pageSize - 1);
+
+    if (error) {
+      if (isMissingClaimColumnOrTableError(error)) {
+        return { rows: [], tableMissing: true };
+      }
+      throw error;
+    }
+
+    const batch = (data || []) as unknown as Array<Record<string, unknown>>;
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  return { rows: allRows, tableMissing: false };
 }
 
 async function fallbackLoadClaimBuckets(admin: SupabaseClient, workClaimPrefix: string) {
@@ -807,8 +937,344 @@ async function fallbackLoadClaimBuckets(admin: SupabaseClient, workClaimPrefix: 
   return (data || []) as Array<{
     id: string;
     user_id: string;
-    content: { cisfNoNorm?: string; claims?: Array<Record<string, unknown>> };
+    created_at?: string;
+    updated_at?: string;
+    content: { cisfNoNorm?: string; ownerScope?: string; claims?: Array<Record<string, unknown>> };
   }>;
+}
+
+function scoreSurvivorClaimRow(
+  row: Record<string, unknown>,
+  canonicalKey: string
+): [number, number, number, number, string] {
+  const amountPassed = roundCurrency(Number(row.amount_passed) || 0);
+  const detailRichness =
+    (String(row.claim_status_override || '').trim() ? 1 : 0) +
+    (String(row.remarks || '').trim() ? 1 : 0) +
+    (String(row.hospital_name || '').trim() ? 1 : 0);
+  const canonicalBonus = String(row.claim_key || '') === canonicalKey ? 1 : 0;
+  const updatedMs = Date.parse(String(row.updated_at || row.created_at || '')) || 0;
+  return [amountPassed, detailRichness, canonicalBonus, updatedMs, String(row.id || '')];
+}
+
+function pickPreferredClaimRow(
+  rows: Array<Record<string, unknown>>,
+  canonicalKey: string
+): Record<string, unknown> {
+  return [...rows].sort((a, b) => {
+    const sa = scoreSurvivorClaimRow(a, canonicalKey);
+    const sb = scoreSurvivorClaimRow(b, canonicalKey);
+    for (let i = 0; i < 4; i++) {
+      if (sb[i] !== sa[i]) return (sb[i] as number) - (sa[i] as number);
+    }
+    return String(sb[4]).localeCompare(String(sa[4]));
+  })[0];
+}
+
+function assignCanonicalKeysToLegacyGroup<T extends Record<string, unknown>>(
+  rows: T[],
+  batchKeyFn: (row: T) => string
+): Array<{ row: T; canonicalKey: string }> {
+  const sorted = [...rows].sort((a, b) => {
+    const rowDiff = (Number(a.source_row) || 0) - (Number(b.source_row) || 0);
+    if (rowDiff !== 0) return rowDiff;
+    const createdDiff = String(a.created_at || '').localeCompare(String(b.created_at || ''));
+    if (createdDiff !== 0) return createdDiff;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+
+  const batchOccMap = new Map<string, number>();
+  return sorted.map((row) => {
+    const cisfNorm = normalizeCisfNo(String(row.cisf_no_norm || row.cisf_no || ''));
+    const baseSig = buildCanonicalClaimBaseSignature({
+      cisfNoNorm: cisfNorm,
+      accountHash: String(row.account_hash || ''),
+      rank: String(row.rank || '-'),
+      personnelName: String(row.personnel_name || ''),
+      amountClaimed: Number(row.amount_claimed) || 0,
+      claimRef: String(row.claim_ref || ''),
+    });
+
+    const existingKey = String(row.claim_key || '').trim();
+    if (isCanonicalClaimKey(existingKey, baseSig)) {
+      return { row, canonicalKey: existingKey };
+    }
+
+    if (baseSig.startsWith('REF:')) {
+      return { row, canonicalKey: baseSig };
+    }
+
+    const bGroup = batchKeyFn(row);
+    const occKey = `${bGroup}::${baseSig}`;
+    const nextOcc = (batchOccMap.get(occKey) || 0) + 1;
+    batchOccMap.set(occKey, nextOcc);
+    return { row, canonicalKey: `${baseSig}:${nextOcc}` };
+  });
+}
+
+async function deduplicateSharedClaimRegister(admin: SupabaseClient): Promise<{
+  primaryDuplicatesRemoved: number;
+  primaryKeysNormalized: number;
+  fallbackDuplicatesRemoved: number;
+  fallbackBucketsConsolidated: number;
+}> {
+  let primaryDuplicatesRemoved = 0;
+  let primaryKeysNormalized = 0;
+  let fallbackDuplicatesRemoved = 0;
+  let fallbackBucketsConsolidated = 0;
+
+  // 1. Primary medical_claims table deduplication & canonical key normalization
+  try {
+    const { rows, tableMissing } = await fetchAllPrimaryMedicalClaims(admin, '*');
+    if (!tableMissing && rows.length > 0) {
+      const assigned = assignCanonicalKeysToLegacyGroup(rows, (r) => {
+        const bid = String(r.batch_id || '').trim();
+        if (bid) return `batch:${bid}`;
+        return `legacy:${String(r.owner_scope || 'admin')}:${String(r.uploaded_by_user_id || '')}:${String(r.created_at || '').slice(0, 16)}`;
+      });
+
+      const byCanonical = new Map<string, Array<Record<string, unknown>>>();
+      for (const item of assigned) {
+        const list = byCanonical.get(item.canonicalKey) || [];
+        list.push(item.row);
+        byCanonical.set(item.canonicalKey, list);
+      }
+
+      const duplicateIdsToDelete: string[] = [];
+      const survivorsToNormalize: Array<{
+        id: string;
+        canonicalKey: string;
+        cisfNoNorm: string;
+      }> = [];
+
+      for (const [canonicalKey, groupRows] of byCanonical.entries()) {
+        const survivor =
+          groupRows.length === 1 ? groupRows[0] : pickPreferredClaimRow(groupRows, canonicalKey);
+        const survivorId = String(survivor.id || '');
+        for (const r of groupRows) {
+          const rid = String(r.id || '');
+          if (rid && rid !== survivorId) {
+            duplicateIdsToDelete.push(rid);
+          }
+        }
+        const curKey = String(survivor.claim_key || '');
+        const curScope = String(survivor.owner_scope || 'admin');
+        const normCisf = normalizeCisfNo(String(survivor.cisf_no_norm || survivor.cisf_no || ''));
+        if (curKey !== canonicalKey || curScope !== 'admin') {
+          survivorsToNormalize.push({
+            id: survivorId,
+            canonicalKey,
+            cisfNoNorm: normCisf,
+          });
+        }
+      }
+
+      for (let i = 0; i < duplicateIdsToDelete.length; i += 200) {
+        const slice = duplicateIdsToDelete.slice(i, i + 200);
+        const { error: delErr } = await admin.from('medical_claims').delete().in('id', slice);
+        if (delErr) throw delErr;
+      }
+      primaryDuplicatesRemoved = duplicateIdsToDelete.length;
+
+      for (const s of survivorsToNormalize) {
+        if (!s.id) continue;
+        const { error: updErr } = await admin
+          .from('medical_claims')
+          .update({
+            claim_key: s.canonicalKey,
+            cisf_no_norm: s.cisfNoNorm,
+            owner_scope: 'admin',
+          })
+          .eq('id', s.id);
+        if (updErr) throw updErr;
+        primaryKeysNormalized += 1;
+      }
+    }
+  } catch (err) {
+    console.warn('Primary medical_claims deduplication skipped/failed:', err);
+  }
+
+  // 2. Fallback user_work claim buckets deduplication & consolidation into shared WORK_CLAIM_PREFIX
+  try {
+    const [sharedBuckets, legacyUserBuckets] = await Promise.all([
+      fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+      fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+    ]);
+
+    const allBuckets = [...sharedBuckets, ...legacyUserBuckets];
+    if (allBuckets.length > 0) {
+      const taggedClaims: Array<{
+        bucketId: string;
+        userId: string;
+        cisfFallback: string;
+        claim: Record<string, unknown>;
+      }> = [];
+
+      for (const b of allBuckets) {
+        const bucketCisf = normalizeCisfNo(
+          String(b.content?.cisfNoNorm || b.id.split('::cisf::').pop() || '')
+        );
+        const claims = Array.isArray(b.content?.claims) ? b.content.claims : [];
+        for (const c of claims) {
+          taggedClaims.push({
+            bucketId: b.id,
+            userId: b.user_id,
+            cisfFallback: bucketCisf,
+            claim: c,
+          });
+        }
+      }
+
+      const mappedClaims: Array<Record<string, unknown>> = taggedClaims.map((tc) => ({
+        ...tc.claim,
+        __bucketId: tc.bucketId,
+        __cisfFallback: tc.cisfFallback,
+      }));
+      const assigned = assignCanonicalKeysToLegacyGroup(
+        mappedClaims,
+        (r) =>
+          `${String(r.__bucketId || '')}::${String(r.batch_id || String(r.created_at || '').slice(0, 16))}`
+      );
+
+      const hasLegacyOrOverlap =
+        legacyUserBuckets.length > 0 ||
+        (() => {
+          const seen = new Set<string>();
+          for (const item of assigned) {
+            if (String(item.row.claim_key || '') !== item.canonicalKey) return true;
+            if (seen.has(item.canonicalKey)) return true;
+            seen.add(item.canonicalKey);
+          }
+          return false;
+        })();
+
+      if (hasLegacyOrOverlap) {
+        const byCanonical = new Map<string, Array<Record<string, unknown>>>();
+        for (const item of assigned) {
+          const list = byCanonical.get(item.canonicalKey) || [];
+          list.push(item.row);
+          byCanonical.set(item.canonicalKey, list);
+        }
+
+        const groupedConsolidated = new Map<string, Array<Record<string, unknown>>>();
+        let fallbackTotalCount = 0;
+
+        for (const [canonicalKey, groupRows] of byCanonical.entries()) {
+          if (groupRows.length > 1) {
+            fallbackDuplicatesRemoved += groupRows.length - 1;
+          }
+          const survivor =
+            groupRows.length === 1 ? groupRows[0] : pickPreferredClaimRow(groupRows, canonicalKey);
+          const cleanSurvivor = { ...survivor };
+          delete cleanSurvivor.__bucketId;
+          delete cleanSurvivor.__cisfFallback;
+
+          const normCisf = normalizeCisfNo(
+            String(cleanSurvivor.cisf_no_norm || survivor.__cisfFallback || cleanSurvivor.cisf_no || '')
+          );
+          cleanSurvivor.claim_key = canonicalKey;
+          cleanSurvivor.cisf_no_norm = normCisf;
+          cleanSurvivor.owner_scope = 'admin';
+          if (!cleanSurvivor.id) {
+            cleanSurvivor.id = deterministicFallbackUuid(canonicalKey);
+          }
+
+          const arr = groupedConsolidated.get(normCisf) || [];
+          arr.push(cleanSurvivor);
+          groupedConsolidated.set(normCisf, arr);
+          fallbackTotalCount += 1;
+        }
+
+        const ownerFallbackUid =
+          sharedBuckets[0]?.user_id || legacyUserBuckets[0]?.user_id || null;
+        const upsertRows: Array<Record<string, unknown>> = [];
+        const nextIds = new Set<string>();
+
+        if (ownerFallbackUid) {
+          for (const [normCisf, claims] of groupedConsolidated.entries()) {
+            const rowId = `${WORK_CLAIM_PREFIX}${normCisf}`;
+            nextIds.add(rowId);
+            upsertRows.push({
+              id: rowId,
+              user_id: ownerFallbackUid,
+              title: '__CLAIM_PORTAL_CLAIMS__',
+              content: {
+                cisfNoNorm: normCisf,
+                ownerScope: 'admin',
+                claims: claims.sort((a, b) => (Number(a.source_row) || 0) - (Number(b.source_row) || 0)),
+              },
+            });
+          }
+
+          for (let i = 0; i < upsertRows.length; i += 100) {
+            const { error: upErr } = await admin
+              .from('user_work')
+              .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
+            if (upErr) throw upErr;
+          }
+        }
+
+        const legacyIds = legacyUserBuckets.map((b) => b.id);
+        const staleSharedIds = sharedBuckets
+          .map((b) => b.id)
+          .filter((id) => !nextIds.has(id));
+        const toDelete = [...legacyIds, ...staleSharedIds];
+        for (let i = 0; i < toDelete.length; i += 100) {
+          await admin.from('user_work').delete().in('id', toDelete.slice(i, i + 100));
+        }
+        fallbackBucketsConsolidated = toDelete.length + (fallbackTotalCount > 0 ? 0 : 0);
+      }
+    }
+  } catch (err) {
+    console.warn('Fallback user_work deduplication skipped/failed:', err);
+  }
+
+  return {
+    primaryDuplicatesRemoved,
+    primaryKeysNormalized,
+    fallbackDuplicatesRemoved,
+    fallbackBucketsConsolidated,
+  };
+}
+
+async function runDeduplicateWithLock(admin: SupabaseClient) {
+  return withClaimWriteLock(() => deduplicateSharedClaimRegister(admin));
+}
+
+async function loadAllExistingClaimsMap(admin: SupabaseClient): Promise<{
+  mode: 'primary' | 'fallback';
+  byKey: Map<string, Record<string, unknown>>;
+  fallbackBuckets: Array<{
+    id: string;
+    user_id: string;
+    content: { cisfNoNorm?: string; ownerScope?: string; claims?: Array<Record<string, unknown>> };
+  }>;
+}> {
+  const { rows, tableMissing } = await fetchAllPrimaryMedicalClaims(admin, '*');
+  if (!tableMissing) {
+    const byKey = new Map<string, Record<string, unknown>>();
+    for (const r of rows) {
+      if (r.claim_key) {
+        byKey.set(String(r.claim_key), r);
+      }
+    }
+    return { mode: 'primary', byKey, fallbackBuckets: [] };
+  }
+
+  const [sharedBuckets, legacyUserBuckets] = await Promise.all([
+    fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+    fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+  ]);
+  const allBuckets = [...sharedBuckets, ...legacyUserBuckets];
+  const byKey = new Map<string, Record<string, unknown>>();
+  for (const b of allBuckets) {
+    for (const c of b.content?.claims || []) {
+      if (c.claim_key) {
+        byKey.set(String(c.claim_key), c);
+      }
+    }
+  }
+  return { mode: 'fallback', byKey, fallbackBuckets: allBuckets };
 }
 
 async function fallbackQueryClaimsByCisf(
@@ -845,7 +1311,21 @@ async function fallbackQueryClaimsByCisf(
     }
   }
 
-  return combinedRows.sort((a, b) => {
+  const assigned = assignCanonicalKeysToLegacyGroup(
+    combinedRows,
+    (r) => String(r.batch_id || r.owner_scope || 'legacy')
+  );
+  const byCanonical = new Map<string, Array<Record<string, unknown>>>();
+  for (const item of assigned) {
+    const list = byCanonical.get(item.canonicalKey) || [];
+    list.push(item.row);
+    byCanonical.set(item.canonicalKey, list);
+  }
+  const dedupedRows = Array.from(byCanonical.entries()).map(([canonicalKey, group]) =>
+    group.length === 1 ? group[0] : pickPreferredClaimRow(group, canonicalKey)
+  );
+
+  return dedupedRows.sort((a, b) => {
     const rowDiff = (Number(a.source_row) || 0) - (Number(b.source_row) || 0);
     if (rowDiff !== 0) return rowDiff;
     return String(a.created_at || '').localeCompare(String(b.created_at || ''));
@@ -854,6 +1334,18 @@ async function fallbackQueryClaimsByCisf(
 
 export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
   const { getSupabaseEnv, createAdminClient, requireSupabaseAuth, requireAdminRole } = deps;
+
+  let initialDedupePromise: Promise<void> | null = null;
+  const ensureSharedRegisterDeduplicated = async (admin: SupabaseClient): Promise<void> => {
+    if (!initialDedupePromise) {
+      initialDedupePromise = runDeduplicateWithLock(admin)
+        .then(() => undefined)
+        .catch(() => {
+          initialDedupePromise = null;
+        });
+    }
+    await initialDedupePromise;
+  };
 
   const setNoStore = (_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
@@ -898,53 +1390,61 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         claimKey: scopeClaimKeyForOwner(row.claimKey, scope),
       }));
 
-      // Check existing claim_keys within the caller's scope for accurate Update/Insert breakdown
-      const existingKeys = new Set<string>();
+      // Check existing claims across the ENTIRE shared portal register (both update & replace modes)
+      const existingMap = new Map<string, Record<string, unknown>>();
       const admin = createAdminClient(url, serviceRoleKey);
-      if (admin && importMode === 'update' && scopedRows.length > 0) {
-        let checkedPrimary = false;
-        let useFallback = false;
-        const allKeys = scopedRows.map((r) => r.claimKey);
-        for (let i = 0; i < allKeys.length; i += 250) {
-          const slice = allKeys.slice(i, i + 250);
-          let query = admin
-            .from('medical_claims')
-            .select('claim_key')
-            .in('claim_key', slice);
-          if (scope.mode === 'user') {
-            query = query.eq('owner_scope', scope.ownerScope);
+      if (admin) {
+        try {
+          await ensureSharedRegisterDeduplicated(admin);
+          const existingStore = await loadAllExistingClaimsMap(admin);
+          for (const [k, v] of existingStore.byKey.entries()) {
+            existingMap.set(k, v);
           }
-          const { data: existingRows, error: exErr } = await query;
-          if (!exErr) {
-            checkedPrimary = true;
-            for (const row of existingRows || []) {
-              existingKeys.add(String(row.claim_key));
-            }
-          } else if (isMissingClaimColumnOrTableError(exErr)) {
-            useFallback = true;
-            break;
-          }
-        }
-        if (!checkedPrimary || useFallback) {
-          try {
-            const buckets = await fallbackLoadClaimBuckets(admin, scope.workClaimPrefix);
-            for (const b of buckets) {
-              for (const c of b.content?.claims || []) {
-                if (c.claim_key) existingKeys.add(String(c.claim_key));
-              }
-            }
-          } catch {
-            // ignore preview fallback lookup error
-          }
+        } catch {
+          // ignore preview lookup failure
         }
       }
 
       let willInsertCount = 0;
       let willUpdateCount = 0;
-      const previewRows = scopedRows.slice(0, 150).map((row) => {
-        const isUpdate = importMode === 'update' && existingKeys.has(row.claimKey);
-        if (isUpdate) willUpdateCount += 1;
-        else willInsertCount += 1;
+      let willSkipDuplicateCount = 0;
+      const incomingKeys = new Set<string>();
+      const duplicateRejectedPreview: RejectedClaimRow[] = [];
+
+      const previewRows = scopedRows.map((row) => {
+        incomingKeys.add(row.claimKey);
+        const existingRow = existingMap.get(row.claimKey);
+        let action: 'Insert' | 'Update' | 'Duplicate (Skip)' = 'Insert';
+        if (existingRow) {
+          const changed = haveClaimFieldsChanged(existingRow, {
+            cisf_no: row.cisfNo,
+            cisf_no_norm: row.cisfNoNorm,
+            rank: row.rank,
+            personnel_name: row.personnelName,
+            amount_claimed: row.amountClaimed,
+            amount_passed: row.amountPassed,
+            account_hash: row.accountHash,
+            claim_ref: row.claimRef,
+            claim_status_override: row.claimStatusOverride,
+            remarks: row.remarks,
+            hospital_name: row.hospitalName,
+          });
+          if (changed) {
+            action = 'Update';
+            willUpdateCount += 1;
+          } else {
+            action = 'Duplicate (Skip)';
+            willSkipDuplicateCount += 1;
+            duplicateRejectedPreview.push({
+              rowNumber: row.sourceRow,
+              cisfNo: row.cisfNo,
+              name: row.personnelName,
+              reason: 'Duplicate record — already exists in shared Claim Register (will be skipped)',
+            });
+          }
+        } else {
+          willInsertCount += 1;
+        }
 
         return {
           sourceRow: row.sourceRow,
@@ -957,17 +1457,27 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           claimStatus: row.derivedStatus,
           claimRef: row.claimRef,
           maskedAccount: row.maskedAccount,
-          action: importMode === 'replace' ? 'Replace' : isUpdate ? 'Update' : 'Insert',
+          action,
         };
       });
 
-      for (const row of scopedRows.slice(150)) {
-        if (importMode === 'update' && existingKeys.has(row.claimKey)) {
-          willUpdateCount += 1;
-        } else {
-          willInsertCount += 1;
+      let willRemoveCount = 0;
+      if (importMode === 'replace' && existingMap.size > 0) {
+        for (const existingKey of existingMap.keys()) {
+          if (!incomingKeys.has(existingKey)) willRemoveCount += 1;
         }
       }
+
+      const warnings = [...parsed.warnings];
+      if (willSkipDuplicateCount > 0) {
+        warnings.push(
+          `${willSkipDuplicateCount} record(s) already exist unchanged in the shared Claim Register and will be skipped without duplicating totals.`
+        );
+      }
+
+      const combinedRejected = [...parsed.rejectedRows, ...duplicateRejectedPreview].sort(
+        (a, b) => a.rowNumber - b.rowNumber
+      );
 
       res.json({
         ok: true,
@@ -975,14 +1485,16 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         mode: importMode,
         totalRows: parsed.totalDataRows,
         validCount: scopedRows.length,
-        rejectedCount: parsed.rejectedRows.length,
-        duplicateCount: parsed.duplicateCount,
+        rejectedCount: parsed.rejectedRows.length + willSkipDuplicateCount,
+        duplicateCount: parsed.duplicateCount + willSkipDuplicateCount,
         willInsertCount,
         willUpdateCount,
-        warnings: parsed.warnings,
+        willSkipDuplicateCount,
+        willRemoveCount,
+        warnings,
         previewTruncated: scopedRows.length > 150,
-        previewRows,
-        rejectedRows: parsed.rejectedRows.slice(0, 200),
+        previewRows: previewRows.slice(0, 150),
+        rejectedRows: combinedRejected.slice(0, 200),
       });
     } catch (err) {
       res.status(400).json({
@@ -1064,7 +1576,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         storagePath = null;
       }
 
-      const rpcPayloadRows = parsed.validRows.map((r) => ({
+      const allNormalizedRows = parsed.validRows.map((r) => ({
         claim_key: scopeClaimKeyForOwner(r.claimKey, scope),
         cisf_no: r.cisfNo,
         cisf_no_norm: r.cisfNoNorm,
@@ -1080,288 +1592,337 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         source_row: r.sourceRow,
       }));
 
-      const errorSummarySlice = parsed.rejectedRows.slice(0, 50);
+      // Serialize concurrent imports with async mutex + DB-level transaction lock
+      const importResult = await withClaimWriteLock(async () => {
+        await ensureSharedRegisterDeduplicated(admin);
 
-      let importedCount = 0;
-      let updatedCount = 0;
+        const existingStore = await loadAllExistingClaimsMap(admin);
+        const rowsToInsert: typeof allNormalizedRows = [];
+        const rowsToUpdate: typeof allNormalizedRows = [];
+        const skippedDuplicates: RejectedClaimRow[] = [];
 
-      // Primary path: Single Postgres transactional RPC with owner_scope & uploaded_by_user_id
-      let { data: rpcData, error: rpcErr } = await admin.rpc('import_medical_claims_batch', {
-        p_batch_id: batchId,
-        p_mode: importMode,
-        p_file_name: cleanName,
-        p_storage_path: storagePath,
-        p_imported_by: scope.username,
-        p_total_rows: parsed.totalDataRows,
-        p_rejected_count: parsed.rejectedRows.length,
-        p_duplicate_count: parsed.duplicateCount,
-        p_error_summary: errorSummarySlice,
-        p_rows: rpcPayloadRows,
-        p_owner_user_id: scope.uploadedByUserId,
-        p_owner_scope: scope.ownerScope,
-      });
+        for (const r of allNormalizedRows) {
+          const prev = existingStore.byKey.get(r.claim_key);
+          if (!prev) {
+            rowsToInsert.push(r);
+          } else if (haveClaimFieldsChanged(prev, r)) {
+            rowsToUpdate.push(r);
+          } else {
+            skippedDuplicates.push({
+              rowNumber: r.source_row,
+              cisfNo: r.cisf_no,
+              name: r.personnel_name,
+              reason: 'Duplicate record — already exists in shared Claim Register (skipped)',
+            });
+          }
+        }
 
-      // Backward compatibility for Admin if older 10-arg SQL RPC is deployed
-      if (rpcErr && scope.mode === 'admin' && isRpcMissingError(rpcErr)) {
-        const legacyRpc = await admin.rpc('import_medical_claims_batch', {
+        const totalRejectedCount = parsed.rejectedRows.length + skippedDuplicates.length;
+        const totalDuplicateCount = parsed.duplicateCount + skippedDuplicates.length;
+        const combinedRejectedRows = [...parsed.rejectedRows, ...skippedDuplicates].sort(
+          (a, b) => a.rowNumber - b.rowNumber
+        );
+        const errorSummarySlice = combinedRejectedRows.slice(0, 50);
+
+        let importedCount = rowsToInsert.length;
+        let updatedCount = rowsToUpdate.length;
+        let finalRejectedCount = totalRejectedCount;
+        let finalDuplicateCount = totalDuplicateCount;
+
+        // In update mode, only send new/changed rows to RPC so unchanged duplicates are never touched.
+        // In replace mode, send all normalized rows so Postgres deletes stale records outside the uploaded set
+        // and performs SQL-level diffing & skipping inside pg_advisory_xact_lock.
+        const rpcInputRows = importMode === 'replace' ? allNormalizedRows : [...rowsToInsert, ...rowsToUpdate];
+        const rpcBaseRejected =
+          importMode === 'replace' ? parsed.rejectedRows.length : totalRejectedCount;
+        const rpcBaseDuplicate =
+          importMode === 'replace' ? parsed.duplicateCount : totalDuplicateCount;
+        const rpcBaseErrorSummary =
+          importMode === 'replace' ? parsed.rejectedRows.slice(0, 50) : errorSummarySlice;
+
+        let { data: rpcData, error: rpcErr } = await admin.rpc('import_medical_claims_batch', {
           p_batch_id: batchId,
           p_mode: importMode,
           p_file_name: cleanName,
           p_storage_path: storagePath,
           p_imported_by: scope.username,
           p_total_rows: parsed.totalDataRows,
-          p_rejected_count: parsed.rejectedRows.length,
-          p_duplicate_count: parsed.duplicateCount,
-          p_error_summary: errorSummarySlice,
-          p_rows: rpcPayloadRows,
+          p_rejected_count: rpcBaseRejected,
+          p_duplicate_count: rpcBaseDuplicate,
+          p_error_summary: rpcBaseErrorSummary,
+          p_rows: rpcInputRows,
+          p_owner_user_id: scope.uploadedByUserId,
+          p_owner_scope: scope.ownerScope,
         });
-        rpcData = legacyRpc.data;
-        rpcErr = legacyRpc.error;
-      }
 
-      if (!rpcErr && rpcData) {
-        const resObj = rpcData as { imported_count?: number; updated_count?: number };
-        importedCount = Number(resObj.imported_count) || 0;
-        updatedCount = Number(resObj.updated_count) || 0;
-      } else if (isRpcMissingError(rpcErr) || isMissingClaimColumnOrTableError(rpcErr)) {
-        // Verify if medical_claims (+ owner_scope column for user mode) exists
-        const colProbe =
-          scope.mode === 'user' ? 'id, claim_key, owner_scope' : 'id, claim_key';
-        const { error: prevErr } = await admin.from('medical_claims').select(colProbe).limit(1);
+        // Backward compatibility if older 10-arg SQL RPC is deployed
+        if (rpcErr && scope.mode === 'admin' && isRpcMissingError(rpcErr)) {
+          const legacyRpc = await admin.rpc('import_medical_claims_batch', {
+            p_batch_id: batchId,
+            p_mode: importMode,
+            p_file_name: cleanName,
+            p_storage_path: storagePath,
+            p_imported_by: scope.username,
+            p_total_rows: parsed.totalDataRows,
+            p_rejected_count: rpcBaseRejected,
+            p_duplicate_count: rpcBaseDuplicate,
+            p_error_summary: rpcBaseErrorSummary,
+            p_rows: rpcInputRows,
+          });
+          rpcData = legacyRpc.data;
+          rpcErr = legacyRpc.error;
+        }
 
-        if (prevErr && isMissingClaimColumnOrTableError(prevErr)) {
-          // Seamless scoped fallback store inside existing user_work table
-          const nowIso = new Date().toISOString();
-          const existingBuckets = await fallbackLoadClaimBuckets(admin, scope.workClaimPrefix);
-          const bucketMap = new Map<string, Array<Record<string, unknown>>>();
-          for (const b of existingBuckets) {
-            const norm = String(b.content?.cisfNoNorm || b.id.replace(scope.workClaimPrefix, ''));
-            bucketMap.set(norm, Array.isArray(b.content?.claims) ? [...b.content.claims] : []);
-          }
-
-          const groupedNew = new Map<string, Array<Record<string, unknown>>>();
-          for (const r of rpcPayloadRows) {
-            const arr = groupedNew.get(r.cisf_no_norm) || [];
-            arr.push({
-              id: deterministicFallbackUuid(r.claim_key),
-              ...r,
-              batch_id: batchId,
-              owner_scope: scope.ownerScope,
-              uploaded_by_user_id: scope.uploadedByUserId,
-              created_at: nowIso,
-              updated_at: nowIso,
-            });
-            groupedNew.set(r.cisf_no_norm, arr);
-          }
-
-          if (importMode === 'replace') {
-            const oldIds = existingBuckets.map((b) => b.id);
-            const nextIds = new Set<string>();
-            const upsertRows: Array<Record<string, unknown>> = [];
-            for (const [cisfNorm, claims] of groupedNew.entries()) {
-              const rowId = `${scope.workClaimPrefix}${cisfNorm}`;
-              nextIds.add(rowId);
-              upsertRows.push({
-                id: rowId,
-                user_id: scope.uid,
-                title: '__CLAIM_PORTAL_CLAIMS__',
-                content: { cisfNoNorm: cisfNorm, ownerScope: scope.ownerScope, claims },
-              });
-            }
-            for (let i = 0; i < upsertRows.length; i += 100) {
-              const { error: upErr } = await admin
-                .from('user_work')
-                .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
-              if (upErr) throw upErr;
-            }
-            const toDelete = oldIds.filter((id) => !nextIds.has(id));
-            for (let i = 0; i < toDelete.length; i += 100) {
-              await admin.from('user_work').delete().in('id', toDelete.slice(i, i + 100));
-            }
-            importedCount = rpcPayloadRows.length;
-            updatedCount = 0;
+        if (!rpcErr && rpcData) {
+          const resObj = rpcData as {
+            diff_version?: number;
+            imported_count?: number;
+            updated_count?: number;
+            rejected_count?: number;
+            duplicate_count?: number;
+          };
+          if (Number(resObj.diff_version) >= 2) {
+            importedCount = Number(resObj.imported_count) || 0;
+            updatedCount = Number(resObj.updated_count) || 0;
+            finalRejectedCount = Number(resObj.rejected_count) ?? totalRejectedCount;
+            finalDuplicateCount = Number(resObj.duplicate_count) ?? totalDuplicateCount;
           } else {
-            const upsertRows: Array<Record<string, unknown>> = [];
-            for (const [cisfNorm, newClaims] of groupedNew.entries()) {
-              const existingClaims = bucketMap.get(cisfNorm) || [];
-              const byKey = new Map<string, Record<string, unknown>>();
-              for (const ec of existingClaims) {
-                byKey.set(String(ec.claim_key), ec);
-              }
-              for (const nc of newClaims) {
-                const k = String(nc.claim_key);
-                const prev = byKey.get(k);
-                if (prev) {
-                  updatedCount += 1;
-                  byKey.set(k, {
-                    ...prev,
-                    ...nc,
-                    id: prev.id || nc.id,
-                    created_at: prev.created_at || nowIso,
-                    updated_at: nowIso,
-                  });
-                } else {
-                  importedCount += 1;
-                  byKey.set(k, nc);
-                }
-              }
-              upsertRows.push({
-                id: `${scope.workClaimPrefix}${cisfNorm}`,
-                user_id: scope.uid,
-                title: '__CLAIM_PORTAL_CLAIMS__',
-                content: {
-                  cisfNoNorm: cisfNorm,
-                  ownerScope: scope.ownerScope,
-                  claims: Array.from(byKey.values()),
-                },
-              });
-            }
-            for (let i = 0; i < upsertRows.length; i += 100) {
-              const { error: upErr } = await admin
-                .from('user_work')
-                .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
-              if (upErr) throw upErr;
-            }
-          }
-
-          await admin.from('user_work').upsert(
-            {
-              id: `${scope.workHistoryPrefix}${batchId}`,
-              user_id: scope.uid,
-              title: '__CLAIM_PORTAL_HISTORY__',
-              content: {
-                id: batchId,
-                file_name: cleanName,
-                import_mode: importMode,
-                storage_path: storagePath,
-                total_rows: parsed.totalDataRows,
+            // Legacy RPC ran without diff_version=2: fix up history counts so duplicates are never reported as inserted/updated
+            importedCount = rowsToInsert.length;
+            updatedCount = rowsToUpdate.length;
+            finalRejectedCount = totalRejectedCount;
+            finalDuplicateCount = totalDuplicateCount;
+            await admin
+              .from('claim_import_history')
+              .update({
                 imported_count: importedCount,
                 updated_count: updatedCount,
-                rejected_count: parsed.rejectedRows.length,
-                duplicate_count: parsed.duplicateCount,
-                imported_by: scope.username,
-                owner_scope: scope.ownerScope,
-                uploaded_by_user_id: scope.uploadedByUserId,
-                status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
+                rejected_count: finalRejectedCount,
+                duplicate_count: finalDuplicateCount,
+                status: finalRejectedCount > 0 ? 'Partial' : 'Success',
                 error_summary: errorSummarySlice,
-                created_at: nowIso,
-              },
-            },
-            { onConflict: 'id' }
-          );
-        } else {
-          if (prevErr) throw prevErr;
-
-          // Staged rollback-safe fallback if SQL RPC isn't deployed yet
-          const stagedRows = rpcPayloadRows.map((r) => ({
-            ...r,
-            batch_id: batchId,
-            ...(scope.mode === 'user'
-              ? { uploaded_by_user_id: scope.uploadedByUserId, owner_scope: scope.ownerScope }
-              : {}),
-          }));
-
-          if (importMode === 'replace') {
-            const existingKeysBefore: string[] = [];
-            let prevQuery = admin.from('medical_claims').select('id, claim_key');
-            if (scope.mode === 'user') {
-              prevQuery = prevQuery.eq('owner_scope', scope.ownerScope);
-            }
-            const { data: allPrevRows, error: allPrevErr } = await prevQuery;
-            if (allPrevErr) throw allPrevErr;
-            for (const pr of allPrevRows || []) {
-              existingKeysBefore.push(String(pr.claim_key));
+              })
+              .eq('id', batchId);
+          }
+        } else if (isRpcMissingError(rpcErr) || isMissingClaimColumnOrTableError(rpcErr)) {
+          if (existingStore.mode === 'fallback') {
+            // Seamless shared fallback store inside user_work table (deduplicated & lock-serialized)
+            const nowIso = new Date().toISOString();
+            const bucketMap = new Map<string, Array<Record<string, unknown>>>();
+            for (const b of existingStore.fallbackBuckets) {
+              const norm = normalizeCisfNo(
+                String(b.content?.cisfNoNorm || b.id.split('::cisf::').pop() || '')
+              );
+              const existingArr = bucketMap.get(norm) || [];
+              bucketMap.set(norm, [...existingArr, ...(Array.isArray(b.content?.claims) ? b.content.claims : [])]);
             }
 
-            try {
-              for (let i = 0; i < stagedRows.length; i += 250) {
-                const chunk = stagedRows.slice(i, i + 250);
+            if (importMode === 'replace') {
+              const groupedNext = new Map<string, Array<Record<string, unknown>>>();
+              for (const r of allNormalizedRows) {
+                const prev = existingStore.byKey.get(r.claim_key);
+                const record =
+                  prev && !haveClaimFieldsChanged(prev, r)
+                    ? {
+                        ...prev,
+                        cisf_no_norm: r.cisf_no_norm,
+                        owner_scope: scope.ownerScope,
+                      }
+                    : {
+                        id: (prev?.id as string) || deterministicFallbackUuid(r.claim_key),
+                        ...r,
+                        batch_id: batchId,
+                        owner_scope: scope.ownerScope,
+                        uploaded_by_user_id: scope.uploadedByUserId,
+                        created_at: (prev?.created_at as string) || nowIso,
+                        updated_at: nowIso,
+                      };
+                const arr = groupedNext.get(r.cisf_no_norm) || [];
+                arr.push(record);
+                groupedNext.set(r.cisf_no_norm, arr);
+              }
+
+              const oldIds = existingStore.fallbackBuckets.map((b) => b.id);
+              const nextIds = new Set<string>();
+              const upsertRows: Array<Record<string, unknown>> = [];
+              for (const [cisfNorm, claims] of groupedNext.entries()) {
+                const rowId = `${WORK_CLAIM_PREFIX}${cisfNorm}`;
+                nextIds.add(rowId);
+                upsertRows.push({
+                  id: rowId,
+                  user_id: scope.uid,
+                  title: '__CLAIM_PORTAL_CLAIMS__',
+                  content: { cisfNoNorm: cisfNorm, ownerScope: scope.ownerScope, claims },
+                });
+              }
+              for (let i = 0; i < upsertRows.length; i += 100) {
                 const { error: upErr } = await admin
-                  .from('medical_claims')
-                  .upsert(chunk, { onConflict: 'claim_key' });
+                  .from('user_work')
+                  .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
                 if (upErr) throw upErr;
               }
-              let delQuery = admin.from('medical_claims').delete().neq('batch_id', batchId);
-              if (scope.mode === 'user') {
-                delQuery = delQuery.eq('owner_scope', scope.ownerScope);
-              } else {
-                delQuery = delQuery.eq('owner_scope', 'admin');
+              const toDelete = oldIds.filter((id) => !nextIds.has(id));
+              for (let i = 0; i < toDelete.length; i += 100) {
+                await admin.from('user_work').delete().in('id', toDelete.slice(i, i + 100));
               }
-              let { error: delErr } = await delQuery;
-              if (delErr && scope.mode === 'admin' && isMissingClaimColumnOrTableError(delErr)) {
-                const legacyDel = await admin
-                  .from('medical_claims')
-                  .delete()
-                  .neq('batch_id', batchId);
-                delErr = legacyDel.error;
+            } else {
+              const changedOrNew = [...rowsToInsert, ...rowsToUpdate];
+              const groupedChanged = new Map<string, Array<Record<string, unknown>>>();
+              for (const r of changedOrNew) {
+                const arr = groupedChanged.get(r.cisf_no_norm) || [];
+                arr.push({
+                  id: deterministicFallbackUuid(r.claim_key),
+                  ...r,
+                  batch_id: batchId,
+                  owner_scope: scope.ownerScope,
+                  uploaded_by_user_id: scope.uploadedByUserId,
+                  created_at: nowIso,
+                  updated_at: nowIso,
+                });
+                groupedChanged.set(r.cisf_no_norm, arr);
               }
-              if (delErr) throw delErr;
-              importedCount = stagedRows.length;
-              updatedCount = 0;
-            } catch (stageErr) {
-              const newlyInsertedKeys = stagedRows
-                .map((r) => r.claim_key)
-                .filter((k) => !existingKeysBefore.includes(k));
-              for (let i = 0; i < newlyInsertedKeys.length; i += 250) {
-                await admin
-                  .from('medical_claims')
-                  .delete()
-                  .in('claim_key', newlyInsertedKeys.slice(i, i + 250));
+
+              const upsertRows: Array<Record<string, unknown>> = [];
+              for (const [cisfNorm, deltaClaims] of groupedChanged.entries()) {
+                const existingClaims = bucketMap.get(cisfNorm) || [];
+                const byKey = new Map<string, Record<string, unknown>>();
+                for (const ec of existingClaims) {
+                  if (ec.claim_key) byKey.set(String(ec.claim_key), ec);
+                }
+                for (const nc of deltaClaims) {
+                  const k = String(nc.claim_key);
+                  const prev = byKey.get(k);
+                  byKey.set(
+                    k,
+                    prev
+                      ? {
+                          ...prev,
+                          ...nc,
+                          id: prev.id || nc.id,
+                          created_at: prev.created_at || nowIso,
+                          updated_at: nowIso,
+                        }
+                      : nc
+                  );
+                }
+                upsertRows.push({
+                  id: `${scope.workClaimPrefix}${cisfNorm}`,
+                  user_id: scope.uid,
+                  title: '__CLAIM_PORTAL_CLAIMS__',
+                  content: {
+                    cisfNoNorm: cisfNorm,
+                    ownerScope: scope.ownerScope,
+                    claims: Array.from(byKey.values()),
+                  },
+                });
               }
-              throw stageErr;
+
+              for (let i = 0; i < upsertRows.length; i += 100) {
+                const { error: upErr } = await admin
+                  .from('user_work')
+                  .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
+                if (upErr) throw upErr;
+              }
             }
+
+            await admin.from('user_work').upsert(
+              {
+                id: `${scope.workHistoryPrefix}${batchId}`,
+                user_id: scope.uid,
+                title: '__CLAIM_PORTAL_HISTORY__',
+                content: {
+                  id: batchId,
+                  file_name: cleanName,
+                  import_mode: importMode,
+                  storage_path: storagePath,
+                  total_rows: parsed.totalDataRows,
+                  imported_count: importedCount,
+                  updated_count: updatedCount,
+                  rejected_count: finalRejectedCount,
+                  duplicate_count: finalDuplicateCount,
+                  imported_by: scope.username,
+                  owner_scope: scope.ownerScope,
+                  uploaded_by_user_id: scope.uploadedByUserId,
+                  status: finalRejectedCount > 0 ? 'Partial' : 'Success',
+                  error_summary: errorSummarySlice,
+                  created_at: nowIso,
+                },
+              },
+              { onConflict: 'id' }
+            );
           } else {
-            const existingKeySet = new Set<string>();
-            const keys = stagedRows.map((r) => r.claim_key);
-            for (let i = 0; i < keys.length; i += 250) {
-              let exQuery = admin
-                .from('medical_claims')
-                .select('claim_key')
-                .in('claim_key', keys.slice(i, i + 250));
-              if (scope.mode === 'user') {
-                exQuery = exQuery.eq('owner_scope', scope.ownerScope);
+            // Staged rollback-safe fallback directly against medical_claims table
+            const deltaRows = [...rowsToInsert, ...rowsToUpdate].map((r) => ({
+              ...r,
+              batch_id: batchId,
+              uploaded_by_user_id: scope.uploadedByUserId,
+              owner_scope: scope.ownerScope,
+            }));
+
+            if (importMode === 'replace') {
+              const incomingKeySet = new Set(allNormalizedRows.map((r) => r.claim_key));
+              const staleIdsToDelete: string[] = [];
+              for (const [exKey, exRow] of existingStore.byKey.entries()) {
+                if (!incomingKeySet.has(exKey) && exRow.id) {
+                  staleIdsToDelete.push(String(exRow.id));
+                }
               }
-              const { data: exRows, error: exErr } = await exQuery;
-              if (exErr) throw exErr;
-              for (const row of exRows || []) {
-                existingKeySet.add(String(row.claim_key));
+
+              try {
+                for (let i = 0; i < deltaRows.length; i += 250) {
+                  const chunk = deltaRows.slice(i, i + 250);
+                  let { error: upErr } = await admin
+                    .from('medical_claims')
+                    .upsert(chunk, { onConflict: 'claim_key' });
+                  if (upErr && isMissingClaimColumnOrTableError(upErr)) {
+                    const legacyChunk = chunk.map(
+                      ({ uploaded_by_user_id: _u, owner_scope: _o, ...rest }) => rest
+                    );
+                    const retryUp = await admin
+                      .from('medical_claims')
+                      .upsert(legacyChunk, { onConflict: 'claim_key' });
+                    upErr = retryUp.error;
+                  }
+                  if (upErr) throw upErr;
+                }
+
+                for (let i = 0; i < staleIdsToDelete.length; i += 250) {
+                  const { error: delErr } = await admin
+                    .from('medical_claims')
+                    .delete()
+                    .in('id', staleIdsToDelete.slice(i, i + 250));
+                  if (delErr) throw delErr;
+                }
+              } catch (stageErr) {
+                const newlyInsertedKeys = rowsToInsert.map((r) => r.claim_key);
+                for (let i = 0; i < newlyInsertedKeys.length; i += 250) {
+                  await admin
+                    .from('medical_claims')
+                    .delete()
+                    .in('claim_key', newlyInsertedKeys.slice(i, i + 250));
+                }
+                throw stageErr;
+              }
+            } else {
+              for (let i = 0; i < deltaRows.length; i += 250) {
+                const chunk = deltaRows.slice(i, i + 250);
+                let { error: upErr } = await admin
+                  .from('medical_claims')
+                  .upsert(chunk, { onConflict: 'claim_key' });
+                if (upErr && isMissingClaimColumnOrTableError(upErr)) {
+                  const legacyChunk = chunk.map(
+                    ({ uploaded_by_user_id: _u, owner_scope: _o, ...rest }) => rest
+                  );
+                  const retryUp = await admin
+                    .from('medical_claims')
+                    .upsert(legacyChunk, { onConflict: 'claim_key' });
+                  upErr = retryUp.error;
+                }
+                if (upErr) throw upErr;
               }
             }
 
-            for (let i = 0; i < stagedRows.length; i += 250) {
-              const chunk = stagedRows.slice(i, i + 250);
-              const { error: upErr } = await admin
-                .from('medical_claims')
-                .upsert(chunk, { onConflict: 'claim_key' });
-              if (upErr) throw upErr;
-            }
-
-            updatedCount = stagedRows.filter((r) => existingKeySet.has(r.claim_key)).length;
-            importedCount = stagedRows.length - updatedCount;
-          }
-
-          const histInsertPayload = {
-            id: batchId,
-            file_name: cleanName,
-            import_mode: importMode,
-            storage_path: storagePath,
-            total_rows: parsed.totalDataRows,
-            imported_count: importedCount,
-            updated_count: updatedCount,
-            rejected_count: parsed.rejectedRows.length,
-            duplicate_count: parsed.duplicateCount,
-            imported_by: scope.username,
-            status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
-            error_summary: errorSummarySlice,
-            ...(scope.mode === 'user'
-              ? { uploaded_by_user_id: scope.uploadedByUserId, owner_scope: scope.ownerScope }
-              : {}),
-          };
-          const { error: histInsErr } = await admin
-            .from('claim_import_history')
-            .insert(histInsertPayload);
-          if (histInsErr && scope.mode === 'admin' && isMissingClaimColumnOrTableError(histInsErr)) {
-            await admin.from('claim_import_history').insert({
+            const histInsertPayload = {
               id: batchId,
               file_name: cleanName,
               import_mode: importMode,
@@ -1369,23 +1930,59 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               total_rows: parsed.totalDataRows,
               imported_count: importedCount,
               updated_count: updatedCount,
-              rejected_count: parsed.rejectedRows.length,
-              duplicate_count: parsed.duplicateCount,
+              rejected_count: finalRejectedCount,
+              duplicate_count: finalDuplicateCount,
               imported_by: scope.username,
-              status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
+              status: finalRejectedCount > 0 ? 'Partial' : 'Success',
               error_summary: errorSummarySlice,
-            });
+              uploaded_by_user_id: scope.uploadedByUserId,
+              owner_scope: scope.ownerScope,
+            };
+            const { error: histInsErr } = await admin
+              .from('claim_import_history')
+              .insert(histInsertPayload);
+            if (histInsErr && isMissingClaimColumnOrTableError(histInsErr)) {
+              await admin.from('claim_import_history').insert({
+                id: batchId,
+                file_name: cleanName,
+                import_mode: importMode,
+                storage_path: storagePath,
+                total_rows: parsed.totalDataRows,
+                imported_count: importedCount,
+                updated_count: updatedCount,
+                rejected_count: finalRejectedCount,
+                duplicate_count: finalDuplicateCount,
+                imported_by: scope.username,
+                status: finalRejectedCount > 0 ? 'Partial' : 'Success',
+                error_summary: errorSummarySlice,
+              });
+            }
           }
+        } else if (rpcErr) {
+          throw rpcErr;
         }
-      } else if (rpcErr) {
-        throw rpcErr;
+
+        return {
+          importedCount,
+          updatedCount,
+          rejectedCount: finalRejectedCount,
+          duplicateCount: finalDuplicateCount,
+          combinedRejectedRows,
+        };
+      });
+
+      const warnings = [...parsed.warnings];
+      if (importResult.duplicateCount > 0) {
+        warnings.push(
+          `${importResult.duplicateCount} duplicate record(s) already existed in the shared Claim Register and were skipped.`
+        );
       }
 
       await admin.from('audit_logs').insert({
         user_id: scope.uid,
         username: scope.username,
         action: 'CLAIM_EXCEL_IMPORT',
-        details: `[${scope.mode.toUpperCase()}] Imported ${cleanName} (${importMode}): ${importedCount} inserted, ${updatedCount} updated, ${parsed.rejectedRows.length} rejected`,
+        details: `[${scope.mode.toUpperCase()}] Imported ${cleanName} (${importMode}): ${importResult.importedCount} inserted, ${importResult.updatedCount} updated, ${importResult.rejectedCount} rejected (${importResult.duplicateCount} duplicates skipped)`,
         device: 'Web Browser',
       });
 
@@ -1395,25 +1992,25 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         fileName: cleanName,
         mode: importMode,
         totalRows: parsed.totalDataRows,
-        importedCount,
-        updatedCount,
-        rejectedCount: parsed.rejectedRows.length,
-        duplicateCount: parsed.duplicateCount,
+        importedCount: importResult.importedCount,
+        updatedCount: importResult.updatedCount,
+        rejectedCount: importResult.rejectedCount,
+        duplicateCount: importResult.duplicateCount,
         storageSaved: Boolean(storagePath),
-        warnings: parsed.warnings,
-        rejectedRows: parsed.rejectedRows.slice(0, 200),
+        warnings,
+        rejectedRows: importResult.combinedRejectedRows.slice(0, 200),
         historyEntry: {
           id: batchId,
           fileName: cleanName,
           importMode,
           storageSaved: Boolean(storagePath),
           totalRows: parsed.totalDataRows,
-          importedCount,
-          updatedCount,
-          rejectedCount: parsed.rejectedRows.length,
-          duplicateCount: parsed.duplicateCount,
+          importedCount: importResult.importedCount,
+          updatedCount: importResult.updatedCount,
+          rejectedCount: importResult.rejectedCount,
+          duplicateCount: importResult.duplicateCount,
           importedBy: scope.username,
-          status: parsed.rejectedRows.length > 0 ? 'Partial' : 'Success',
+          status: importResult.rejectedCount > 0 ? 'Partial' : 'Success',
           createdAt: new Date().toISOString(),
         },
       });
@@ -1446,52 +2043,52 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     const scope = buildClaimUploadScope(req.sbAuth!, forceUserScope);
 
     try {
-      const buildPrimaryHistQueries = (withOwnerScope: boolean) => {
-        let histQuery = admin
+      await ensureSharedRegisterDeduplicated(admin);
+
+      // All authenticated users & admins view complete shared upload history & deduplicated portal claim totals
+      const [{ data: histRows, error: histErr }, primaryAgg] = await Promise.all([
+        admin
           .from('claim_import_history')
           .select('*')
           .order('created_at', { ascending: false })
-          .limit(50);
-        let aggQuery = admin
-          .from('medical_claims')
-          .select('cisf_no_norm, amount_claimed, amount_passed');
+          .limit(100),
+        fetchAllPrimaryMedicalClaims(admin, 'cisf_no_norm, amount_claimed, amount_passed').catch(
+          (err) => ({ rows: [], tableMissing: isMissingClaimColumnOrTableError(err) })
+        ),
+      ]);
 
-        if (withOwnerScope) {
-          histQuery = histQuery.eq('owner_scope', scope.ownerScope);
-          aggQuery = aggQuery.eq('owner_scope', scope.ownerScope);
-        }
-        return Promise.all([histQuery, aggQuery]);
-      };
-
-      let [{ data: histRows, error: histErr }, { data: claimAggRows, error: aggErr }] =
-        await buildPrimaryHistQueries(true);
-
-      // Backward compatibility for Admin if older SQL table hasn't added owner_scope yet
-      if (
-        scope.mode === 'admin' &&
-        (isMissingClaimColumnOrTableError(histErr) || isMissingClaimColumnOrTableError(aggErr)) &&
-        !isMissingClaimTableError(histErr) &&
-        !isMissingClaimTableError(aggErr)
-      ) {
-        [{ data: histRows, error: histErr }, { data: claimAggRows, error: aggErr }] =
-          await buildPrimaryHistQueries(false);
-      }
-
-      if (
-        isMissingClaimColumnOrTableError(histErr) ||
-        isMissingClaimColumnOrTableError(aggErr)
-      ) {
-        const [{ data: histWork }, claimBuckets] = await Promise.all([
-          admin
-            .from('user_work')
-            .select('content, created_at')
-            .like('id', `${scope.workHistoryPrefix}%`)
-            .order('created_at', { ascending: false })
-            .limit(50),
-          fallbackLoadClaimBuckets(admin, scope.workClaimPrefix),
+      if (isMissingClaimColumnOrTableError(histErr) || primaryAgg.tableMissing) {
+        const [histWork, claimBuckets] = await Promise.all([
+          Promise.all([
+            admin
+              .from('user_work')
+              .select('content, created_at')
+              .like('id', `${WORK_HISTORY_PREFIX}%`)
+              .order('created_at', { ascending: false })
+              .limit(100),
+            admin
+              .from('user_work')
+              .select('content, created_at')
+              .like('id', `${WORK_USER_ROOT_PREFIX}%::history::%`)
+              .order('created_at', { ascending: false })
+              .limit(100),
+          ]).then(([a, b]) =>
+            [...(a.data || []), ...(b.data || [])]
+              .sort((x, y) => {
+                const cx = String((x.content as { created_at?: string })?.created_at || x.created_at || '');
+                const cy = String((y.content as { created_at?: string })?.created_at || y.created_at || '');
+                return cy.localeCompare(cx);
+              })
+              .slice(0, 100)
+          ),
+          Promise.all([
+            fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+            fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+          ]).then(([adminBuckets, userBuckets]) => [...adminBuckets, ...userBuckets]),
         ]);
 
         const uniquePersonnelSet = new Set<string>();
+        const seenClaimKeys = new Set<string>();
         let totalClaims = 0;
         let totalClaimed = 0;
         let totalPassed = 0;
@@ -1499,10 +2096,15 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
           if (claims.length > 0) {
             uniquePersonnelSet.add(
-              String(bucket.content?.cisfNoNorm || bucket.id.replace(scope.workClaimPrefix, ''))
+              normalizeCisfNo(
+                String(bucket.content?.cisfNoNorm || bucket.id.split('::cisf::').pop() || '')
+              )
             );
           }
           for (const r of claims) {
+            const k = String(r.claim_key || r.id || '');
+            if (k && seenClaimKeys.has(k)) continue;
+            if (k) seenClaimKeys.add(k);
             totalClaims += 1;
             totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
             totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
@@ -1542,13 +2144,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       }
 
       if (histErr) throw histErr;
-      if (aggErr) throw aggErr;
 
       const uniquePersonnelSet = new Set<string>();
       let totalClaimed = 0;
       let totalPassed = 0;
-      for (const r of claimAggRows || []) {
-        uniquePersonnelSet.add(String(r.cisf_no_norm || ''));
+      for (const r of primaryAgg.rows) {
+        uniquePersonnelSet.add(normalizeCisfNo(String(r.cisf_no_norm || '')));
         totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
         totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
       }
@@ -1572,7 +2173,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           createdAt: String(h.created_at || ''),
         })),
         stats: {
-          totalClaims: (claimAggRows || []).length,
+          totalClaims: primaryAgg.rows.length,
           uniquePersonnel: uniquePersonnelSet.size,
           totalClaimed,
           totalPassed,
@@ -1621,7 +2222,127 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
   );
 
-  // ---------- AUTHENTICATED USER CLAIM REGISTER ENDPOINTS (PER-USER ISOLATED) ----------
+  // Admin: on-demand safe deduplication of shared Claim Register
+  app.post(
+    '/api/admin/claims/deduplicate',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({
+          error: 'SUPABASE_SERVICE_ROLE_KEY is required to deduplicate claim records.',
+        });
+        return;
+      }
+
+      try {
+        const result = await withClaimWriteLock(() => deduplicateSharedClaimRegister(admin));
+        await admin.from('audit_logs').insert({
+          user_id: req.sbAuth!.uid,
+          username: req.sbAuth!.profile.username,
+          action: 'CLAIM_REGISTER_DEDUPLICATED',
+          details: `Admin deduplicated shared Claim Register: primaryRemoved=${result.primaryDuplicatesRemoved}, primaryNormalized=${result.primaryKeysNormalized}, fallbackRemoved=${result.fallbackDuplicatesRemoved}`,
+          device: 'Web Browser',
+        });
+        res.json({ ok: true, ...result });
+      } catch (err) {
+        console.error('Claim register deduplicate error:', err);
+        res.status(500).json({ error: 'Unable to deduplicate shared Claim Register.' });
+      }
+    }
+  );
+
+  // Admin: delete/manage any upload batch & its imported claim records
+  app.delete(
+    '/api/admin/claims/history/:batchId',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const batchId = String(req.params.batchId || '').trim();
+      if (!batchId) {
+        res.status(400).json({ error: 'Upload batch ID is required.' });
+        return;
+      }
+
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({
+          error: 'SUPABASE_SERVICE_ROLE_KEY is required to manage claim uploads.',
+        });
+        return;
+      }
+
+      try {
+        await withClaimWriteLock(async () => {
+          const { error: delClaimsErr } = await admin
+            .from('medical_claims')
+            .delete()
+            .eq('batch_id', batchId);
+          const { error: delHistErr } = await admin
+            .from('claim_import_history')
+            .delete()
+            .eq('id', batchId);
+
+          if (isMissingClaimTableError(delClaimsErr) || isMissingClaimTableError(delHistErr)) {
+            // Remove batch from fallback user_work store cleanly
+            const [histRowsRes, allClaimBuckets] = await Promise.all([
+              admin
+                .from('user_work')
+                .select('id, content')
+                .or(`id.eq.${WORK_HISTORY_PREFIX}${batchId},id.like.${WORK_USER_ROOT_PREFIX}%::history::${batchId}`),
+              Promise.all([
+                fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+                fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+              ]).then(([a, b]) => [...a, ...b]),
+            ]);
+
+            const histIds = (histRowsRes.data || []).map((r: { id: string }) => r.id);
+            if (histIds.length > 0) {
+              await admin.from('user_work').delete().in('id', histIds);
+            }
+
+            for (const bucket of allClaimBuckets) {
+              const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+              const remaining = claims.filter((c) => String(c.batch_id || '') !== batchId);
+              if (remaining.length !== claims.length) {
+                if (remaining.length === 0) {
+                  await admin.from('user_work').delete().eq('id', bucket.id);
+                } else {
+                  await admin
+                    .from('user_work')
+                    .update({ content: { ...bucket.content, claims: remaining } })
+                    .eq('id', bucket.id);
+                }
+              }
+            }
+          } else {
+            if (delClaimsErr) throw delClaimsErr;
+            if (delHistErr) throw delHistErr;
+          }
+        });
+
+        await admin.from('audit_logs').insert({
+          user_id: req.sbAuth!.uid,
+          username: req.sbAuth!.profile.username,
+          action: 'CLAIM_BATCH_DELETED',
+          details: `Admin deleted claim upload batch ${batchId}`,
+          device: 'Web Browser',
+        });
+
+        res.json({ ok: true, batchId });
+      } catch (err) {
+        console.error('Delete claim batch error:', err);
+        res.status(500).json({ error: 'Unable to delete claim upload batch.' });
+      }
+    }
+  );
+
+  // ---------- AUTHENTICATED USER & SHARED CLAIM REGISTER ENDPOINTS ----------
   app.post(
     '/api/claims/register/preview',
     setNoStore,
@@ -1654,6 +2375,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     admin: SupabaseClient,
     normCisf: string
   ): Promise<Array<Record<string, unknown>>> {
+    await ensureSharedRegisterDeduplicated(admin);
+
     const [primaryRes, fallbackRows] = await Promise.all([
       admin
         .from('medical_claims')
@@ -1668,11 +2391,11 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       const list = (primaryRes.data || []) as Array<Record<string, unknown>>;
       if (list.length === 0) return fallbackRows;
       if (fallbackRows.length === 0) return list;
-      const seenIds = new Set(list.map((r) => String(r.claim_key || r.id || '')));
+      const seenKeys = new Set(list.map((r) => String(r.claim_key || r.id || '')));
       const merged = [...list];
       for (const fr of fallbackRows) {
         const key = String(fr.claim_key || fr.id || '');
-        if (!key || !seenIds.has(key)) merged.push(fr);
+        if (!key || !seenKeys.has(key)) merged.push(fr);
       }
       return merged;
     }
@@ -1711,13 +2434,16 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     const { cisfNo, accountNo } = req.body as { cisfNo?: string; accountNo?: string };
-    const normCisf = normalizeCisfNo(String(cisfNo || ''));
-    const normAccount = normalizeAccountNo(String(accountNo || ''));
+    const cleanCisf = String(cisfNo ?? '').trim();
+    const cleanAccount = String(accountNo ?? '').trim();
 
-    if (!normCisf || !normAccount) {
-      res.status(400).json({ error: 'Please enter both CISF Number and Account Number.' });
+    if (!/^\d{9}$/.test(cleanCisf) || !/^\d{11}$/.test(cleanAccount)) {
+      res.status(400).json({ error: 'Invalid CISF No. or Account No.' });
       return;
     }
+
+    const normCisf = cleanCisf;
+    const normAccount = cleanAccount;
 
     const failKey = `${ip}:${normCisf}`;
     const failCheck = checkRateLimit(
@@ -1756,8 +2482,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
       if (matchedRows.length === 0) {
         recordFailedAttempt(failKey);
-        res.status(401).json({
-          error: 'Invalid CISF Number or Account Number. Please check your details and try again.',
+        res.status(404).json({
+          error: 'Record Not Found. Please Contact Your Unit Administrator.',
         });
         return;
       }

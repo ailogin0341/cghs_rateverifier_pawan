@@ -227,7 +227,7 @@ export interface ClaimPreviewRow {
   claimStatus: MedicalClaimStatus;
   claimRef: string;
   maskedAccount: string;
-  action: 'Insert' | 'Update' | 'Replace';
+  action: 'Insert' | 'Update' | 'Replace' | 'Duplicate (Skip)';
 }
 
 export interface ClaimRejectedRow {
@@ -247,6 +247,8 @@ export interface ClaimPreviewResponse {
   duplicateCount: number;
   willInsertCount: number;
   willUpdateCount: number;
+  willSkipDuplicateCount?: number;
+  willRemoveCount?: number;
   warnings: string[];
   previewTruncated: boolean;
   previewRows: ClaimPreviewRow[];

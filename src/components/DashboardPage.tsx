@@ -352,9 +352,7 @@ export function DashboardPage({
               <span>Claim Register Upload (.xlsx / .xls)</span>
             </h3>
             <p className="text-xs text-slate-600 mt-1">
-              {currentUser.role === 'admin'
-                ? 'Upload, preview, and update/replace portal medical claim Excel registers.'
-                : 'Upload your Excel claim registers and view your own upload history and claim totals.'}
+              Upload, preview, and update/replace portal medical claim Excel registers and view all upload history.
             </p>
           </div>
           <button

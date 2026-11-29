@@ -6,6 +6,7 @@ import {
   FileSpreadsheet,
   History,
   RefreshCw,
+  Trash2,
   Upload,
   XCircle,
 } from 'lucide-react';
@@ -84,6 +85,8 @@ export function AdminClaimUploadPage({
     totalPending: 0,
   });
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [confirmDeleteBatchId, setConfirmDeleteBatchId] = useState<string | null>(null);
+  const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -229,8 +232,11 @@ export function AdminClaimUploadPage({
         'CLAIM_EXCEL_IMPORT',
         `Imported ${data.fileName || selectedFileName} (${importMode}): ${data.importedCount ?? 0} inserted, ${data.updatedCount ?? 0} updated, ${data.rejectedCount ?? 0} rejected`
       );
+      const skippedDup = data.duplicateCount ?? 0;
       onToast(
-        `Claim register imported (${data.importedCount ?? 0} added, ${data.updatedCount ?? 0} updated).`,
+        skippedDup > 0
+          ? `Claim register processed (${data.importedCount ?? 0} added, ${data.updatedCount ?? 0} updated, ${skippedDup} duplicates skipped).`
+          : `Claim register imported (${data.importedCount ?? 0} added, ${data.updatedCount ?? 0} updated).`,
         'success'
       );
 
@@ -250,6 +256,32 @@ export function AdminClaimUploadPage({
     setStagedBase64('');
     setPreview(null);
     setErrorMsg(null);
+  };
+
+  const handleDeleteBatch = async (item: ClaimImportHistoryItem) => {
+    if (portalRole !== 'admin' || deletingBatchId) return;
+    setDeletingBatchId(item.id);
+    try {
+      const resp = await sbFetch(`/api/admin/claims/history/${encodeURIComponent(item.id)}`, {
+        method: 'DELETE',
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || !data.ok) {
+        onToast(data.error || 'Failed to delete claim upload batch.', 'error');
+        return;
+      }
+      setConfirmDeleteBatchId(null);
+      onLogAudit(
+        'CLAIM_BATCH_DELETED',
+        `Deleted upload batch ${item.fileName} (${item.id}) uploaded by ${item.importedBy || 'unknown'}`
+      );
+      onToast(`Removed upload batch: ${item.fileName}`, 'success');
+      await fetchHistoryAndStats();
+    } catch {
+      onToast('Unable to delete claim upload batch.', 'error');
+    } finally {
+      setDeletingBatchId(null);
+    }
   };
 
   if (!supabaseEnabled) {
@@ -275,11 +307,6 @@ export function AdminClaimUploadPage({
                 Strictly reads <strong>Col A</strong> (CISF No.), <strong>Col B</strong> (Rank),{' '}
                 <strong>Col C</strong> (Name), <strong>Col H</strong> (Amount Claimed),{' '}
                 <strong>Col K</strong> (Amount Passed), and <strong>Col L</strong> (Account No.).
-                {portalRole === 'user' && (
-                  <span className="block mt-1 text-blue-800 font-medium">
-                    Uploads are isolated to your account. You can only view, update, or replace your own uploaded claim registers.
-                  </span>
-                )}
               </p>
             </div>
           </div>
@@ -416,7 +443,7 @@ export function AdminClaimUploadPage({
             <div className="flex items-center justify-between gap-2 mb-4">
               <h3 className="font-display font-bold text-slate-900 text-base flex items-center gap-2">
                 <Database className="w-5 h-5 text-blue-700" />
-                <span>{portalRole === 'user' ? 'My Uploaded Claim Totals' : 'Portal Claim Totals'}</span>
+                <span>Portal Claim Totals</span>
               </h3>
               <button
                 type="button"
@@ -481,7 +508,20 @@ export function AdminClaimUploadPage({
                 Total Rows: <strong>{preview.totalRows}</strong> &middot; Valid:{' '}
                 <strong className="text-emerald-700">{preview.validCount}</strong> &middot; Will Insert:{' '}
                 <strong>{preview.willInsertCount}</strong> &middot; Will Update:{' '}
-                <strong>{preview.willUpdateCount}</strong> &middot; Rejected:{' '}
+                <strong>{preview.willUpdateCount}</strong>
+                {(preview.willSkipDuplicateCount ?? 0) > 0 && (
+                  <>
+                    {' '}&middot; Duplicates (Skip):{' '}
+                    <strong className="text-amber-700">{preview.willSkipDuplicateCount}</strong>
+                  </>
+                )}
+                {(preview.willRemoveCount ?? 0) > 0 && (
+                  <>
+                    {' '}&middot; Will Remove Stale:{' '}
+                    <strong className="text-amber-700">{preview.willRemoveCount}</strong>
+                  </>
+                )}
+                {' '}&middot; Rejected:{' '}
                 <strong className="text-red-700">{preview.rejectedCount}</strong>
               </p>
             </div>
@@ -560,7 +600,17 @@ export function AdminClaimUploadPage({
                     </td>
                     <td className="px-4 py-2 font-mono text-slate-600">{row.maskedAccount}</td>
                     <td className="px-4 py-2 text-slate-800 font-medium">{row.claimStatus}</td>
-                    <td className="px-4 py-2 font-semibold text-blue-700">{row.action}</td>
+                    <td
+                      className={`px-4 py-2 font-semibold ${
+                        row.action === 'Duplicate (Skip)'
+                          ? 'text-amber-700'
+                          : row.action === 'Insert'
+                            ? 'text-emerald-700'
+                            : 'text-blue-700'
+                      }`}
+                    >
+                      {row.action}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -613,7 +663,7 @@ export function AdminClaimUploadPage({
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
           <h3 className="font-display font-bold text-slate-900 text-base flex items-center gap-2">
             <History className="w-5 h-5 text-slate-700" />
-            <span>{portalRole === 'user' ? 'My Claim Register Upload History' : 'Claim Excel Upload History'}</span>
+            <span>Claim Excel Upload History</span>
           </h3>
         </div>
 
@@ -634,6 +684,9 @@ export function AdminClaimUploadPage({
                   <th className="px-4 py-3 text-right">Rejected</th>
                   <th className="px-4 py-3">Uploaded By</th>
                   <th className="px-4 py-3">Status</th>
+                  {portalRole === 'admin' && (
+                    <th className="px-4 py-3 text-right">Action</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -659,11 +712,48 @@ export function AdminClaimUploadPage({
                     </td>
                     <td className="px-4 py-2.5 text-slate-700">{item.importedBy || '-'}</td>
                     <td className="px-4 py-2.5 font-semibold text-slate-800">{item.status}</td>
+                    {portalRole === 'admin' && (
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        {confirmDeleteBatchId === item.id ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={deletingBatchId === item.id}
+                              onClick={() => void handleDeleteBatch(item)}
+                              className="px-2 py-1 rounded bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-semibold text-[11px]"
+                            >
+                              {deletingBatchId === item.id ? 'Deleting...' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingBatchId === item.id}
+                              onClick={() => setConfirmDeleteBatchId(null)}
+                              className="px-2 py-1 rounded border border-slate-300 hover:bg-slate-100 text-slate-700 font-medium text-[11px]"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteBatchId(item.id)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-200 text-red-700 hover:bg-red-50 font-medium text-[11px]"
+                            title="Delete upload batch"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
                 {history.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
+                    <td
+                      colSpan={portalRole === 'admin' ? 9 : 8}
+                      className="px-4 py-8 text-center text-slate-500"
+                    >
                       No Medical Claim Excel uploads recorded yet.
                     </td>
                   </tr>

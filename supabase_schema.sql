@@ -633,7 +633,7 @@ BEGIN
   END IF;
 END $$;
 
--- Atomic transactional staging & import function for medical claims (supports Admin & per-User isolation)
+-- Atomic transactional staging & import function for medical claims (shared register with lock & duplicate diffing)
 CREATE OR REPLACE FUNCTION public.import_medical_claims_batch(
   p_batch_id TEXT,
   p_mode TEXT,
@@ -656,9 +656,15 @@ AS $$
 DECLARE
   v_inserted_count INTEGER := 0;
   v_updated_count INTEGER := 0;
+  v_skipped_dup_count INTEGER := 0;
   v_elem JSONB;
-  v_existed BOOLEAN;
+  v_existing RECORD;
+  v_changed BOOLEAN;
   v_scope TEXT := COALESCE(NULLIF(TRIM(p_owner_scope), ''), 'admin');
+  v_extra_errors JSONB := '[]'::jsonb;
+  v_final_rejected_count INTEGER;
+  v_final_duplicate_count INTEGER;
+  v_final_errors JSONB;
 BEGIN
   IF p_mode NOT IN ('replace', 'update') THEN
     RAISE EXCEPTION 'Invalid import mode: %', p_mode;
@@ -668,82 +674,124 @@ BEGIN
     RAISE EXCEPTION 'Validated claim rows array is required.';
   END IF;
 
+  -- Serialize concurrent imports across all users/admins at the database transaction level
+  PERFORM pg_advisory_xact_lock(hashtext('cisf_medical_claims_import_lock'));
+
   IF p_mode = 'replace' THEN
-    IF v_scope = 'admin' THEN
-      DELETE FROM public.medical_claims WHERE owner_scope = 'admin' OR owner_scope IS NULL;
-    ELSE
-      DELETE FROM public.medical_claims
-      WHERE owner_scope = v_scope
-        AND (p_owner_user_id IS NULL OR uploaded_by_user_id = p_owner_user_id);
-    END IF;
+    DELETE FROM public.medical_claims
+    WHERE claim_key NOT IN (
+      SELECT COALESCE(r->>'claim_key', '') FROM jsonb_array_elements(p_rows) AS r
+    );
   END IF;
 
   FOR v_elem IN SELECT * FROM jsonb_array_elements(p_rows)
   LOOP
-    SELECT EXISTS (
-      SELECT 1 FROM public.medical_claims WHERE claim_key = (v_elem->>'claim_key')
-    ) INTO v_existed;
+    SELECT *
+    INTO v_existing
+    FROM public.medical_claims
+    WHERE claim_key = (v_elem->>'claim_key')
+    LIMIT 1;
 
-    INSERT INTO public.medical_claims (
-      claim_key,
-      cisf_no,
-      cisf_no_norm,
-      rank,
-      personnel_name,
-      amount_claimed,
-      amount_passed,
-      account_hash,
-      claim_ref,
-      claim_status_override,
-      remarks,
-      hospital_name,
-      source_row,
-      batch_id,
-      uploaded_by_user_id,
-      owner_scope
-    )
-    VALUES (
-      v_elem->>'claim_key',
-      v_elem->>'cisf_no',
-      v_elem->>'cisf_no_norm',
-      COALESCE(NULLIF(v_elem->>'rank', ''), '-'),
-      v_elem->>'personnel_name',
-      COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0),
-      COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0),
-      v_elem->>'account_hash',
-      COALESCE(v_elem->>'claim_ref', ''),
-      COALESCE(v_elem->>'claim_status_override', ''),
-      COALESCE(v_elem->>'remarks', ''),
-      COALESCE(v_elem->>'hospital_name', ''),
-      COALESCE((v_elem->>'source_row')::INTEGER, 0),
-      p_batch_id,
-      p_owner_user_id,
-      v_scope
-    )
-    ON CONFLICT (claim_key) DO UPDATE SET
-      cisf_no = EXCLUDED.cisf_no,
-      cisf_no_norm = EXCLUDED.cisf_no_norm,
-      rank = EXCLUDED.rank,
-      personnel_name = EXCLUDED.personnel_name,
-      amount_claimed = EXCLUDED.amount_claimed,
-      amount_passed = EXCLUDED.amount_passed,
-      account_hash = EXCLUDED.account_hash,
-      claim_ref = EXCLUDED.claim_ref,
-      claim_status_override = EXCLUDED.claim_status_override,
-      remarks = EXCLUDED.remarks,
-      hospital_name = EXCLUDED.hospital_name,
-      source_row = EXCLUDED.source_row,
-      batch_id = EXCLUDED.batch_id,
-      uploaded_by_user_id = COALESCE(EXCLUDED.uploaded_by_user_id, public.medical_claims.uploaded_by_user_id),
-      owner_scope = EXCLUDED.owner_scope,
-      updated_at = NOW();
+    IF NOT FOUND THEN
+      INSERT INTO public.medical_claims (
+        claim_key,
+        cisf_no,
+        cisf_no_norm,
+        rank,
+        personnel_name,
+        amount_claimed,
+        amount_passed,
+        account_hash,
+        claim_ref,
+        claim_status_override,
+        remarks,
+        hospital_name,
+        source_row,
+        batch_id,
+        uploaded_by_user_id,
+        owner_scope
+      )
+      VALUES (
+        v_elem->>'claim_key',
+        v_elem->>'cisf_no',
+        v_elem->>'cisf_no_norm',
+        COALESCE(NULLIF(v_elem->>'rank', ''), '-'),
+        v_elem->>'personnel_name',
+        COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0),
+        COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0),
+        v_elem->>'account_hash',
+        COALESCE(v_elem->>'claim_ref', ''),
+        COALESCE(v_elem->>'claim_status_override', ''),
+        COALESCE(v_elem->>'remarks', ''),
+        COALESCE(v_elem->>'hospital_name', ''),
+        COALESCE((v_elem->>'source_row')::INTEGER, 0),
+        p_batch_id,
+        p_owner_user_id,
+        v_scope
+      )
+      ON CONFLICT (claim_key) DO NOTHING;
 
-    IF v_existed THEN
-      v_updated_count := v_updated_count + 1;
-    ELSE
       v_inserted_count := v_inserted_count + 1;
+    ELSE
+      v_changed := (
+        COALESCE(TRIM(v_existing.cisf_no), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'cisf_no'), '')
+        OR COALESCE(TRIM(v_existing.cisf_no_norm), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'cisf_no_norm'), '')
+        OR COALESCE(NULLIF(TRIM(v_existing.rank), ''), '-') IS DISTINCT FROM COALESCE(NULLIF(TRIM(v_elem->>'rank'), ''), '-')
+        OR COALESCE(TRIM(v_existing.personnel_name), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'personnel_name'), '')
+        OR COALESCE(v_existing.amount_claimed, 0) IS DISTINCT FROM COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0)
+        OR COALESCE(v_existing.amount_passed, 0) IS DISTINCT FROM COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0)
+        OR COALESCE(TRIM(v_existing.account_hash), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'account_hash'), '')
+        OR COALESCE(TRIM(v_existing.claim_ref), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'claim_ref'), '')
+        OR COALESCE(TRIM(v_existing.claim_status_override), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'claim_status_override'), '')
+        OR COALESCE(TRIM(v_existing.remarks), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'remarks'), '')
+        OR COALESCE(TRIM(v_existing.hospital_name), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'hospital_name'), '')
+      );
+
+      IF v_changed THEN
+        UPDATE public.medical_claims SET
+          cisf_no = v_elem->>'cisf_no',
+          cisf_no_norm = v_elem->>'cisf_no_norm',
+          rank = COALESCE(NULLIF(v_elem->>'rank', ''), '-'),
+          personnel_name = v_elem->>'personnel_name',
+          amount_claimed = COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0),
+          amount_passed = COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0),
+          account_hash = v_elem->>'account_hash',
+          claim_ref = COALESCE(v_elem->>'claim_ref', ''),
+          claim_status_override = COALESCE(v_elem->>'claim_status_override', ''),
+          remarks = COALESCE(v_elem->>'remarks', ''),
+          hospital_name = COALESCE(v_elem->>'hospital_name', ''),
+          source_row = COALESCE((v_elem->>'source_row')::INTEGER, 0),
+          batch_id = p_batch_id,
+          uploaded_by_user_id = COALESCE(p_owner_user_id, public.medical_claims.uploaded_by_user_id),
+          owner_scope = v_scope,
+          updated_at = NOW()
+        WHERE id = v_existing.id;
+
+        v_updated_count := v_updated_count + 1;
+      ELSE
+        v_skipped_dup_count := v_skipped_dup_count + 1;
+        IF jsonb_array_length(COALESCE(p_error_summary, '[]'::jsonb) || v_extra_errors) < 50 THEN
+          v_extra_errors := v_extra_errors || jsonb_build_array(jsonb_build_object(
+            'rowNumber', COALESCE((v_elem->>'source_row')::INTEGER, 0),
+            'cisfNo', COALESCE(v_elem->>'cisf_no', '-'),
+            'name', COALESCE(v_elem->>'personnel_name', '-'),
+            'reason', 'Duplicate record — already exists in shared Claim Register (skipped)'
+          ));
+        END IF;
+      END IF;
     END IF;
   END LOOP;
+
+  v_final_rejected_count := COALESCE(p_rejected_count, 0) + v_skipped_dup_count;
+  v_final_duplicate_count := COALESCE(p_duplicate_count, 0) + v_skipped_dup_count;
+  v_final_errors := (
+    SELECT COALESCE(jsonb_agg(item), '[]'::jsonb)
+    FROM (
+      SELECT item
+      FROM jsonb_array_elements(COALESCE(p_error_summary, '[]'::jsonb) || v_extra_errors) AS item
+      LIMIT 50
+    ) sub
+  );
 
   INSERT INTO public.claim_import_history (
     id,
@@ -769,25 +817,123 @@ BEGIN
     COALESCE(p_total_rows, 0),
     v_inserted_count,
     v_updated_count,
-    COALESCE(p_rejected_count, 0),
-    COALESCE(p_duplicate_count, 0),
+    v_final_rejected_count,
+    v_final_duplicate_count,
     COALESCE(p_imported_by, ''),
     p_owner_user_id,
     v_scope,
     CASE
-      WHEN COALESCE(p_rejected_count, 0) > 0 THEN 'Partial'
+      WHEN v_final_rejected_count > 0 THEN 'Partial'
       ELSE 'Success'
     END,
-    COALESCE(p_error_summary, '[]'::jsonb)
+    v_final_errors
   );
 
   RETURN jsonb_build_object(
+    'diff_version', 2,
     'batch_id', p_batch_id,
     'imported_count', v_inserted_count,
-    'updated_count', v_updated_count
+    'updated_count', v_updated_count,
+    'skipped_duplicate_count', v_skipped_dup_count,
+    'rejected_count', v_final_rejected_count,
+    'duplicate_count', v_final_duplicate_count
   );
 END;
 $$;
+
+-- Safe idempotent deduplication of any legacy ROW:/U: duplicate rows in public.medical_claims
+DO $$
+DECLARE
+  v_has_legacy BOOLEAN;
+BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM public.medical_claims
+    WHERE claim_key LIKE 'U:%' OR claim_key LIKE 'ROW:%'
+  ) INTO v_has_legacy;
+
+  IF v_has_legacy THEN
+    PERFORM pg_advisory_xact_lock(hashtext('cisf_medical_claims_import_lock'));
+
+    CREATE TEMP TABLE tmp_dedupe_map ON COMMIT DROP AS
+    WITH computed AS (
+      SELECT
+        id,
+        claim_key,
+        UPPER(REGEXP_REPLACE(TRIM(COALESCE(cisf_no_norm, cisf_no, '')), '\s+', '', 'g')) AS cisf_norm,
+        LOWER(TRIM(COALESCE(account_hash, ''))) AS acct_hash,
+        UPPER(REGEXP_REPLACE(TRIM(COALESCE(claim_ref, '')), '\s+', '', 'g')) AS ref_norm,
+        UPPER(REGEXP_REPLACE(TRIM(COALESCE(NULLIF(rank, ''), '-')), '\s+', ' ', 'g')) AS rank_norm,
+        UPPER(REGEXP_REPLACE(TRIM(COALESCE(personnel_name, '')), '\s+', ' ', 'g')) AS name_norm,
+        ROUND(COALESCE(amount_claimed, 0) * 100)::BIGINT::TEXT AS claimed_paise,
+        COALESCE(NULLIF(TRIM(batch_id), ''), COALESCE(owner_scope, 'admin') || ':' || COALESCE(uploaded_by_user_id::TEXT, '') || ':' || TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI')) AS batch_group,
+        amount_passed,
+        claim_status_override,
+        remarks,
+        hospital_name,
+        source_row,
+        created_at,
+        updated_at
+      FROM public.medical_claims
+    ),
+    base_sig AS (
+      SELECT
+        *,
+        CASE
+          WHEN ref_norm <> '' THEN 'REF:' || cisf_norm || ':' || SUBSTR(acct_hash, 1, 12) || ':' || ref_norm
+          ELSE 'CLM:' || SUBSTR(ENCODE(SHA256(CONVERT_TO(cisf_norm || '|' || acct_hash || '|' || rank_norm || '|' || name_norm || '|' || claimed_paise, 'UTF8')), 'hex'), 1, 24)
+        END AS base_key
+      FROM computed
+    ),
+    numbered AS (
+      SELECT
+        *,
+        CASE
+          WHEN base_key LIKE 'REF:%' THEN base_key
+          WHEN claim_key LIKE (base_key || ':%') AND SUBSTR(claim_key, LENGTH(base_key) + 2) ~ '^[0-9]+$' THEN claim_key
+          ELSE base_key || ':' || ROW_NUMBER() OVER (
+            PARTITION BY batch_group, base_key
+            ORDER BY source_row ASC, created_at ASC, id ASC
+          )::TEXT
+        END AS canonical_key
+      FROM base_sig
+    ),
+    ranked AS (
+      SELECT
+        id,
+        claim_key,
+        canonical_key,
+        cisf_norm,
+        ROW_NUMBER() OVER (
+          PARTITION BY canonical_key
+          ORDER BY
+            COALESCE(amount_passed, 0) DESC,
+            ((CASE WHEN TRIM(COALESCE(claim_status_override, '')) <> '' THEN 1 ELSE 0 END)
+             + (CASE WHEN TRIM(COALESCE(remarks, '')) <> '' THEN 1 ELSE 0 END)
+             + (CASE WHEN TRIM(COALESCE(hospital_name, '')) <> '' THEN 1 ELSE 0 END)) DESC,
+            (CASE WHEN claim_key = canonical_key THEN 1 ELSE 0 END) DESC,
+            COALESCE(updated_at, created_at) DESC,
+            id DESC
+        ) AS keep_rank
+      FROM numbered
+    )
+    SELECT id, claim_key, canonical_key, cisf_norm, keep_rank
+    FROM ranked;
+
+    DELETE FROM public.medical_claims m
+    USING tmp_dedupe_map d
+    WHERE m.id = d.id AND d.keep_rank > 1;
+
+    UPDATE public.medical_claims m
+    SET
+      claim_key = d.canonical_key,
+      cisf_no_norm = d.cisf_norm,
+      owner_scope = 'admin'
+    FROM tmp_dedupe_map d
+    WHERE m.id = d.id
+      AND d.keep_rank = 1
+      AND (m.claim_key IS DISTINCT FROM d.canonical_key OR m.owner_scope IS DISTINCT FROM 'admin');
+  END IF;
+END $$;
 
 REVOKE ALL ON FUNCTION public.import_medical_claims_batch(
   TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB, UUID, TEXT
@@ -797,7 +943,7 @@ GRANT EXECUTE ON FUNCTION public.import_medical_claims_batch(
 ) TO service_role;
 
 -- Strict RLS: Personnel NEVER read medical_claims directly via anon/client SDK.
--- Authenticated users can only view/manage their own uploaded rows; Admins can access all.
+-- Authenticated users can view shared upload history and manage uploads through backend RBAC; Admins retain full management.
 ALTER TABLE public.medical_claims ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.claim_import_history ENABLE ROW LEVEL SECURITY;
 
@@ -816,13 +962,11 @@ BEGIN
 
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public' AND tablename='claim_import_history' AND policyname='claim_import_history_admin_only') THEN
     CREATE POLICY claim_import_history_admin_only ON public.claim_import_history
-      FOR ALL TO authenticated
-      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
-      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
+      FOR SELECT TO authenticated
+      USING (TRUE);
   ELSE
     ALTER POLICY claim_import_history_admin_only ON public.claim_import_history
-      USING (public.is_admin() OR uploaded_by_user_id = auth.uid())
-      WITH CHECK (public.is_admin() OR uploaded_by_user_id = auth.uid());
+      USING (TRUE);
   END IF;
 END $$;
 

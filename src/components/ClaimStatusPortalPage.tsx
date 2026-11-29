@@ -132,8 +132,8 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
 
     const cleanCisf = cisfNo.trim();
     const cleanAccount = accountNo.trim();
-    if (!cleanCisf || !cleanAccount) {
-      setErrorMsg('Please enter both CISF Number and Account Number.');
+    if (!/^\d{9}$/.test(cleanCisf) || !/^\d{11}$/.test(cleanAccount)) {
+      setErrorMsg('Invalid CISF No. or Account No.');
       return;
     }
 
@@ -160,7 +160,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
 
       if (!resp.ok || !data.ok || !data.sessionToken) {
         setErrorMsg(
-          data.error || 'Invalid CISF Number or Account Number. Please verify and try again.'
+          data.error || 'Record Not Found. Please Contact Your Unit Administrator.'
         );
         return;
       }
@@ -308,7 +308,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                 </p>
               </div>
 
-              <form onSubmit={handleVerifySubmit} className="p-6 space-y-4">
+              <form onSubmit={handleVerifySubmit} noValidate className="p-6 space-y-4">
                 <div>
                   <label
                     htmlFor="claimCisfNo"
@@ -319,11 +319,11 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   <input
                     id="claimCisfNo"
                     type="text"
+                    inputMode="numeric"
                     value={cisfNo}
                     onChange={(e) => setCisfNo(e.target.value)}
-                    placeholder="Enter your CISF Number"
+                    placeholder="Enter 9-digit CISF Number"
                     autoComplete="off"
-                    required
                     className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono"
                   />
                 </div>
@@ -339,11 +339,11 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     <input
                       id="claimAccountNo"
                       type={showAccount ? 'text' : 'password'}
+                      inputMode="numeric"
                       value={accountNo}
                       onChange={(e) => setAccountNo(e.target.value)}
-                      placeholder="Enter your registered bank Account Number"
+                      placeholder="Enter 11-digit Bank Account Number"
                       autoComplete="off"
-                      required
                       className="w-full pl-3.5 pr-11 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono"
                     />
                     <button
@@ -356,7 +356,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     </button>
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
-                    Your Account Number is verified on the server and never saved in browser storage.
+                    Enter exact 9-digit CISF No. and 11-digit Account No. (leading zeros preserved). Verified on the server and never saved in browser storage.
                   </p>
                 </div>
 
