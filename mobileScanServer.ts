@@ -1,11 +1,7 @@
-import crypto from 'crypto';
-import type { IncomingMessage } from 'http';
-import type http from 'http';
-import os from 'os';
-import path from 'path';
-import type { Duplex } from 'stream';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Express, Request, Response } from 'express';
-import { WebSocket, WebSocketServer } from 'ws';
 import {
   isSupabaseConfiguredOnServer,
   verifySupabaseSessionIfConfigured,
@@ -13,62 +9,72 @@ import {
 
 export type MobileConnectionStatus =
   | 'waiting'
+  | 'connecting'
+  | 'camera_permission_required'
   | 'connected'
-  | 'scanning'
-  | 'uploading'
-  | 'uploaded'
+  | 'live_streaming'
+  | 'interrupted'
+  | 'reconnecting'
   | 'disconnected'
   | 'expired';
 
-export interface MobileScannedDocument {
+export interface IceServerEntry {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+interface AuthedScanRequest extends Request {
+  sbAuth?: {
+    uid: string;
+    email: string;
+    accessToken: string;
+    profile: {
+      id: string;
+      username: string;
+      fullName: string;
+      email: string;
+      role: 'admin' | 'user';
+      status: string;
+    };
+  };
+}
+
+interface CameraScanRow {
   id: string;
-  name: string;
-  type: string;
-  size: number;
-  dataUrl: string;
-  pageCount: number;
-  uploadedAt: string;
+  owner_user_id: string;
+  owner_username: string;
+  owner_full_name: string;
+  authorized_participant_id: string | null;
+  draft_session_id: number;
+  bill_ref: string;
+  qr_token_hash: string;
+  pair_code_hash: string;
+  qr_token_used: boolean;
+  pair_failed_attempts: number;
+  status: MobileConnectionStatus;
+  mobile_device_label: string;
+  qr_expires_at: string;
+  expires_at: string;
 }
 
-export interface MobileUploadProgress {
-  current: number;
-  total: number;
-  percent: number;
-}
-
-interface MobileScanSession {
-  sessionId: string;
-  ownerUsername: string;
-  ownerFullName: string;
-  draftSessionId: number;
-  billRef: string;
-  desktopTokenHash: string;
-  qrTokenHash: string;
-  pairCodeHash: string;
-  pairFailedAttempts: number;
-  qrTokenUsed: boolean;
-  qrExpiresAt: number;
-  mobileTokenHash: string | null;
-  connectionStatus: MobileConnectionStatus;
-  mobileDeviceLabel: string;
-  documents: MobileScannedDocument[];
-  totalBytes: number;
-  uploadProgress: MobileUploadProgress | null;
-  createdAt: number;
-  lastActivityAt: number;
-  expiresAt: number;
-  desktopSockets: Set<WebSocket>;
-  mobileSockets: Set<WebSocket>;
-}
-
-const QR_TTL_MS = 10 * 60 * 1000; // 10 minutes to scan QR
+const QR_TTL_MS = 5 * 60 * 1000; // 5 minutes pairing token TTL
 const SESSION_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes active session TTL
-const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per file
-const MAX_SESSION_BYTES = 50 * 1024 * 1024; // 50 MB per session
-const MAX_BATCH_FILES = 10;
-const MAX_ACTIVE_SESSIONS = 200;
+const SAFE_HOST_REGEX = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
+const ALLOWED_STATUS_UPDATES = new Set<MobileConnectionStatus>([
+  'waiting',
+  'connecting',
+  'camera_permission_required',
+  'connected',
+  'live_streaming',
+  'interrupted',
+  'reconnecting',
+  'expired',
+  'disconnected',
+]);
 
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'application/pdf']);
+// Local non-Supabase preview fallback store (metadata only, zero images)
+const localModeSessions = new Map<string, CameraScanRow>();
 const pairIpRateWindow = new Map<string, { count: number; resetAt: number }>();
 
 function getClientIp(req: Request): string {
@@ -93,79 +99,53 @@ function checkPairIpRateLimit(ip: string): boolean {
   return true;
 }
 
-function sha256Hex(value: string): string {
-  return crypto.createHash('sha256').update(value).digest('hex');
+function getSigningSecret(): string {
+  const explicit = String(
+    process.env.CLAIM_SESSION_SECRET ||
+      process.env.CLAIM_HASH_SECRET ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      ''
+  ).trim();
+  if (explicit) return explicit;
+  return 'cghs-local-dev-ephemeral-camera-key';
+}
+
+function hashPairingSecret(raw: string): string {
+  return crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(String(raw || '').trim())
+    .digest('hex');
 }
 
 function safeHashEqual(expectedHex: string, candidateRaw: string): boolean {
-  if (!expectedHex || !candidateRaw || candidateRaw.length < 16) return false;
-  const candidateHex = sha256Hex(candidateRaw);
+  if (!expectedHex || !candidateRaw) return false;
+  const candidateHex = hashPairingSecret(candidateRaw);
   const a = Buffer.from(expectedHex, 'hex');
   const b = Buffer.from(candidateHex, 'hex');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
 
-function getBearerToken(req: Request): string {
-  const header = req.headers.authorization || '';
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : '';
-}
-
-function sanitizeFileName(rawName: string, mimeType: string, index: number): string {
-  const base = path.basename(String(rawName || `scan_${index + 1}`)).replace(/[^a-zA-Z0-9._-]/g, '_');
-  const extMap: Record<string, string> = {
-    'image/jpeg': '.jpg',
-    'image/png': '.png',
-    'application/pdf': '.pdf',
-  };
-  const expectedExt = extMap[mimeType] || '.jpg';
-  const stripped = base.replace(/\.(jpg|jpeg|png|pdf)$/i, '') || `mobile_scan_${index + 1}`;
-  return `${stripped.slice(0, 64)}${expectedExt}`;
-}
-
-function validateDataUrlContent(
-  dataUrl: string,
-  declaredMime: string
-): { ok: true; mimeType: string; sizeBytes: number } | { ok: false; error: string } {
-  const match = String(dataUrl || '').match(/^data:([^;]+);base64,([A-Za-z0-9+/=]+)$/);
-  if (!match) {
-    return { ok: false, error: 'Invalid base64 data URL format.' };
-  }
-  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
-  const normalizedDeclared =
-    declaredMime.toLowerCase() === 'image/jpg' ? 'image/jpeg' : declaredMime.toLowerCase();
-
-  if (!ALLOWED_MIME_TYPES.has(mimeType) || (normalizedDeclared && mimeType !== normalizedDeclared)) {
-    return { ok: false, error: `Unsupported or mismatched file type (${mimeType}). Only JPG, PNG, and PDF are allowed.` };
-  }
-
-  const base64 = match[2];
-  const buffer = Buffer.from(base64, 'base64');
-  if (buffer.length === 0) {
-    return { ok: false, error: 'Uploaded file is empty.' };
-  }
-  if (buffer.length > MAX_FILE_BYTES) {
-    return { ok: false, error: `File exceeds maximum allowed size of ${MAX_FILE_BYTES / (1024 * 1024)} MB.` };
-  }
-
-  // Verify magic bytes match declared MIME content
-  if (mimeType === 'image/jpeg') {
-    if (buffer.length < 3 || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer[2] !== 0xff) {
-      return { ok: false, error: 'File content is not a valid JPEG image.' };
-    }
-  } else if (mimeType === 'image/png') {
-    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-    if (buffer.length < 8 || !pngSig.every((b, i) => buffer[i] === b)) {
-      return { ok: false, error: 'File content is not a valid PNG image.' };
-    }
-  } else if (mimeType === 'application/pdf') {
-    if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
-      return { ok: false, error: 'File content is not a valid PDF document.' };
-    }
-  }
-
-  return { ok: true, mimeType, sizeBytes: buffer.length };
+function getAdminDbClient(): SupabaseClient | null {
+  const url = String(
+    process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const serviceKey = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_SERVICE_KEY ||
+      ''
+  ).trim();
+  if (!url || !serviceKey) return null;
+  const fullUrl = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  return createClient(fullUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 }
 
 function getLanIpv4Addresses(): string[] {
@@ -190,10 +170,7 @@ function getLanIpv4Addresses(): string[] {
   return [...preferred, ...fallback];
 }
 
-const SAFE_HOST_REGEX = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
-
 export function buildPublicOrigin(req: Request): string {
-  // Prefer configured APP_URL / VERCEL_URL outside local localhost LAN development
   const configuredAppUrl = String(process.env.APP_URL || '').trim();
   if (configuredAppUrl && configuredAppUrl !== 'MY_APP_URL') {
     try {
@@ -206,7 +183,7 @@ export function buildPublicOrigin(req: Request): string {
         }
       }
     } catch {
-      // fall back to validated request host
+      // fall through
     }
   }
 
@@ -223,616 +200,695 @@ export function buildPublicOrigin(req: Request): string {
     }
   }
 
-  const rawFwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  const proto = rawFwdProto === 'http' || rawFwdProto === 'https'
-    ? rawFwdProto
-    : (isLocal ? (req.protocol === 'https' ? 'https' : 'http') : 'https');
+  const rawFwdProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto =
+    rawFwdProto === 'http' || rawFwdProto === 'https'
+      ? rawFwdProto
+      : isLocal
+        ? req.protocol === 'https'
+          ? 'https'
+          : 'http'
+        : 'https';
   return `${proto}://${host}`;
 }
 
-export function attachMobileScannerServer(app: Express, httpServer: http.Server) {
-  const sessions = new Map<string, MobileScanSession>();
+export function buildIceServersForUser(userKey: string): IceServerEntry[] {
+  const servers: IceServerEntry[] = [
+    {
+      urls: [
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+      ],
+    },
+  ];
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
-
-  function broadcastTo(sockets: Set<WebSocket>, event: Record<string, unknown>) {
-    const payload = JSON.stringify(event);
-    for (const ws of sockets) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(payload);
-      }
-    }
+  const turnUrlsRaw = String(process.env.TURN_URLS || '').trim();
+  if (!turnUrlsRaw) {
+    return servers;
   }
 
-  function broadcastAll(session: MobileScanSession, event: Record<string, unknown>) {
-    broadcastTo(session.desktopSockets, event);
-    broadcastTo(session.mobileSockets, event);
+  const urls = turnUrlsRaw
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  if (urls.length === 0) {
+    return servers;
   }
 
-  function terminateSession(session: MobileScanSession, status: 'disconnected' | 'expired') {
-    session.connectionStatus = status;
-    session.documents = [];
-    session.totalBytes = 0;
-    session.mobileTokenHash = null;
-    session.qrTokenUsed = true;
-    broadcastAll(session, {
-      type: 'session:terminated',
-      status,
-      sessionId: session.sessionId,
-    });
-    for (const ws of session.desktopSockets) {
+  // Prefer time-limited ephemeral REST credentials using TURN_SHARED_SECRET (coturn / standard HMAC-SHA1)
+  const sharedSecret = String(process.env.TURN_SHARED_SECRET || '').trim();
+  if (sharedSecret) {
+    const ttlSeconds = 3600;
+    const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const safeUser = userKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'cghs';
+    const username = `${expiry}:${safeUser}`;
+    const credential = crypto
+      .createHmac('sha1', sharedSecret)
+      .update(username)
+      .digest('base64');
+    servers.push({ urls, username, credential });
+    return servers;
+  }
+
+  const turnUser = String(process.env.TURN_USERNAME || '').trim();
+  const turnCred = String(process.env.TURN_CREDENTIAL || '').trim();
+  if (turnUser && turnCred) {
+    servers.push({ urls, username: turnUser, credential: turnCred });
+  }
+  return servers;
+}
+
+function sanitizeDbError(err: unknown): { isMissingTable: boolean; message: string } {
+  const rec = (err || {}) as { code?: string; message?: string };
+  const msg = String(rec.message || '');
+  const code = String(rec.code || '');
+  const isMissingTable =
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.toLowerCase().includes('camera_scan_sessions');
+  return {
+    isMissingTable,
+    message: isMissingTable
+      ? 'Camera scan table missing. Run the latest supabase_schema.sql migration in Supabase SQL Editor.'
+      : 'Unable to access camera scanning session store.',
+  };
+}
+
+function getAuthenticatedUserClient(req: AuthedScanRequest): SupabaseClient | null {
+  const admin = getAdminDbClient();
+  if (admin) return admin;
+  const anyReq = req as AuthedScanRequest & { sbAuth?: { client?: SupabaseClient } };
+  return anyReq.sbAuth?.client || null;
+}
+
+function isParticipant(row: CameraScanRow, uid: string): boolean {
+  if (!uid) return false;
+  return row.owner_user_id === uid || (Boolean(row.authorized_participant_id) && row.authorized_participant_id === uid);
+}
+
+export function attachMobileScannerServer(app: Express) {
+  // 1. Create a short-lived, single-use pairing session (metadata only, zero images)
+  app.post(
+    '/api/mobile-scan/sessions',
+    verifySupabaseSessionIfConfigured,
+    async (req: AuthedScanRequest, res: Response) => {
       try {
-        ws.close(1000, status);
-      } catch {
-        // ignore close errors
-      }
-    }
-    for (const ws of session.mobileSockets) {
-      try {
-        ws.close(1000, status);
-      } catch {
-        // ignore close errors
-      }
-    }
-    session.desktopSockets.clear();
-    session.mobileSockets.clear();
-  }
+        const sbConfigured = isSupabaseConfiguredOnServer();
+        const { username, fullName, draftSessionId, billRef, authorizedParticipant } = (req.body ||
+          {}) as {
+          username?: string;
+          fullName?: string;
+          draftSessionId?: number;
+          billRef?: string;
+          authorizedParticipant?: string;
+        };
 
-  // Periodic cleanup of expired or unused QR sessions
-  const cleanupTimer = setInterval(() => {
-    const now = Date.now();
-    for (const [sid, session] of sessions.entries()) {
-      const unusedQrExpired = !session.qrTokenUsed && now > session.qrExpiresAt;
-      const idleExpired = now > session.expiresAt;
-      if (unusedQrExpired || idleExpired) {
-        if (session.connectionStatus !== 'disconnected' && session.connectionStatus !== 'expired') {
-          terminateSession(session, 'expired');
+        const ownerUid = sbConfigured ? String(req.sbAuth?.uid || '').trim() : 'local-dev-user';
+        const ownerUsername = sbConfigured
+          ? String(req.sbAuth?.profile?.username || '').trim()
+          : String(username || '').trim() || 'local-user';
+        const ownerFullName = sbConfigured
+          ? String(req.sbAuth?.profile?.fullName || ownerUsername).trim()
+          : String(fullName || ownerUsername).trim();
+
+        if (!ownerUid || !ownerUsername) {
+          res.status(401).json({
+            error: 'Authentication is required to start a mobile camera scanning session.',
+          });
+          return;
         }
-        // Keep tombstone briefly or delete after 5 minutes
-        if (now - session.lastActivityAt > SESSION_IDLE_TTL_MS + 5 * 60 * 1000 || unusedQrExpired) {
-          sessions.delete(sid);
-        }
-      }
-    }
-  }, 30_000);
-  cleanupTimer.unref();
 
-  function authorizeDesktop(req: Request, res: Response, session: MobileScanSession): boolean {
-    const token = getBearerToken(req);
-    const reqUser = String(req.headers['x-cghs-user'] || '').trim();
-    if (!safeHashEqual(session.desktopTokenHash, token)) {
-      res.status(401).json({ error: 'Unauthorized: invalid desktop session token.' });
-      return false;
-    }
-    if (!reqUser || reqUser.toLowerCase() !== session.ownerUsername.toLowerCase()) {
-      res.status(403).json({ error: 'Forbidden: session belongs to a different user.' });
-      return false;
-    }
-    return true;
-  }
+        const nowMs = Date.now();
+        const sessionId = crypto.randomUUID();
+        const qrToken = crypto.randomBytes(32).toString('hex');
+        const pairCode = String(crypto.randomInt(100000, 1000000));
+        const qrExpiresAtIso = new Date(nowMs + QR_TTL_MS).toISOString();
+        const expiresAtIso = new Date(nowMs + SESSION_IDLE_TTL_MS).toISOString();
+        const cleanBillRef = String(billRef || '').slice(0, 80).trim();
+        const cleanDraftId = Math.max(1, Number(draftSessionId) || 1);
 
-  function authorizeMobile(req: Request, res: Response, session: MobileScanSession): boolean {
-    const token = getBearerToken(req);
-    if (!session.mobileTokenHash || !safeHashEqual(session.mobileTokenHash, token)) {
-      res.status(401).json({ error: 'Unauthorized: invalid or expired mobile session token.' });
-      return false;
-    }
-    return true;
-  }
+        let authorizedParticipantId: string | null = null;
 
-  function getActiveSessionOrError(req: Request, res: Response): MobileScanSession | null {
-    const session = sessions.get(req.params.sid);
-    if (!session) {
-      res.status(404).json({ error: 'Scanning session not found or expired.' });
-      return null;
-    }
-    if (session.connectionStatus === 'disconnected' || session.connectionStatus === 'expired') {
-      res.status(410).json({ error: `Scanning session has ${session.connectionStatus}.` });
-      return null;
-    }
-    if (Date.now() > session.expiresAt) {
-      terminateSession(session, 'expired');
-      res.status(410).json({ error: 'Scanning session expired due to inactivity.' });
-      return null;
-    }
-    return session;
-  }
+        if (sbConfigured) {
+          const db = getAuthenticatedUserClient(req);
+          if (!db) {
+            res.status(503).json({ error: 'Database client unavailable for camera sessions.' });
+            return;
+          }
 
-  // 1. Desktop creates a unique, short-lived QR session bound to the logged-in user & active bill draft
-  app.post('/api/mobile-scan/sessions', verifySupabaseSessionIfConfigured, (req: Request, res: Response) => {
-    const { username, fullName, draftSessionId, billRef } = req.body as {
-      username?: string;
-      fullName?: string;
-      draftSessionId?: number;
-      billRef?: string;
-    };
-
-    const sbAuth = (req as { sbAuth?: { profile?: { username?: string; fullName?: string } } }).sbAuth;
-    const cleanUser = isSupabaseConfiguredOnServer()
-      ? String(sbAuth?.profile?.username || '').trim()
-      : String(username || '').trim();
-    const cleanFullName = isSupabaseConfiguredOnServer()
-      ? String(sbAuth?.profile?.fullName || cleanUser).trim()
-      : String(fullName || cleanUser).trim();
-
-    if (!cleanUser) {
-      res.status(401).json({ error: 'Authenticated user is required to start a mobile scan session.' });
-      return;
-    }
-
-    // Prune expired sessions before checking cap
-    const now = Date.now();
-    for (const [sid, s] of sessions.entries()) {
-      if ((!s.qrTokenUsed && now > s.qrExpiresAt) || now > s.expiresAt) {
-        terminateSession(s, 'expired');
-        sessions.delete(sid);
-      }
-    }
-    if (sessions.size >= MAX_ACTIVE_SESSIONS) {
-      res.status(503).json({ error: 'Too many active scanning sessions. Please disconnect unused sessions and try again.' });
-      return;
-    }
-
-    const sessionId = crypto.randomUUID();
-    const desktopToken = crypto.randomBytes(32).toString('hex');
-    const qrToken = crypto.randomBytes(32).toString('hex');
-    let pairCode = String(crypto.randomInt(100000, 1000000));
-    // Ensure pairCode is unique across currently waiting sessions
-    const pairHash = () => sha256Hex(pairCode);
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const collision = Array.from(sessions.values()).some(
-        (s) => !s.qrTokenUsed && s.pairCodeHash === pairHash()
-      );
-      if (!collision) break;
-      pairCode = String(crypto.randomInt(100000, 1000000));
-    }
-
-    const session: MobileScanSession = {
-      sessionId,
-      ownerUsername: cleanUser,
-      ownerFullName: cleanFullName,
-      draftSessionId: Number(draftSessionId) || 1,
-      billRef: String(billRef || '').slice(0, 80).trim(),
-      desktopTokenHash: sha256Hex(desktopToken),
-      qrTokenHash: sha256Hex(qrToken),
-      pairCodeHash: sha256Hex(pairCode),
-      pairFailedAttempts: 0,
-      qrTokenUsed: false,
-      qrExpiresAt: now + QR_TTL_MS,
-      mobileTokenHash: null,
-      connectionStatus: 'waiting',
-      mobileDeviceLabel: '',
-      documents: [],
-      totalBytes: 0,
-      uploadProgress: null,
-      createdAt: now,
-      lastActivityAt: now,
-      expiresAt: now + SESSION_IDLE_TTL_MS,
-      desktopSockets: new Set(),
-      mobileSockets: new Set(),
-    };
-
-    sessions.set(sessionId, session);
-
-    const origin = buildPublicOrigin(req);
-    const scanUrl = `${origin}/?mobileScan=1&sid=${encodeURIComponent(sessionId)}&t=${encodeURIComponent(qrToken)}`;
-    const mobilePortalUrl = `${origin}/mobile`;
-
-    res.json({
-      sessionId,
-      pairCode,
-      desktopToken,
-      scanUrl,
-      mobilePortalUrl,
-      qrExpiresAt: session.qrExpiresAt,
-      expiresAt: session.expiresAt,
-      status: session.connectionStatus,
-    });
-  });
-
-  // 2. Mobile pairs via single-use QR token OR 6-digit Pair Code
-  app.post('/api/mobile-scan/pair', (req: Request, res: Response) => {
-    const clientIp = getClientIp(req);
-    if (!checkPairIpRateLimit(clientIp)) {
-      res.status(429).json({ error: 'Too many pairing attempts. Please wait 15 minutes and try again.' });
-      return;
-    }
-
-    const { sessionId, token, pairCode, deviceLabel } = req.body as {
-      sessionId?: string;
-      token?: string;
-      pairCode?: string;
-      deviceLabel?: string;
-    };
-
-    const cleanCode = String(pairCode || '').replace(/\D/g, '');
-    let session: MobileScanSession | undefined;
-
-    if (sessionId && token) {
-      session = sessions.get(String(sessionId));
-      if (!session) {
-        res.status(404).json({ error: 'Invalid or expired QR code. Generate a new QR code on your computer.' });
-        return;
-      }
-      if (session.connectionStatus === 'disconnected' || session.connectionStatus === 'expired') {
-        res.status(410).json({ error: 'This scanning session has ended. Please generate a new QR code.' });
-        return;
-      }
-      if (session.qrTokenUsed) {
-        res.status(403).json({
-          error: 'This QR code has already been used by a device. Generate a new QR code to connect another device.',
-        });
-        return;
-      }
-      if (Date.now() > session.qrExpiresAt) {
-        terminateSession(session, 'expired');
-        res.status(410).json({ error: 'This QR code has expired. Generate a fresh QR code on the computer.' });
-        return;
-      }
-      if (!safeHashEqual(session.qrTokenHash, String(token).trim())) {
-        res.status(401).json({ error: 'Invalid QR pairing token.' });
-        return;
-      }
-    } else if (cleanCode.length === 6) {
-      const targetHash = sha256Hex(cleanCode);
-      const now = Date.now();
-      for (const s of sessions.values()) {
-        if (
-          !s.qrTokenUsed &&
-          s.connectionStatus === 'waiting' &&
-          now <= s.qrExpiresAt &&
-          s.pairCodeHash === targetHash
-        ) {
-          session = s;
-          break;
-        }
-      }
-      if (!session) {
-        // Increment failure count on waiting sessions to deter brute force
-        for (const s of sessions.values()) {
-          if (!s.qrTokenUsed && s.connectionStatus === 'waiting') {
-            s.pairFailedAttempts += 1;
-            if (s.pairFailedAttempts >= 5) {
-              terminateSession(s, 'expired');
+          const cleanParticipant = String(authorizedParticipant || '').trim().toLowerCase();
+          if (cleanParticipant && cleanParticipant !== ownerUsername.toLowerCase()) {
+            const admin = getAdminDbClient();
+            if (admin) {
+              const { data: partProf } = await admin
+                .from('profiles')
+                .select('id, status')
+                .or(`username.ilike.${cleanParticipant},email.ilike.${cleanParticipant}`)
+                .maybeSingle();
+              if (partProf?.id && partProf.status === 'active') {
+                authorizedParticipantId = String(partProf.id);
+              }
             }
           }
+
+          // Mark previous waiting sessions by same owner expired cleanly
+          await db
+            .from('camera_scan_sessions')
+            .update({ status: 'expired', qr_token_used: true })
+            .eq('owner_user_id', ownerUid)
+            .eq('status', 'waiting')
+            .lt('qr_expires_at', new Date(nowMs).toISOString());
+
+          const { error: insertErr } = await db.from('camera_scan_sessions').insert({
+            id: sessionId,
+            owner_user_id: ownerUid,
+            owner_username: ownerUsername,
+            owner_full_name: ownerFullName,
+            authorized_participant_id: authorizedParticipantId,
+            draft_session_id: cleanDraftId,
+            bill_ref: cleanBillRef,
+            qr_token_hash: hashPairingSecret(qrToken),
+            pair_code_hash: hashPairingSecret(pairCode),
+            qr_token_used: false,
+            pair_failed_attempts: 0,
+            status: 'waiting',
+            mobile_device_label: '',
+            qr_expires_at: qrExpiresAtIso,
+            expires_at: expiresAtIso,
+          });
+
+          if (insertErr) {
+            const info = sanitizeDbError(insertErr);
+            res.status(info.isMissingTable ? 503 : 500).json({ error: info.message });
+            return;
+          }
+        } else {
+          // Non-Supabase local preview fallback
+          for (const [k, s] of localModeSessions.entries()) {
+            if (Date.parse(s.expires_at) <= nowMs) localModeSessions.delete(k);
+          }
+          localModeSessions.set(sessionId, {
+            id: sessionId,
+            owner_user_id: ownerUid,
+            owner_username: ownerUsername,
+            owner_full_name: ownerFullName,
+            authorized_participant_id: ownerUid,
+            draft_session_id: cleanDraftId,
+            bill_ref: cleanBillRef,
+            qr_token_hash: hashPairingSecret(qrToken),
+            pair_code_hash: hashPairingSecret(pairCode),
+            qr_token_used: false,
+            pair_failed_attempts: 0,
+            status: 'waiting',
+            mobile_device_label: '',
+            qr_expires_at: qrExpiresAtIso,
+            expires_at: expiresAtIso,
+          });
         }
-        res.status(401).json({ error: 'Invalid or expired 6-digit connection code.' });
-        return;
+
+        const origin = buildPublicOrigin(req);
+        const scanUrl = `${origin}/mobile?sid=${encodeURIComponent(sessionId)}&t=${encodeURIComponent(qrToken)}`;
+        const mobilePortalUrl = `${origin}/mobile`;
+
+        res.json({
+          sessionId,
+          pairCode,
+          scanUrl,
+          mobilePortalUrl,
+          realtimeTopic: `camera-scan:${sessionId}`,
+          qrExpiresAt: Date.parse(qrExpiresAtIso),
+          expiresAt: Date.parse(expiresAtIso),
+          status: 'waiting' as MobileConnectionStatus,
+          iceServers: buildIceServersForUser(ownerUid),
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to initialize mobile camera pairing session.' });
       }
-    } else {
-      res.status(400).json({ error: 'Provide a valid QR link or 6-digit connection code.' });
-      return;
     }
+  );
 
-    // Consume single-use QR / Pair Code immediately
-    session.qrTokenUsed = true;
-    const mobileToken = crypto.randomBytes(32).toString('hex');
-    session.mobileTokenHash = sha256Hex(mobileToken);
-    session.connectionStatus = 'connected';
-    session.mobileDeviceLabel = String(deviceLabel || 'Mobile Browser').slice(0, 80);
-    session.lastActivityAt = Date.now();
-    session.expiresAt = Date.now() + SESSION_IDLE_TTL_MS;
-
-    broadcastTo(session.desktopSockets, {
-      type: 'session:status',
-      status: session.connectionStatus,
-      mobileDeviceLabel: session.mobileDeviceLabel,
-      expiresAt: session.expiresAt,
-    });
-
-    res.json({
-      mobileToken,
-      sessionInfo: {
-        sessionId: session.sessionId,
-        ownerUsername: session.ownerUsername,
-        ownerFullName: session.ownerFullName,
-        draftSessionId: session.draftSessionId,
-        billRef: session.billRef,
-        expiresAt: session.expiresAt,
-      },
-    });
-  });
-
-  // 3. Status & polling fallback endpoint (Desktop or Mobile)
-  app.get('/api/mobile-scan/sessions/:sid/status', (req: Request, res: Response) => {
-    const session = getActiveSessionOrError(req, res);
-    if (!session) return;
-
-    const hasDesktopHeader = Boolean(req.headers['x-cghs-user']);
-    if (hasDesktopHeader) {
-      if (!authorizeDesktop(req, res, session)) return;
-    } else if (!authorizeMobile(req, res, session)) {
-      return;
-    }
-
-    session.lastActivityAt = Date.now();
-    res.json({
-      sessionId: session.sessionId,
-      status: session.connectionStatus,
-      mobileDeviceLabel: session.mobileDeviceLabel,
-      uploadProgress: session.uploadProgress,
-      expiresAt: session.expiresAt,
-      documents: hasDesktopHeader
-        ? session.documents
-        : session.documents.map((d) => ({
-            id: d.id,
-            name: d.name,
-            type: d.type,
-            size: d.size,
-            pageCount: d.pageCount,
-            uploadedAt: d.uploadedAt,
-          })),
-    });
-  });
-
-  // 4. Mobile updates live activity status (scanning / uploading progress)
-  app.post('/api/mobile-scan/sessions/:sid/mobile-status', (req: Request, res: Response) => {
-    const session = getActiveSessionOrError(req, res);
-    if (!session) return;
-    if (!authorizeMobile(req, res, session)) return;
-
-    const { status, uploadProgress } = req.body as {
-      status?: MobileConnectionStatus;
-      uploadProgress?: MobileUploadProgress | null;
-    };
-
-    const allowedMobileStatuses: MobileConnectionStatus[] = ['connected', 'scanning', 'uploading', 'uploaded'];
-    if (status && allowedMobileStatuses.includes(status)) {
-      session.connectionStatus = status;
-    }
-    if (uploadProgress !== undefined) {
-      session.uploadProgress = uploadProgress;
-    }
-    session.lastActivityAt = Date.now();
-    session.expiresAt = Date.now() + SESSION_IDLE_TTL_MS;
-
-    broadcastTo(session.desktopSockets, {
-      type: 'session:status',
-      status: session.connectionStatus,
-      uploadProgress: session.uploadProgress,
-      mobileDeviceLabel: session.mobileDeviceLabel,
-    });
-
-    res.json({ ok: true, status: session.connectionStatus });
-  });
-
-  // 5. Mobile uploads validated scanned documents (JPG/PNG/PDF) directly to the active desktop bill session
-  app.post('/api/mobile-scan/sessions/:sid/upload', (req: Request, res: Response) => {
-    const session = getActiveSessionOrError(req, res);
-    if (!session) return;
-    if (!authorizeMobile(req, res, session)) return;
-
-    const { files } = req.body as {
-      files?: Array<{ name?: string; type?: string; dataUrl?: string; pageCount?: number }>;
-    };
-
-    if (!Array.isArray(files) || files.length === 0) {
-      res.status(400).json({ error: 'No files provided for upload.' });
-      return;
-    }
-    if (files.length > MAX_BATCH_FILES) {
-      res.status(400).json({ error: `Cannot upload more than ${MAX_BATCH_FILES} documents at once.` });
-      return;
-    }
-
-    const validatedDocs: MobileScannedDocument[] = [];
-    let batchBytes = 0;
-
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i];
-      const validation = validateDataUrlContent(String(f.dataUrl || ''), String(f.type || ''));
-      if (!validation.ok) {
-        res.status(400).json({ error: validation.error });
-        return;
-      }
-      batchBytes += validation.sizeBytes;
-      if (session.totalBytes + batchBytes > MAX_SESSION_BYTES) {
-        res.status(413).json({ error: 'Session document size limit (50 MB) exceeded.' });
-        return;
-      }
-
-      validatedDocs.push({
-        id: `mdoc-${crypto.randomUUID()}`,
-        name: sanitizeFileName(String(f.name || `Scanned_Bill_${session.documents.length + i + 1}`), validation.mimeType, i),
-        type: validation.mimeType,
-        size: validation.sizeBytes,
-        dataUrl: String(f.dataUrl),
-        pageCount: Math.max(1, Number(f.pageCount) || 1),
-        uploadedAt: new Date().toISOString(),
-      });
-    }
-
-    session.documents.push(...validatedDocs);
-    session.totalBytes += batchBytes;
-    session.connectionStatus = 'uploaded';
-    session.uploadProgress = { current: validatedDocs.length, total: validatedDocs.length, percent: 100 };
-    session.lastActivityAt = Date.now();
-    session.expiresAt = Date.now() + SESSION_IDLE_TTL_MS;
-
-    broadcastTo(session.desktopSockets, {
-      type: 'documents:uploaded',
-      status: session.connectionStatus,
-      documents: validatedDocs,
-      uploadProgress: session.uploadProgress,
-    });
-
-    broadcastTo(session.mobileSockets, {
-      type: 'session:status',
-      status: session.connectionStatus,
-      uploadProgress: session.uploadProgress,
-    });
-
-    res.json({
-      ok: true,
-      status: session.connectionStatus,
-      documents: validatedDocs.map((d) => ({
-        id: d.id,
-        name: d.name,
-        type: d.type,
-        size: d.size,
-        pageCount: d.pageCount,
-        uploadedAt: d.uploadedAt,
-      })),
-    });
-  });
-
-  // 6. Delete a mobile-uploaded document (synchronized between desktop and mobile)
-  app.delete('/api/mobile-scan/sessions/:sid/documents/:docId', (req: Request, res: Response) => {
-    const session = getActiveSessionOrError(req, res);
-    if (!session) return;
-
-    const hasDesktopHeader = Boolean(req.headers['x-cghs-user']);
-    if (hasDesktopHeader) {
-      if (!authorizeDesktop(req, res, session)) return;
-    } else if (!authorizeMobile(req, res, session)) {
-      return;
-    }
-
-    const docId = req.params.docId;
-    const target = session.documents.find((d) => d.id === docId);
-    if (target) {
-      session.totalBytes = Math.max(0, session.totalBytes - target.size);
-      session.documents = session.documents.filter((d) => d.id !== docId);
-      broadcastAll(session, {
-        type: 'document:deleted',
-        docId,
-      });
-    }
-
-    session.lastActivityAt = Date.now();
-    res.json({ ok: true });
-  });
-
-  // 7. Disconnect & terminate session (clears temporary documents and invalidates tokens)
-  app.post('/api/mobile-scan/sessions/:sid/disconnect', (req: Request, res: Response) => {
-    const session = sessions.get(req.params.sid);
-    if (!session) {
-      res.json({ ok: true });
-      return;
-    }
-
-    const hasDesktopHeader = Boolean(req.headers['x-cghs-user']);
-    if (hasDesktopHeader) {
-      if (!authorizeDesktop(req, res, session)) return;
-    } else if (!authorizeMobile(req, res, session)) {
-      return;
-    }
-
-    terminateSession(session, 'disconnected');
-    sessions.delete(session.sessionId);
-    res.json({ ok: true, status: 'disconnected' });
-  });
-
-  // WebSocket Upgrade Handling for `/ws/mobile-scanner` (does not interfere with Vite paths)
-  httpServer.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
-    const reqUrl = request.url || '';
-    if (!reqUrl.startsWith('/ws/mobile-scanner')) {
-      return;
-    }
-
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      let boundSession: MobileScanSession | null = null;
-      let boundRole: 'desktop' | 'mobile' | null = null;
-
-      // Require client to authenticate within 8 seconds of opening WebSocket
-      const authTimeout = setTimeout(() => {
-        if (!boundSession) {
-          ws.close(4001, 'Authentication timeout');
+  // 2. Pair authenticated mobile device via single-use QR token OR 6-digit pairing code
+  app.post(
+    '/api/mobile-scan/pair',
+    verifySupabaseSessionIfConfigured,
+    async (req: AuthedScanRequest, res: Response) => {
+      try {
+        const clientIp = getClientIp(req);
+        if (!checkPairIpRateLimit(clientIp)) {
+          res.status(429).json({
+            error: 'Too many pairing attempts. Please wait 15 minutes and try again.',
+          });
+          return;
         }
-      }, 8000);
 
-      ws.on('message', (raw) => {
-        try {
-          const msg = JSON.parse(raw.toString()) as {
-            type?: string;
-            sessionId?: string;
-            role?: 'desktop' | 'mobile';
-            token?: string;
-            username?: string;
-          };
+        const sbConfigured = isSupabaseConfiguredOnServer();
+        const mobileUid = sbConfigured ? String(req.sbAuth?.uid || '').trim() : 'local-dev-user';
+        if (!mobileUid) {
+          res.status(401).json({
+            error: 'Sign in required on mobile device to pair with this audit session.',
+          });
+          return;
+        }
 
-          if (msg.type === 'auth') {
-            clearTimeout(authTimeout);
-            const session = sessions.get(String(msg.sessionId || ''));
-            if (!session || session.connectionStatus === 'disconnected' || session.connectionStatus === 'expired') {
-              ws.send(JSON.stringify({ type: 'auth:error', error: 'Session unavailable or expired.' }));
-              ws.close(4004, 'Session unavailable');
+        const { sessionId, token, pairCode, deviceLabel } = (req.body || {}) as {
+          sessionId?: string;
+          token?: string;
+          pairCode?: string;
+          deviceLabel?: string;
+        };
+
+        const cleanSid = String(sessionId || '').trim();
+        const cleanToken = String(token || '').trim();
+        const cleanCode = String(pairCode || '').replace(/\D/g, '');
+        const cleanDeviceLabel = String(deviceLabel || 'Mobile Browser').slice(0, 80);
+        const nowMs = Date.now();
+        const nextExpiresIso = new Date(nowMs + SESSION_IDLE_TTL_MS).toISOString();
+
+        if (!((cleanSid && cleanToken) || cleanCode.length === 6)) {
+          res.status(400).json({ error: 'Provide a valid QR link or 6-digit connection code.' });
+          return;
+        }
+
+        if (sbConfigured) {
+          const admin = getAdminDbClient();
+          const db = admin || getAuthenticatedUserClient(req);
+          if (!db) {
+            res.status(503).json({ error: 'Database client unavailable for pairing.' });
+            return;
+          }
+
+          let session: CameraScanRow | null = null;
+          if (cleanSid && cleanToken) {
+            const { data, error } = await db
+              .from('camera_scan_sessions')
+              .select('*')
+              .eq('id', cleanSid)
+              .maybeSingle();
+            if (error) {
+              const info = sanitizeDbError(error);
+              res.status(info.isMissingTable ? 503 : 500).json({ error: info.message });
               return;
             }
-
-            if (msg.role === 'desktop') {
-              const uname = String(msg.username || '').trim();
-              if (
-                !safeHashEqual(session.desktopTokenHash, String(msg.token || '')) ||
-                !uname ||
-                uname.toLowerCase() !== session.ownerUsername.toLowerCase()
-              ) {
-                ws.send(JSON.stringify({ type: 'auth:error', error: 'Unauthorized desktop socket.' }));
-                ws.close(4003, 'Unauthorized');
-                return;
-              }
-              boundSession = session;
-              boundRole = 'desktop';
-              session.desktopSockets.add(ws);
-              session.lastActivityAt = Date.now();
-              ws.send(
-                JSON.stringify({
-                  type: 'session:state',
-                  status: session.connectionStatus,
-                  mobileDeviceLabel: session.mobileDeviceLabel,
-                  uploadProgress: session.uploadProgress,
-                  documents: session.documents,
-                  expiresAt: session.expiresAt,
-                })
-              );
-            } else if (msg.role === 'mobile') {
-              if (!session.mobileTokenHash || !safeHashEqual(session.mobileTokenHash, String(msg.token || ''))) {
-                ws.send(JSON.stringify({ type: 'auth:error', error: 'Unauthorized mobile socket.' }));
-                ws.close(4003, 'Unauthorized');
-                return;
-              }
-              boundSession = session;
-              boundRole = 'mobile';
-              session.mobileSockets.add(ws);
-              session.lastActivityAt = Date.now();
-              ws.send(
-                JSON.stringify({
-                  type: 'session:state',
-                  status: session.connectionStatus,
-                  uploadProgress: session.uploadProgress,
-                  documents: session.documents.map((d) => ({
-                    id: d.id,
-                    name: d.name,
-                    type: d.type,
-                    size: d.size,
-                    pageCount: d.pageCount,
-                    uploadedAt: d.uploadedAt,
-                  })),
-                  expiresAt: session.expiresAt,
-                })
-              );
-            } else {
-              ws.close(4000, 'Invalid role');
+            session = (data as CameraScanRow | null) || null;
+          } else {
+            const targetCodeHash = hashPairingSecret(cleanCode);
+            const { data, error } = await db
+              .from('camera_scan_sessions')
+              .select('*')
+              .eq('pair_code_hash', targetCodeHash)
+              .eq('qr_token_used', false)
+              .eq('status', 'waiting')
+              .gt('qr_expires_at', new Date(nowMs).toISOString())
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle();
+            if (error) {
+              const info = sanitizeDbError(error);
+              res.status(info.isMissingTable ? 503 : 500).json({ error: info.message });
+              return;
             }
-          } else if (msg.type === 'ping' && boundSession) {
-            boundSession.lastActivityAt = Date.now();
-            ws.send(JSON.stringify({ type: 'pong' }));
+            session = (data as CameraScanRow | null) || null;
           }
-        } catch {
-          // ignore malformed frames
-        }
-      });
 
-      ws.on('close', () => {
-        clearTimeout(authTimeout);
-        if (!boundSession || !boundRole) return;
-        if (boundRole === 'desktop') {
-          boundSession.desktopSockets.delete(ws);
-        } else {
-          boundSession.mobileSockets.delete(ws);
+          if (!session) {
+            res.status(404).json({
+              error: 'Invalid or expired QR code / pairing code. Generate a fresh QR code on your computer.',
+            });
+            return;
+          }
+
+          if (session.status === 'disconnected' || session.status === 'expired') {
+            res.status(410).json({
+              error: 'This scanning session has ended. Please generate a new QR code.',
+            });
+            return;
+          }
+
+          if (Date.parse(session.qr_expires_at) <= nowMs) {
+            await db
+              .from('camera_scan_sessions')
+              .update({ status: 'expired', qr_token_used: true })
+              .eq('id', session.id);
+            res.status(410).json({
+              error: 'This QR code has expired (5-minute limit). Generate a new QR code on your computer.',
+            });
+            return;
+          }
+
+          if (session.qr_token_used) {
+            res.status(403).json({
+              error: 'This QR pairing token has already been used. Generate a new QR code to reconnect.',
+            });
+            return;
+          }
+
+          // Strict participant authorization check: prevents cross-user hijacking
+          if (!isParticipant(session, mobileUid)) {
+            res.status(403).json({
+              error: 'Unauthorized device pairing: sign in with the same user account that created the QR code on desktop.',
+            });
+            return;
+          }
+
+          // Validate QR token or 6-digit code timing-safely
+          const secretValid =
+            cleanSid && cleanToken
+              ? safeHashEqual(session.qr_token_hash, cleanToken)
+              : safeHashEqual(session.pair_code_hash, cleanCode);
+
+          if (!secretValid) {
+            const nextFails = (session.pair_failed_attempts || 0) + 1;
+            await db
+              .from('camera_scan_sessions')
+              .update({
+                pair_failed_attempts: nextFails,
+                ...(nextFails >= 5 ? { status: 'expired', qr_token_used: true } : {}),
+              })
+              .eq('id', session.id);
+            res.status(401).json({ error: 'Invalid QR pairing token or pairing code.' });
+            return;
+          }
+
+          // Atomically consume single-use token (prevents concurrent replay race)
+          const { data: updatedRow, error: updErr } = await db
+            .from('camera_scan_sessions')
+            .update({
+              qr_token_used: true,
+              status: 'connecting',
+              mobile_device_label: cleanDeviceLabel,
+              expires_at: nextExpiresIso,
+            })
+            .eq('id', session.id)
+            .eq('qr_token_used', false)
+            .select('*')
+            .maybeSingle();
+
+          if (updErr || !updatedRow) {
+            res.status(403).json({
+              error: 'This QR pairing link was already claimed. Generate a new QR code.',
+            });
+            return;
+          }
+
+          const claimed = updatedRow as CameraScanRow;
+          res.json({
+            ok: true,
+            realtimeTopic: `camera-scan:${claimed.id}`,
+            iceServers: buildIceServersForUser(mobileUid),
+            sessionInfo: {
+              sessionId: claimed.id,
+              ownerUsername: claimed.owner_username,
+              ownerFullName: claimed.owner_full_name,
+              draftSessionId: claimed.draft_session_id,
+              billRef: claimed.bill_ref,
+              expiresAt: Date.parse(claimed.expires_at),
+              realtimeTopic: `camera-scan:${claimed.id}`,
+            },
+          });
+          return;
         }
-      });
-    });
-  });
+
+        // Local non-Supabase fallback
+        let localSession: CameraScanRow | undefined;
+        if (cleanSid && cleanToken) {
+          localSession = localModeSessions.get(cleanSid);
+        } else {
+          const targetHash = hashPairingSecret(cleanCode);
+          for (const s of localModeSessions.values()) {
+            if (!s.qr_token_used && s.status === 'waiting' && s.pair_code_hash === targetHash) {
+              localSession = s;
+              break;
+            }
+          }
+        }
+        if (!localSession || localSession.status === 'disconnected' || localSession.status === 'expired') {
+          res.status(404).json({ error: 'Invalid or expired QR code. Generate a new QR code on your computer.' });
+          return;
+        }
+        if (Date.parse(localSession.qr_expires_at) <= nowMs) {
+          localSession.status = 'expired';
+          localSession.qr_token_used = true;
+          res.status(410).json({ error: 'QR pairing session expired.' });
+          return;
+        }
+        if (localSession.qr_token_used) {
+          res.status(403).json({ error: 'This QR pairing token has already been used.' });
+          return;
+        }
+        const okSecret =
+          cleanSid && cleanToken
+            ? safeHashEqual(localSession.qr_token_hash, cleanToken)
+            : safeHashEqual(localSession.pair_code_hash, cleanCode);
+        if (!okSecret) {
+          res.status(401).json({ error: 'Invalid QR pairing token or code.' });
+          return;
+        }
+        localSession.qr_token_used = true;
+        localSession.status = 'connecting';
+        localSession.mobile_device_label = cleanDeviceLabel;
+        localSession.expires_at = nextExpiresIso;
+
+        res.json({
+          ok: true,
+          realtimeTopic: `camera-scan:${localSession.id}`,
+          iceServers: buildIceServersForUser(mobileUid),
+          sessionInfo: {
+            sessionId: localSession.id,
+            ownerUsername: localSession.owner_username,
+            ownerFullName: localSession.owner_full_name,
+            draftSessionId: localSession.draft_session_id,
+            billRef: localSession.bill_ref,
+            expiresAt: Date.parse(localSession.expires_at),
+            realtimeTopic: `camera-scan:${localSession.id}`,
+          },
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to pair mobile device.' });
+      }
+    }
+  );
+
+  // 3. Authenticated ICE server endpoint (STUN + optional server-side ephemeral TURN credentials)
+  app.get(
+    '/api/mobile-scan/ice-servers',
+    verifySupabaseSessionIfConfigured,
+    (req: AuthedScanRequest, res: Response) => {
+      const sbConfigured = isSupabaseConfiguredOnServer();
+      const uid = sbConfigured ? String(req.sbAuth?.uid || '').trim() : 'local-dev-user';
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      res.json({ iceServers: buildIceServersForUser(uid) });
+    }
+  );
+
+  // 4. Read metadata-only session status (no images ever stored or returned)
+  app.get(
+    '/api/mobile-scan/sessions/:sid/status',
+    verifySupabaseSessionIfConfigured,
+    async (req: AuthedScanRequest, res: Response) => {
+      try {
+        const sid = String(req.params.sid || '').trim();
+        const sbConfigured = isSupabaseConfiguredOnServer();
+        const uid = sbConfigured ? String(req.sbAuth?.uid || '').trim() : 'local-dev-user';
+        if (!uid) {
+          res.status(401).json({ error: 'Authentication required.' });
+          return;
+        }
+
+        if (sbConfigured) {
+          const db = getAuthenticatedUserClient(req);
+          if (!db) {
+            res.status(503).json({ error: 'Database unavailable.' });
+            return;
+          }
+          const { data, error } = await db
+            .from('camera_scan_sessions')
+            .select('*')
+            .eq('id', sid)
+            .maybeSingle();
+          if (error) {
+            const info = sanitizeDbError(error);
+            res.status(info.isMissingTable ? 503 : 500).json({ error: info.message });
+            return;
+          }
+          const row = data as CameraScanRow | null;
+          if (!row) {
+            res.status(404).json({ error: 'Scanning session not found.' });
+            return;
+          }
+          if (!isParticipant(row, uid)) {
+            res.status(403).json({ error: 'Forbidden: unauthorized session access.' });
+            return;
+          }
+
+          let effectiveStatus = row.status;
+          const nowMs = Date.now();
+          if (
+            effectiveStatus !== 'disconnected' &&
+            effectiveStatus !== 'expired' &&
+            ((!row.qr_token_used && Date.parse(row.qr_expires_at) <= nowMs) ||
+              Date.parse(row.expires_at) <= nowMs)
+          ) {
+            effectiveStatus = 'expired';
+            await db
+              .from('camera_scan_sessions')
+              .update({ status: 'expired', qr_token_used: true })
+              .eq('id', row.id);
+          }
+
+          res.json({
+            sessionId: row.id,
+            status: effectiveStatus,
+            mobileDeviceLabel: row.mobile_device_label,
+            qrExpiresAt: Date.parse(row.qr_expires_at),
+            expiresAt: Date.parse(row.expires_at),
+            realtimeTopic: `camera-scan:${row.id}`,
+          });
+          return;
+        }
+
+        const local = localModeSessions.get(sid);
+        if (!local) {
+          res.status(404).json({ error: 'Scanning session not found.' });
+          return;
+        }
+        res.json({
+          sessionId: local.id,
+          status: local.status,
+          mobileDeviceLabel: local.mobile_device_label,
+          qrExpiresAt: Date.parse(local.qr_expires_at),
+          expiresAt: Date.parse(local.expires_at),
+          realtimeTopic: `camera-scan:${local.id}`,
+        });
+      } catch {
+        res.status(500).json({ error: 'Unable to fetch scanning session status.' });
+      }
+    }
+  );
+
+  // 5. Update metadata-only session status (no image data accepted)
+  app.post(
+    '/api/mobile-scan/sessions/:sid/status',
+    verifySupabaseSessionIfConfigured,
+    async (req: AuthedScanRequest, res: Response) => {
+      try {
+        const sid = String(req.params.sid || '').trim();
+        const { status, mobileDeviceLabel } = (req.body || {}) as {
+          status?: MobileConnectionStatus;
+          mobileDeviceLabel?: string;
+        };
+        const sbConfigured = isSupabaseConfiguredOnServer();
+        const uid = sbConfigured ? String(req.sbAuth?.uid || '').trim() : 'local-dev-user';
+        if (!uid) {
+          res.status(401).json({ error: 'Authentication required.' });
+          return;
+        }
+        if (!status || !ALLOWED_STATUS_UPDATES.has(status)) {
+          res.status(400).json({ error: 'Invalid camera session status value.' });
+          return;
+        }
+
+        if (sbConfigured) {
+          const db = getAuthenticatedUserClient(req);
+          if (!db) {
+            res.status(503).json({ error: 'Database unavailable.' });
+            return;
+          }
+          const { data } = await db
+            .from('camera_scan_sessions')
+            .select('*')
+            .eq('id', sid)
+            .maybeSingle();
+          const row = data as CameraScanRow | null;
+          if (!row) {
+            res.status(404).json({ error: 'Scanning session not found.' });
+            return;
+          }
+          if (!isParticipant(row, uid)) {
+            res.status(403).json({ error: 'Forbidden: unauthorized session access.' });
+            return;
+          }
+          const patch: Record<string, unknown> = {
+            status,
+            expires_at: new Date(Date.now() + SESSION_IDLE_TTL_MS).toISOString(),
+          };
+          if (typeof mobileDeviceLabel === 'string' && mobileDeviceLabel.trim()) {
+            patch.mobile_device_label = mobileDeviceLabel.trim().slice(0, 80);
+          }
+          await db.from('camera_scan_sessions').update(patch).eq('id', row.id);
+          res.json({ ok: true, status });
+          return;
+        }
+
+        const local = localModeSessions.get(sid);
+        if (!local) {
+          res.status(404).json({ error: 'Scanning session not found.' });
+          return;
+        }
+        local.status = status;
+        if (typeof mobileDeviceLabel === 'string' && mobileDeviceLabel.trim()) {
+          local.mobile_device_label = mobileDeviceLabel.trim().slice(0, 80);
+        }
+        res.json({ ok: true, status });
+      } catch {
+        res.status(500).json({ error: 'Unable to update session status.' });
+      }
+    }
+  );
+
+  // 6. Disconnect & invalidate session cleanly
+  app.post(
+    '/api/mobile-scan/sessions/:sid/disconnect',
+    verifySupabaseSessionIfConfigured,
+    async (req: AuthedScanRequest, res: Response) => {
+      try {
+        const sid = String(req.params.sid || '').trim();
+        const sbConfigured = isSupabaseConfiguredOnServer();
+        const uid = sbConfigured ? String(req.sbAuth?.uid || '').trim() : 'local-dev-user';
+        if (!uid) {
+          res.status(401).json({ error: 'Authentication required.' });
+          return;
+        }
+
+        if (sbConfigured) {
+          const db = getAuthenticatedUserClient(req);
+          if (db) {
+            const { data } = await db
+              .from('camera_scan_sessions')
+              .select('id, owner_user_id, authorized_participant_id')
+              .eq('id', sid)
+              .maybeSingle();
+            const row = data as CameraScanRow | null;
+            if (row && !isParticipant(row, uid)) {
+              res.status(403).json({ error: 'Forbidden.' });
+              return;
+            }
+            if (row) {
+              await db
+                .from('camera_scan_sessions')
+                .update({ status: 'disconnected', qr_token_used: true })
+                .eq('id', row.id);
+            }
+          }
+          res.json({ ok: true, status: 'disconnected' });
+          return;
+        }
+
+        const local = localModeSessions.get(sid);
+        if (local) {
+          local.status = 'disconnected';
+          local.qr_token_used = true;
+          localModeSessions.delete(sid);
+        }
+        res.json({ ok: true, status: 'disconnected' });
+      } catch {
+        res.json({ ok: true, status: 'disconnected' });
+      }
+    }
+  );
 }

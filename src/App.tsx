@@ -1665,6 +1665,7 @@ export default function App() {
     const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
     if (
       pathname === '/mobile' ||
+      pathname === '/pair' ||
       params.get('mobile') === '1' ||
       params.get('mobileScan') === '1'
     ) {

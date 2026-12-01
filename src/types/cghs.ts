@@ -49,6 +49,8 @@ export interface AuditEntry {
   cghsRate: number | string | null;
   speciality?: string;
   confidence: string;
+  ocrConfidence?: number;
+  ocrUncertain?: boolean;
   status: 'Matched' | 'Not Found' | 'Pending' | 'Unlisted';
   remarks: string;
 }
@@ -133,7 +135,12 @@ export interface UploadedBillFile {
 
 export type MobileConnectionStatus =
   | 'waiting'
+  | 'connecting'
+  | 'camera_permission_required'
   | 'connected'
+  | 'live_streaming'
+  | 'interrupted'
+  | 'reconnecting'
   | 'scanning'
   | 'uploading'
   | 'uploaded'

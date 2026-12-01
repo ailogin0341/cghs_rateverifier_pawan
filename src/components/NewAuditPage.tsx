@@ -14,7 +14,6 @@ import {
   Minimize2,
   Plus,
   Printer,
-  QrCode,
   RefreshCw,
   Save,
   Search,
@@ -22,7 +21,6 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  Wifi,
   X,
   ZoomIn,
   ZoomOut,
@@ -31,14 +29,11 @@ import {
   AuditEntry,
   BillRecord,
   CghsRate,
-  MobileConnectionStatus,
-  MobileScannedDocument,
-  MobileUploadProgress,
   SystemConfig,
   UploadedBillFile,
   User,
 } from '../types/cghs';
-import { MobileQrModal } from './MobileQrModal';
+import { CameraScannerModal } from './CameraScannerModal';
 import { SystemScannerModal } from './SystemScannerModal';
 import {
   calcCeiling,
@@ -52,6 +47,8 @@ import {
   matchEntriesWithMaster,
   parsePastedBillText,
 } from '../utils/calculations';
+import { detectDeviceCapabilities } from '../utils/deviceDetection';
+import { runLocalOcrOnFiles } from '../utils/localOcr';
 
 export interface AuditDraft {
   editingBillId?: string;
@@ -132,30 +129,15 @@ export function NewAuditPage({
   const [pastedText, setPastedText] = useState('');
   const [extractError, setExtractError] = useState<string | null>(null);
 
-  // Mobile Camera QR Scanner & System Printer Scanner state
+  // Device-Aware Camera Scanner & System Printer Scanner state
   const [systemScannerOpen, setSystemScannerOpen] = useState(false);
-  const [mobileModalOpen, setMobileModalOpen] = useState(false);
-  const [mobileSessionId, setMobileSessionId] = useState<string | null>(null);
-  const [mobilePairCode, setMobilePairCode] = useState<string>('');
-  const [mobileScanUrl, setMobileScanUrl] = useState<string>('');
-  const [mobilePortalUrl, setMobilePortalUrl] = useState<string>('');
-  const [mobileStatus, setMobileStatus] = useState<MobileConnectionStatus>('waiting');
-  const [mobileDeviceLabel, setMobileDeviceLabel] = useState<string>('');
-  const [mobileUploadProgress, setMobileUploadProgress] = useState<MobileUploadProgress | null>(null);
-  const [mobileDocs, setMobileDocs] = useState<MobileScannedDocument[]>([]);
-  const [mobileWsConnected, setMobileWsConnected] = useState(false);
-  const [mobileQrExpiresAt, setMobileQrExpiresAt] = useState<number | null>(null);
-  const [creatingMobileSession, setCreatingMobileSession] = useState(false);
-  const desktopTokenRef = useRef<string>('');
-  const mobileWsRef = useRef<WebSocket | null>(null);
-  const seenMobileDocIdsRef = useRef<Set<string>>(new Set());
+  const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
+  const deviceCaps = useMemo(() => detectDeviceCapabilities(), []);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const tempFilesRef = useRef<UploadedBillFile[]>(tempFiles);
   tempFilesRef.current = tempFiles;
   const draftEntriesRef = useRef<AuditEntry[]>(draft.entries);
   draftEntriesRef.current = draft.entries;
-  const mobileSessionIdRef = useRef<string | null>(mobileSessionId);
-  mobileSessionIdRef.current = mobileSessionId;
 
   const revokeBlobUrl = (url?: string) => {
     if (url && url.startsWith('blob:')) {
@@ -164,22 +146,9 @@ export function NewAuditPage({
     }
   };
 
-  const clearTempFiles = (keepalive = false) => {
+  const clearTempFiles = () => {
     for (const f of tempFilesRef.current) {
       revokeBlobUrl(f.data);
-      if (f.mobileDocId && mobileSessionIdRef.current && desktopTokenRef.current) {
-        void fetch(
-          `/api/mobile-scan/sessions/${encodeURIComponent(mobileSessionIdRef.current)}/documents/${encodeURIComponent(f.mobileDocId)}`,
-          {
-            method: 'DELETE',
-            keepalive,
-            headers: {
-              Authorization: `Bearer ${desktopTokenRef.current}`,
-              'x-cghs-user': currentUser.username,
-            },
-          }
-        ).catch(() => {});
-      }
     }
     for (const url of objectUrlsRef.current) {
       URL.revokeObjectURL(url);
@@ -187,7 +156,6 @@ export function NewAuditPage({
     objectUrlsRef.current.clear();
     tempFilesRef.current = [];
     setTempFiles([]);
-    setMobileDocs([]);
     setPreviewPageIdx(0);
     setPreviewFullPage(false);
     setShowBillPreview(false);
@@ -698,57 +666,103 @@ export function NewAuditPage({
   const runOcrRef = useRef(runOcrOnFiles);
   runOcrRef.current = runOcrOnFiles;
 
-  // ---------- MOBILE CAMERA QR SCANNER HANDLERS & SYNC ----------
-  const handleIncomingMobileDocs = (incoming: MobileScannedDocument[]) => {
-    const fresh = incoming.filter((d) => !seenMobileDocIdsRef.current.has(d.id));
-    if (fresh.length === 0) return;
-
-    for (const d of fresh) {
-      seenMobileDocIdsRef.current.add(d.id);
+  // ---------- DEVICE-AWARE CAMERA & BROWSER-LOCAL OCR HANDLERS ----------
+  const handleCameraExtractSerially = async (cameraFiles: UploadedBillFile[]) => {
+    if (cameraFiles.length === 0) return;
+    for (const f of cameraFiles) {
+      if (f.data.startsWith('blob:')) {
+        objectUrlsRef.current.add(f.data);
+      }
     }
 
-    setMobileDocs((prev) => {
-      const existingIds = new Set(prev.map((p) => p.id));
-      const toAdd = fresh.filter((d) => !existingIds.has(d.id));
-      return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
-    });
-
-    const newBillFiles: UploadedBillFile[] = fresh.map((d) => ({
-      name: d.name,
-      type: d.type,
-      data: d.dataUrl,
-      mobileDocId: d.id,
-      source: 'mobile',
-    }));
-
-    const priorCount = tempFilesRef.current.length;
-    const existingMaxPage = draftEntriesRef.current.reduce(
+    const existingEntries = draftEntriesRef.current;
+    const hasExisting = existingEntries.length > 0;
+    const existingMaxPage = existingEntries.reduce(
       (max, e) => Math.max(max, Number(e.billPage) || 1),
       0
     );
-    const hasExisting = priorCount > 0 || draftEntriesRef.current.length > 0;
-    const nextOffset = priorCount > 0 ? priorCount + 1 : existingMaxPage + 1;
+    const pageOffset = hasExisting ? existingMaxPage + 1 : 1;
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setExtracting(true);
+    setScanProgress('Preparing Image');
+    setExtractError(null);
     setClearedAfterOcrMsg(null);
     setInputMode('upload');
-    setShowBillPreview(true);
-    setPreviewPageIdx(priorCount);
-    setTempFiles((prev) => [...prev, ...newBillFiles]);
 
-    onLogAudit(
-      'MOBILE_SCAN_UPLOAD',
-      `Received ${fresh.length} scanned document(s) via mobile camera`
-    );
-    onToast(
-      `Received ${fresh.length} scanned document(s) from mobile. Starting OCR extraction...`,
-      'success'
-    );
+    try {
+      const ocrResult = await runLocalOcrOnFiles(cameraFiles, {
+        pageOffset,
+        signal: controller.signal,
+        onProgress: (stage, detail) => {
+          setScanProgress(detail ? `${stage} · ${detail}` : stage);
+        },
+      });
 
-    // Automatically initiate OCR and AI extraction on the newly received documents
-    void runOcrRef.current(newBillFiles, {
-      appendToExisting: hasExisting,
-      pageOffset: nextOffset,
-    });
+      if (controller.signal.aborted) {
+        throw new DOMException('Scan cancelled', 'AbortError');
+      }
+
+      applyExtractedBillMeta(ocrResult.billMeta);
+
+      if (ocrResult.entries.length === 0) {
+        const msg =
+          'No bill line items were detected by browser OCR. Try brighter lighting, tighter crop, or B&W Crisp filter.';
+        setExtractError(msg);
+        onToast(msg, 'warning');
+        return;
+      }
+
+      setScanProgress('Matching CGHS Rates');
+      const matched = matchEntriesWithMaster(
+        ocrResult.entries,
+        cghsMaster,
+        draft.tier,
+        draft.facility,
+        activeWard
+      );
+
+      onChangeDraft((prev) => ({
+        ...prev,
+        files: [],
+        entries: hasExisting
+          ? reindexSerial([...prev.entries, ...matched])
+          : reindexSerial(matched),
+      }));
+
+      setScanProgress('Extraction Completed');
+      const verifyHint =
+        ocrResult.uncertainCount > 0
+          ? ` (${ocrResult.uncertainCount} row(s) flagged "Verify OCR" for quick review.)`
+          : '';
+      setClearedAfterOcrMsg(
+        `Extracted ${matched.length} item(s) locally in your browser (${ocrResult.languagesUsed.toUpperCase()}). Temporary camera images cleared from memory.${verifyHint}`
+      );
+      onToast(
+        `Extracted ${matched.length} item(s) via browser-local OCR. Zero images uploaded to server.`,
+        'success'
+      );
+      onLogAudit(
+        'BILL_LOCAL_CAMERA_OCR',
+        `Extracted ${matched.length} entries locally across ${cameraFiles.length} camera page(s) (${ocrResult.languagesUsed})`
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Browser-local OCR extraction failed.';
+      setExtractError(msg);
+      onToast(msg, 'error');
+    } finally {
+      // Strictly clear temporary camera Blobs & ObjectURLs immediately after extraction or abort
+      for (const f of cameraFiles) {
+        revokeBlobUrl(f.data);
+      }
+      abortRef.current = null;
+      setExtracting(false);
+      setScanProgress('');
+    }
   };
 
   const handleIncomingSystemScanFiles = (
@@ -789,290 +803,10 @@ export function NewAuditPage({
     }
   };
 
-  const handleDeletedMobileDoc = (docId: string) => {
-    setMobileDocs((prev) => prev.filter((d) => d.id !== docId));
-    setTempFiles((prev) =>
-      prev.filter((f) => {
-        if (f.mobileDocId === docId) {
-          revokeBlobUrl(f.data);
-          return false;
-        }
-        return true;
-      })
-    );
+  const handleOpenCameraScanner = () => {
+    setExtractError(null);
+    setCameraScannerOpen(true);
   };
-
-  const createNewMobileSession = async () => {
-    if (creatingMobileSession) return;
-    setCreatingMobileSession(true);
-    try {
-      // Terminate prior session cleanly if one exists
-      if (mobileSessionId && desktopTokenRef.current) {
-        void fetch(
-          `/api/mobile-scan/sessions/${encodeURIComponent(mobileSessionId)}/disconnect`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${desktopTokenRef.current}`,
-              'x-cghs-user': currentUser.username,
-            },
-          }
-        ).catch(() => {});
-      }
-
-      const doFetch = authedFetch || fetch;
-      const resp = await doFetch('/api/mobile-scan/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: currentUser.username,
-          fullName: currentUser.fullName,
-          draftSessionId,
-          billRef: draft.billRef,
-        }),
-      });
-      const data = (await resp.json()) as {
-        sessionId?: string;
-        pairCode?: string;
-        desktopToken?: string;
-        scanUrl?: string;
-        mobilePortalUrl?: string;
-        qrExpiresAt?: number;
-        status?: MobileConnectionStatus;
-        error?: string;
-      };
-      if (!resp.ok || !data.sessionId || !data.desktopToken || !data.scanUrl) {
-        throw new Error(data.error || 'Failed to create mobile scan session.');
-      }
-
-      desktopTokenRef.current = data.desktopToken;
-      setMobileSessionId(data.sessionId);
-      setMobilePairCode(data.pairCode || '');
-      setMobileScanUrl(data.scanUrl);
-      setMobilePortalUrl(data.mobilePortalUrl || '');
-      setMobileQrExpiresAt(data.qrExpiresAt || null);
-      setMobileStatus(data.status || 'waiting');
-      setMobileDeviceLabel('');
-      setMobileUploadProgress(null);
-      setMobileDocs([]);
-      setMobileModalOpen(true);
-      onLogAudit('MOBILE_QR_CREATED', `Created mobile scanner QR for bill session #${draftSessionId}`);
-    } catch (err) {
-      onToast(
-        err instanceof Error ? err.message : 'Unable to initialize mobile scanner.',
-        'error'
-      );
-    } finally {
-      setCreatingMobileSession(false);
-    }
-  };
-
-  const handleOpenMobileScanner = () => {
-    if (
-      mobileSessionId &&
-      desktopTokenRef.current &&
-      mobileStatus !== 'disconnected' &&
-      mobileStatus !== 'expired'
-    ) {
-      setMobileModalOpen(true);
-      return;
-    }
-    void createNewMobileSession();
-  };
-
-  const handleDisconnectMobile = async () => {
-    const sid = mobileSessionId;
-    const tok = desktopTokenRef.current;
-    if (mobileWsRef.current) {
-      mobileWsRef.current.close();
-      mobileWsRef.current = null;
-    }
-    setMobileWsConnected(false);
-    setMobileStatus('disconnected');
-    if (sid && tok) {
-      try {
-        await fetch(`/api/mobile-scan/sessions/${encodeURIComponent(sid)}/disconnect`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${tok}`,
-            'x-cghs-user': currentUser.username,
-          },
-        });
-      } catch {
-        // ignore network errors
-      }
-      onLogAudit('MOBILE_DISCONNECT', `Disconnected mobile scanner session ${sid.slice(0, 8)}`);
-    }
-    desktopTokenRef.current = '';
-    setMobileSessionId(null);
-    setMobilePairCode('');
-    setMobileScanUrl('');
-    setMobilePortalUrl('');
-    setMobileModalOpen(false);
-    onToast('Mobile scanner session disconnected.', 'info');
-  };
-
-  const handleDeleteSyncedDoc = async (docId: string) => {
-    handleDeletedMobileDoc(docId);
-    if (mobileSessionId && desktopTokenRef.current) {
-      try {
-        await fetch(
-          `/api/mobile-scan/sessions/${encodeURIComponent(mobileSessionId)}/documents/${encodeURIComponent(docId)}`,
-          {
-            method: 'DELETE',
-            headers: {
-              Authorization: `Bearer ${desktopTokenRef.current}`,
-              'x-cghs-user': currentUser.username,
-            },
-          }
-        );
-      } catch {
-        // ignore transient errors
-      }
-    }
-  };
-
-  // Real-time WebSocket + polling fallback for active mobile scan session
-  useEffect(() => {
-    const sid = mobileSessionId;
-    const tok = desktopTokenRef.current;
-    if (!sid || !tok) return;
-
-    let active = true;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/mobile-scanner`;
-
-    try {
-      const ws = new WebSocket(wsUrl);
-      mobileWsRef.current = ws;
-
-      ws.onopen = () => {
-        if (!active) {
-          ws.close();
-          return;
-        }
-        ws.send(
-          JSON.stringify({
-            type: 'auth',
-            sessionId: sid,
-            role: 'desktop',
-            token: tok,
-            username: currentUser.username,
-          })
-        );
-      };
-
-      ws.onmessage = (evt) => {
-        if (!active) return;
-        try {
-          const msg = JSON.parse(String(evt.data || '{}')) as {
-            type?: string;
-            status?: MobileConnectionStatus;
-            mobileDeviceLabel?: string;
-            uploadProgress?: MobileUploadProgress | null;
-            documents?: MobileScannedDocument[];
-            docId?: string;
-          };
-
-          if (msg.type === 'session:state') {
-            setMobileWsConnected(true);
-            if (msg.status) setMobileStatus(msg.status);
-            if (msg.mobileDeviceLabel !== undefined) setMobileDeviceLabel(msg.mobileDeviceLabel);
-            if (msg.uploadProgress !== undefined) setMobileUploadProgress(msg.uploadProgress);
-            if (Array.isArray(msg.documents) && msg.documents.length > 0) {
-              handleIncomingMobileDocs(msg.documents);
-            }
-          } else if (msg.type === 'session:status') {
-            if (msg.status) setMobileStatus(msg.status);
-            if (msg.mobileDeviceLabel !== undefined) setMobileDeviceLabel(msg.mobileDeviceLabel);
-            if (msg.uploadProgress !== undefined) setMobileUploadProgress(msg.uploadProgress);
-          } else if (msg.type === 'documents:uploaded') {
-            if (msg.status) setMobileStatus(msg.status);
-            if (msg.uploadProgress !== undefined) setMobileUploadProgress(msg.uploadProgress);
-            if (Array.isArray(msg.documents)) {
-              handleIncomingMobileDocs(msg.documents);
-            }
-          } else if (msg.type === 'document:deleted' && msg.docId) {
-            handleDeletedMobileDoc(msg.docId);
-          } else if (msg.type === 'session:terminated') {
-            setMobileWsConnected(false);
-            setMobileStatus(msg.status === 'expired' ? 'expired' : 'disconnected');
-          }
-        } catch {
-          // ignore malformed frame
-        }
-      };
-
-      ws.onclose = () => {
-        if (active) setMobileWsConnected(false);
-      };
-    } catch {
-      setMobileWsConnected(false);
-    }
-
-    // Periodic polling fallback if WebSocket is unavailable or interrupted
-    const pollTimer = setInterval(async () => {
-      if (!active || !desktopTokenRef.current) return;
-      if (mobileWsRef.current && mobileWsRef.current.readyState === WebSocket.OPEN) return;
-
-      try {
-        const resp = await fetch(`/api/mobile-scan/sessions/${encodeURIComponent(sid)}/status`, {
-          headers: {
-            Authorization: `Bearer ${desktopTokenRef.current}`,
-            'x-cghs-user': currentUser.username,
-          },
-        });
-        if (!active) return;
-        if (resp.status === 404 || resp.status === 410) {
-          setMobileStatus('expired');
-          return;
-        }
-        if (resp.ok) {
-          const data = (await resp.json()) as {
-            status?: MobileConnectionStatus;
-            mobileDeviceLabel?: string;
-            uploadProgress?: MobileUploadProgress | null;
-            documents?: MobileScannedDocument[];
-          };
-          if (data.status) setMobileStatus(data.status);
-          if (data.mobileDeviceLabel !== undefined) setMobileDeviceLabel(data.mobileDeviceLabel);
-          if (data.uploadProgress !== undefined) setMobileUploadProgress(data.uploadProgress);
-          if (Array.isArray(data.documents) && data.documents.length > 0) {
-            handleIncomingMobileDocs(data.documents);
-          }
-        }
-      } catch {
-        // ignore transient poll error
-      }
-    }, 2500);
-
-    return () => {
-      active = false;
-      clearInterval(pollTimer);
-      if (mobileWsRef.current) {
-        mobileWsRef.current.close();
-        mobileWsRef.current = null;
-      }
-    };
-  }, [mobileSessionId, currentUser.username]);
-
-  // Ensure active mobile session is cleanly terminated if user leaves New Audit or starts a new bill
-  useEffect(() => {
-    return () => {
-      const sid = mobileSessionId;
-      const tok = desktopTokenRef.current;
-      if (sid && tok) {
-        void fetch(`/api/mobile-scan/sessions/${encodeURIComponent(sid)}/disconnect`, {
-          method: 'POST',
-          keepalive: true,
-          headers: {
-            Authorization: `Bearer ${tok}`,
-            'x-cghs-user': currentUser.username,
-          },
-        }).catch(() => {});
-      }
-    };
-  }, [mobileSessionId, currentUser.username]);
 
   const handleProcessPastedBill = async () => {
     if (!pastedText.trim()) {
@@ -1135,7 +869,16 @@ export function NewAuditPage({
     onChangeDraft((prev) => {
       const next = [...prev.entries];
       const prevCode = next[idx].cghsCode;
-      const updated = { ...next[idx], ...patch };
+      const clearedVerify =
+        patch.treatment !== undefined ||
+        patch.billedAmount !== undefined ||
+        patch.qty !== undefined ||
+        patch.cghsCode !== undefined;
+      const updated = {
+        ...next[idx],
+        ...patch,
+        ...(clearedVerify && patch.ocrUncertain === undefined ? { ocrUncertain: false } : {}),
+      };
       if (patch.cghsCode !== undefined && patch.cghsCode !== prevCode) {
         const trimmedCode = patch.cghsCode.trim();
         if (!trimmedCode) {
@@ -1568,21 +1311,17 @@ export function NewAuditPage({
                 />
               </div>
 
-              {/* Mobile Camera QR Scanner & System Printer/Scanner Triggers */}
+              {/* Mobile Camera Scanner (Device-Aware + WebRTC) & System Printer/Scanner Triggers */}
               <div className="mt-3 space-y-2">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
-                    disabled={creatingMobileSession}
-                    onClick={handleOpenMobileScanner}
+                    disabled={extracting}
+                    onClick={handleOpenCameraScanner}
                     className="w-full py-2.5 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
                   >
                     <Smartphone className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span className="truncate">
-                      {creatingMobileSession
-                        ? 'Generating QR...'
-                        : 'Scan Documents Using Mobile Camera'}
-                    </span>
+                    <span className="truncate">Scan Documents Using Mobile Camera</span>
                   </button>
                   <button
                     type="button"
@@ -1594,39 +1333,25 @@ export function NewAuditPage({
                   </button>
                 </div>
 
-                {mobileSessionId && mobileStatus !== 'disconnected' && (
-                  <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] flex items-center justify-between gap-2">
+                {extracting && scanProgress && (
+                  <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-lg text-[11px] text-blue-900 flex items-center justify-between gap-2">
+                    <span className="font-medium truncate">{scanProgress}</span>
                     <button
                       type="button"
-                      onClick={() => setMobileModalOpen(true)}
-                      className="flex items-center gap-1.5 text-left font-medium text-slate-800 hover:text-blue-700 min-w-0"
+                      onClick={handleCancelScan}
+                      className="text-red-700 hover:underline font-semibold shrink-0"
                     >
-                      <QrCode className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                      <span className="truncate">
-                        {mobileStatus === 'waiting' && 'Waiting for Mobile Connection'}
-                        {mobileStatus === 'connected' && 'Mobile Connected'}
-                        {mobileStatus === 'scanning' && 'Document Scanning in Progress'}
-                        {mobileStatus === 'uploading' &&
-                          `Uploading (${mobileUploadProgress?.percent || 0}%)...`}
-                        {mobileStatus === 'uploaded' && 'Document Uploaded Successfully'}
-                        {mobileStatus === 'expired' && 'QR Session Expired'}
-                      </span>
+                      Cancel
                     </button>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <Wifi
-                        className={`w-3.5 h-3.5 ${
-                          mobileWsConnected ? 'text-emerald-600' : 'text-slate-400'
-                        }`}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setMobileModalOpen(true)}
-                        className="text-blue-700 hover:underline font-semibold"
-                      >
-                        QR
-                      </button>
-                    </div>
                   </div>
+                )}
+
+                {!extracting && (
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    {deviceCaps.isMobileOrTablet
+                      ? 'Mobile detected: Opens rear camera directly with local browser OCR.'
+                      : 'Desktop detected: Pairs phone via WebRTC live stream or uses local webcam with browser OCR.'}
+                  </p>
                 )}
               </div>
 
@@ -1684,12 +1409,8 @@ export function NewAuditPage({
                       <button
                         type="button"
                         onClick={() => {
-                          if (f.mobileDocId) {
-                            void handleDeleteSyncedDoc(f.mobileDocId);
-                          } else {
-                            revokeBlobUrl(f.data);
-                            setTempFiles((prev) => prev.filter((_, idx) => idx !== i));
-                          }
+                          revokeBlobUrl(f.data);
+                          setTempFiles((prev) => prev.filter((_, idx) => idx !== i));
                           if (previewPageIdx >= i && previewPageIdx > 0) {
                             setPreviewPageIdx(previewPageIdx - 1);
                           }
@@ -2240,7 +1961,21 @@ export function NewAuditPage({
                           {payable !== null ? inr(payable) : '—'}
                         </td>
                         <td className={`px-2 py-1.5 font-medium whitespace-nowrap ${statusColor}`}>
-                          {entry.status}
+                          <div className="flex items-center gap-1.5">
+                            <span>{entry.status}</span>
+                            {entry.ocrUncertain && (
+                              <span
+                                title={
+                                  entry.ocrConfidence
+                                    ? `Browser OCR confidence ${entry.ocrConfidence}% — verify text/amount`
+                                    : 'Low OCR confidence — please verify row'
+                                }
+                                className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold"
+                              >
+                                Verify OCR
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-2 py-1.5 text-center whitespace-nowrap">
                           <div className="inline-flex items-center gap-0.5">
@@ -2396,37 +2131,19 @@ export function NewAuditPage({
         </div>
       )}
 
-      <MobileQrModal
-        open={mobileModalOpen}
-        sessionId={mobileSessionId}
-        pairCode={mobilePairCode}
-        scanUrl={mobileScanUrl}
-        mobilePortalUrl={mobilePortalUrl}
-        status={mobileStatus}
-        mobileDeviceLabel={mobileDeviceLabel}
-        uploadProgress={mobileUploadProgress}
-        documents={mobileDocs}
-        wsConnected={mobileWsConnected}
-        qrExpiresAt={mobileQrExpiresAt}
-        billRef={draft.billRef}
+      <CameraScannerModal
+        open={cameraScannerOpen}
         username={currentUser.username}
-        onClose={() => {
-          setMobileModalOpen(false);
-          if (mobileStatus === 'waiting') {
-            void handleDisconnectMobile();
-          }
+        billRef={draft.billRef}
+        draftSessionId={draftSessionId}
+        supabaseEnabled={supabaseEnabled}
+        authedFetch={authedFetch}
+        onClose={() => setCameraScannerOpen(false)}
+        onExtractSerially={(pages) => {
+          void handleCameraExtractSerially(pages);
         }}
-        onDisconnect={() => void handleDisconnectMobile()}
-        onRegenerateQr={() => void createNewMobileSession()}
-        onDeleteDocument={(docId) => void handleDeleteSyncedDoc(docId)}
-        onPreviewDocument={(doc) => {
-          const foundIdx = tempFiles.findIndex((f) => f.mobileDocId === doc.id);
-          if (foundIdx >= 0) {
-            setPreviewPageIdx(foundIdx);
-            setShowBillPreview(true);
-          }
-          setMobileModalOpen(false);
-        }}
+        onLogAudit={onLogAudit}
+        onToast={onToast}
       />
 
       <SystemScannerModal

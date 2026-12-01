@@ -1032,5 +1032,128 @@ BEGIN
   END IF;
 END $$;
 
+-- ============================================================================
+-- 12. CAMERA SCAN PAIRING SESSIONS (Metadata & WebRTC Signalling Authorization Only)
+-- Strictly ZERO image storage or binary document fields.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.camera_scan_sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  owner_username TEXT NOT NULL DEFAULT '',
+  owner_full_name TEXT NOT NULL DEFAULT '',
+  authorized_participant_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  draft_session_id INTEGER NOT NULL DEFAULT 1,
+  bill_ref TEXT NOT NULL DEFAULT '',
+  qr_token_hash TEXT NOT NULL,
+  pair_code_hash TEXT NOT NULL,
+  qr_token_used BOOLEAN NOT NULL DEFAULT FALSE,
+  pair_failed_attempts INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'waiting' CHECK (
+    status IN (
+      'waiting',
+      'connecting',
+      'camera_permission_required',
+      'connected',
+      'live_streaming',
+      'interrupted',
+      'reconnecting',
+      'expired',
+      'disconnected'
+    )
+  ),
+  mobile_device_label TEXT NOT NULL DEFAULT '',
+  qr_expires_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_camera_scan_sessions_owner ON public.camera_scan_sessions (owner_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_camera_scan_sessions_pair_lookup ON public.camera_scan_sessions (pair_code_hash, qr_token_used, qr_expires_at);
+CREATE INDEX IF NOT EXISTS idx_camera_scan_sessions_expires ON public.camera_scan_sessions (expires_at);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_camera_scan_sessions_updated_at') THEN
+    CREATE TRIGGER trg_camera_scan_sessions_updated_at
+      BEFORE UPDATE ON public.camera_scan_sessions
+      FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+  END IF;
+END $$;
+
+ALTER TABLE public.camera_scan_sessions ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  DROP POLICY IF EXISTS camera_scan_sessions_select ON public.camera_scan_sessions;
+  CREATE POLICY camera_scan_sessions_select ON public.camera_scan_sessions
+    FOR SELECT TO authenticated
+    USING (owner_user_id = auth.uid() OR authorized_participant_id = auth.uid());
+
+  DROP POLICY IF EXISTS camera_scan_sessions_insert ON public.camera_scan_sessions;
+  CREATE POLICY camera_scan_sessions_insert ON public.camera_scan_sessions
+    FOR INSERT TO authenticated
+    WITH CHECK (owner_user_id = auth.uid());
+
+  DROP POLICY IF EXISTS camera_scan_sessions_update ON public.camera_scan_sessions;
+  CREATE POLICY camera_scan_sessions_update ON public.camera_scan_sessions
+    FOR UPDATE TO authenticated
+    USING (owner_user_id = auth.uid() OR authorized_participant_id = auth.uid())
+    WITH CHECK (owner_user_id = auth.uid() OR authorized_participant_id = auth.uid());
+
+  DROP POLICY IF EXISTS camera_scan_sessions_delete ON public.camera_scan_sessions;
+  CREATE POLICY camera_scan_sessions_delete ON public.camera_scan_sessions
+    FOR DELETE TO authenticated
+    USING (owner_user_id = auth.uid());
+END $$;
+
+REVOKE ALL ON public.camera_scan_sessions FROM anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.camera_scan_sessions TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.camera_scan_sessions TO service_role;
+
+-- Supabase Realtime private broadcast channel authorization for `camera-scan:<session_uuid>`
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = 'realtime' AND table_name = 'messages'
+  ) THEN
+    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+
+    DROP POLICY IF EXISTS camera_scan_realtime_select ON realtime.messages;
+    CREATE POLICY camera_scan_realtime_select ON realtime.messages
+      FOR SELECT TO authenticated
+      USING (
+        EXISTS (
+          SELECT 1
+          FROM public.camera_scan_sessions s
+          WHERE realtime.topic() = ('camera-scan:' || s.id::text)
+            AND (s.owner_user_id = auth.uid() OR s.authorized_participant_id = auth.uid())
+            AND s.status NOT IN ('disconnected', 'expired')
+            AND s.expires_at > NOW()
+        )
+      );
+
+    DROP POLICY IF EXISTS camera_scan_realtime_insert ON realtime.messages;
+    CREATE POLICY camera_scan_realtime_insert ON realtime.messages
+      FOR INSERT TO authenticated
+      WITH CHECK (
+        EXISTS (
+          SELECT 1
+          FROM public.camera_scan_sessions s
+          WHERE realtime.topic() = ('camera-scan:' || s.id::text)
+            AND (s.owner_user_id = auth.uid() OR s.authorized_participant_id = auth.uid())
+            AND s.status NOT IN ('disconnected', 'expired')
+            AND s.expires_at > NOW()
+        )
+      );
+  END IF;
+EXCEPTION WHEN OTHERS THEN
+  NULL;
+END $$;
+
+
 
 

@@ -306,11 +306,13 @@ export function createApp(options: CreateAppOptions = {}) {
       'Content-Security-Policy',
       [
         "default-src 'self'",
-        "script-src 'self' 'unsafe-inline'",
+        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net",
+        "worker-src 'self' blob: https://cdn.jsdelivr.net",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob:",
-        "connect-src 'self' ws: wss: https://*.supabase.co https://api.openai.com",
+        "media-src 'self' blob: mediastream:",
+        "connect-src 'self' ws: wss: https://*.supabase.co wss://*.supabase.co https://api.openai.com https://cdn.jsdelivr.net https://tessdata.projectnaptha.com",
         "frame-src 'self' blob: data:",
         "object-src 'self' blob: data:",
         "base-uri 'self'",
@@ -373,15 +375,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.use(express.json({ limit: '50mb' }));
 
-  if (options.httpServer) {
-    attachMobileScannerServer(app, options.httpServer);
-  } else {
-    app.all('/api/mobile-scan/*', (_req: Request, res: Response) => {
-      res.status(501).json({
-        error: 'Live QR mobile-to-PC scanning requires a persistent Node server with WebSockets.',
-      });
-    });
-  }
+  attachMobileScannerServer(app);
   attachSystemScannerServer(app);
   attachSupabaseServer(app);
 
