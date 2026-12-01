@@ -3,6 +3,8 @@ import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Eye,
   EyeOff,
@@ -21,6 +23,7 @@ import {
   MedicalClaimItem,
   MedicalClaimStatus,
   MedicalClaimSummary,
+  PendingBillStatus,
 } from '../types/cghs';
 
 interface ClaimStatusPortalPageProps {
@@ -75,6 +78,47 @@ function ClaimStatusIndicator({ status }: { status: MedicalClaimStatus }) {
   );
 }
 
+function PendingStatusBadge({ status }: { status: PendingBillStatus }) {
+  if (status === 'Not-Passed') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-orange-50 text-orange-900 border border-orange-200 whitespace-nowrap">
+        <AlertCircle className="w-3.5 h-3.5 text-orange-700 shrink-0" />
+        <span>Not-Passed</span>
+      </span>
+    );
+  }
+  if (status === 'Passed') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+        <span>Passed</span>
+      </span>
+    );
+  }
+  if (status === 'Under Process') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-100 text-slate-800 border border-slate-300 whitespace-nowrap">
+        <Hourglass className="w-3.5 h-3.5 text-slate-700 shrink-0" />
+        <span>Under Process</span>
+      </span>
+    );
+  }
+  if (status === 'Rejected') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-red-50 text-red-800 border border-red-200 whitespace-nowrap">
+        <XCircle className="w-3.5 h-3.5 text-red-700 shrink-0" />
+        <span>Rejected</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-amber-50 text-amber-900 border border-amber-200 whitespace-nowrap">
+      <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+      <span>Pending</span>
+    </span>
+  );
+}
+
 export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPageProps) {
   const [cisfNo, setCisfNo] = useState('');
   const [accountNo, setAccountNo] = useState('');
@@ -94,6 +138,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
 
   const [selectedClaim, setSelectedClaim] = useState<MedicalClaimItem | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [showPendingSection, setShowPendingSection] = useState(false);
 
   const clearSession = (reason?: string) => {
     setSessionToken('');
@@ -103,6 +148,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
     setSummary(null);
     setClaims([]);
     setSelectedClaim(null);
+    setShowPendingSection(false);
     setAccountNo('');
     if (reason) setErrorMsg(reason);
   };
@@ -168,6 +214,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
       // Immediately wipe raw Account No. input from component state once verified
       setAccountNo('');
       setShowAccount(false);
+      setShowPendingSection(false);
       setSessionToken(data.sessionToken);
       setExpiresAt(Number(data.expiresAt) || 0);
       setPersonnel(data.personnel || null);
@@ -454,14 +501,184 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   </div>
                 </div>
 
-                <div className="bg-white rounded-xl border border-slate-200 p-5">
-                  <div className="text-xs font-medium text-slate-500">Total Amount Pending</div>
+                <button
+                  type="button"
+                  onClick={() => setShowPendingSection((prev) => !prev)}
+                  aria-expanded={showPendingSection}
+                  className={`text-left rounded-xl border p-5 transition-all cursor-pointer ${
+                    showPendingSection
+                      ? 'bg-amber-50/70 border-amber-400 ring-2 ring-amber-200'
+                      : 'bg-white border-slate-200 hover:border-amber-400 hover:bg-amber-50/30'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-600">
+                      Total Amount Pending
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800">
+                      {showPendingSection ? (
+                        <>
+                          <span>Hide</span>
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        </>
+                      ) : (
+                        <>
+                          <span>View Details</span>
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        </>
+                      )}
+                    </span>
+                  </div>
                   <div className="mt-2 font-display text-2xl font-bold text-amber-700 tabular-nums">
                     {formatInr(summary?.totalPending ?? 0)}
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-1">Claimed &minus; Passed</div>
-                </div>
+                  <div className="text-[11px] text-slate-600 mt-1">
+                    Claimed &minus; Passed &middot; Click for Pending / Not-Passed breakup
+                  </div>
+                </button>
               </div>
+
+              {/* Clickable Pending & Not-Passed Claim-Wise Breakdown Section */}
+              {showPendingSection && (() => {
+                const pendingBills = claims.filter((c) => c.includeInPendingSection);
+                const pendingOnlyCount =
+                  summary?.pendingOnlyCount ??
+                  pendingBills.filter((c) => c.amountClassification === 'Pending').length;
+                const notPassedOnlyCount =
+                  summary?.notPassedOnlyCount ??
+                  pendingBills.filter((c) => c.amountClassification === 'Not-Passed').length;
+                const pendingOnlyAmount =
+                  summary?.pendingOnlyAmount ??
+                  pendingBills
+                    .filter((c) => c.amountClassification === 'Pending')
+                    .reduce((acc, c) => acc + c.pendingOrNotPassedAmount, 0);
+                const notPassedOnlyAmount =
+                  summary?.notPassedOnlyAmount ??
+                  pendingBills
+                    .filter((c) => c.amountClassification === 'Not-Passed')
+                    .reduce((acc, c) => acc + c.pendingOrNotPassedAmount, 0);
+
+                return (
+                  <div className="bg-white rounded-xl border border-amber-300 overflow-hidden shadow-sm">
+                    <div className="px-5 py-4 bg-amber-50/70 border-b border-amber-200 flex items-center justify-between flex-wrap gap-3">
+                      <div>
+                        <h3 className="font-display font-bold text-slate-900 text-base">
+                          Pending &amp; Not-Passed Claims Breakdown
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-0.5">
+                          Bill-wise Pending ({pendingOnlyCount}:{' '}
+                          <strong className="text-amber-900 tabular-nums">
+                            {formatInr(pendingOnlyAmount)}
+                          </strong>
+                          ) &amp; Not-Passed ({notPassedOnlyCount}:{' '}
+                          <strong className="text-orange-900 tabular-nums">
+                            {formatInr(notPassedOnlyAmount)}
+                          </strong>
+                          ) claims. Fully passed and rejected bills are excluded.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPendingSection(false)}
+                        className="border border-amber-300 bg-white hover:bg-amber-50 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap"
+                      >
+                        Close
+                      </button>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm text-left border-collapse">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
+                          <tr>
+                            <th scope="col" className="px-4 py-3">
+                              Sub-Bill No.
+                            </th>
+                            <th scope="col" className="px-4 py-3">
+                              Patient Name &amp; Relation
+                            </th>
+                            <th scope="col" className="px-4 py-3 text-right">
+                              Amount Claimed
+                            </th>
+                            <th scope="col" className="px-4 py-3 text-right">
+                              Amount Passed
+                            </th>
+                            <th scope="col" className="px-4 py-3 text-right">
+                              Pending / Not-Passed Amount
+                            </th>
+                            <th scope="col" className="px-4 py-3">
+                              Status
+                            </th>
+                            <th scope="col" className="px-4 py-3">
+                              Remarks
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {pendingBills.map((bill) => (
+                            <tr
+                              key={`pending-${bill.id || bill.srNo}`}
+                              onClick={() => void handleSelectClaim(bill)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  void handleSelectClaim(bill);
+                                }
+                              }}
+                              tabIndex={0}
+                              role="button"
+                              aria-label={`View details for sub-bill ${bill.subBillNo || bill.srNo}`}
+                              className="hover:bg-amber-50/50 focus:bg-amber-50 focus:outline-none cursor-pointer transition-colors"
+                            >
+                              <td className="px-4 py-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                                {bill.subBillNo || '-'}
+                              </td>
+                              <td className="px-4 py-3 text-slate-800">
+                                {bill.patientRelation || '-'}
+                              </td>
+                              <td className="px-4 py-3 text-right font-medium text-slate-900 tabular-nums whitespace-nowrap">
+                                {formatInr(bill.amountClaimed)}
+                              </td>
+                              <td className="px-4 py-3 text-right font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
+                                {formatInr(bill.amountPassed)}
+                              </td>
+                              <td className="px-4 py-3 text-right tabular-nums whitespace-nowrap">
+                                <div className="font-bold text-slate-900">
+                                  {formatInr(bill.pendingOrNotPassedAmount)}
+                                </div>
+                                <div
+                                  className={`text-[11px] font-semibold ${
+                                    bill.amountClassification === 'Not-Passed'
+                                      ? 'text-orange-700'
+                                      : 'text-amber-700'
+                                  }`}
+                                >
+                                  {bill.amountClassification}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3">
+                                <PendingStatusBadge status={bill.pendingStatus} />
+                              </td>
+                              <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">
+                                {bill.remarks || '-'}
+                              </td>
+                            </tr>
+                          ))}
+                          {pendingBills.length === 0 && (
+                            <tr>
+                              <td
+                                colSpan={7}
+                                className="px-4 py-8 text-center text-sm text-slate-500"
+                              >
+                                No pending or not-passed amounts remaining.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Individual Medical Claims Table (Strictly 4 Required Columns) */}
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
@@ -602,14 +819,36 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   </div>
                 </div>
                 <div className="bg-amber-50/60 border border-amber-200 rounded-lg p-3">
-                  <div className="text-[11px] text-amber-800">Amount Pending</div>
+                  <div className="text-[11px] text-amber-800">
+                    {selectedClaim.amountClassification === 'Not-Passed'
+                      ? 'Not-Passed Amount'
+                      : 'Pending Amount'}
+                  </div>
                   <div className="font-bold text-amber-900 text-sm mt-1 tabular-nums">
-                    {formatInr(selectedClaim.amountPending)}
+                    {selectedClaim.includeInPendingSection
+                      ? formatInr(selectedClaim.pendingOrNotPassedAmount)
+                      : formatInr(0)}
                   </div>
                 </div>
               </div>
 
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg text-xs">
+                <div className="flex justify-between gap-4 px-3.5 py-2.5">
+                  <span className="text-slate-500">Sub-Bill No. (R/NO)</span>
+                  <span className="font-medium text-slate-900 font-mono">
+                    {selectedClaim.subBillNo || '-'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 px-3.5 py-2.5">
+                  <span className="text-slate-500">Patient Name &amp; Relation</span>
+                  <span className="font-medium text-slate-900 text-right">
+                    {selectedClaim.patientRelation || '-'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4 px-3.5 py-2.5 items-center">
+                  <span className="text-slate-500">Pending / Not-Passed Status</span>
+                  <PendingStatusBadge status={selectedClaim.pendingStatus} />
+                </div>
                 <div className="flex justify-between gap-4 px-3.5 py-2.5">
                   <span className="text-slate-500">Claim Reference</span>
                   <span className="font-medium text-slate-900 font-mono">
@@ -624,14 +863,12 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     </span>
                   </div>
                 )}
-                {selectedClaim.remarks && (
-                  <div className="flex justify-between gap-4 px-3.5 py-2.5">
-                    <span className="text-slate-500">Remarks</span>
-                    <span className="font-medium text-slate-900 text-right">
-                      {selectedClaim.remarks}
-                    </span>
-                  </div>
-                )}
+                <div className="flex justify-between gap-4 px-3.5 py-2.5">
+                  <span className="text-slate-500">Remarks</span>
+                  <span className="font-medium text-slate-900 text-right">
+                    {selectedClaim.remarks || '-'}
+                  </span>
+                </div>
                 <div className="flex justify-between gap-4 px-3.5 py-2.5">
                   <span className="text-slate-500">Last Updated</span>
                   <span className="font-medium text-slate-700 tabular-nums">

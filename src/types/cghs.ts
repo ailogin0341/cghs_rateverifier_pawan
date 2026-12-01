@@ -184,6 +184,13 @@ export type MedicalClaimStatus =
   | 'Rejected'
   | 'Under Process';
 
+export type PendingBillStatus =
+  | 'Pending'
+  | 'Not-Passed'
+  | 'Passed'
+  | 'Rejected'
+  | 'Under Process';
+
 export interface ClaimPersonnelInfo {
   cisfNo: string;
   rank: string;
@@ -195,18 +202,29 @@ export interface MedicalClaimSummary {
   totalClaimed: number;
   totalPassed: number;
   totalPending: number;
+  pendingSectionCount?: number;
+  pendingOnlyCount?: number;
+  notPassedOnlyCount?: number;
+  pendingOnlyAmount?: number;
+  notPassedOnlyAmount?: number;
 }
 
 export interface MedicalClaimItem {
   id: string;
   srNo: number;
+  subBillNo: string;
   cisfNo: string;
   rank: string;
   personnelName: string;
+  patientRelation: string;
   amountClaimed: number;
   amountPassed: number;
   amountPending: number;
   claimStatus: MedicalClaimStatus;
+  pendingStatus: PendingBillStatus;
+  pendingOrNotPassedAmount: number;
+  amountClassification: 'Pending' | 'Not-Passed' | 'None';
+  includeInPendingSection: boolean;
   claimRef: string;
   remarks: string;
   hospitalName: string;
@@ -218,23 +236,45 @@ export type ClaimImportMode = 'replace' | 'update';
 
 export interface ClaimPreviewRow {
   sourceRow: number;
+  subBillNo: string;
   cisfNo: string;
   rank: string;
   name: string;
+  patientRelation: string;
   amountClaimed: number;
   amountPassed: number;
   amountPending: number;
   claimStatus: MedicalClaimStatus;
+  pendingStatus: PendingBillStatus;
   claimRef: string;
+  remarks: string;
   maskedAccount: string;
   action: 'Insert' | 'Update' | 'Replace' | 'Duplicate (Skip)';
 }
 
+export type ClaimRejectionCategory =
+  | 'missing_or_invalid'
+  | 'duplicate'
+  | 'conflict'
+  | 'amount_mismatch';
+
+export type ClaimRejectedDecision = 'valid_only' | 'include_rejected' | 'cancel';
+
 export interface ClaimRejectedRow {
   rowNumber: number;
+  subBillNo?: string;
   cisfNo: string;
+  rank?: string;
   name: string;
+  patientRelation?: string;
+  amountClaimed?: number | string;
+  amountPassed?: number | string;
+  remarks?: string;
   reason: string;
+  rejectionCategory?: ClaimRejectionCategory;
+  canSafelyImport?: boolean;
+  requiresCorrection?: boolean;
+  existingClaimKey?: string;
 }
 
 export interface ClaimPreviewResponse {
@@ -245,13 +285,39 @@ export interface ClaimPreviewResponse {
   validCount: number;
   rejectedCount: number;
   duplicateCount: number;
+  missingOrInvalidCount?: number;
+  conflictCount?: number;
+  safelyImportableRejectedCount?: number;
   willInsertCount: number;
   willUpdateCount: number;
   willSkipDuplicateCount?: number;
   willRemoveCount?: number;
   warnings: string[];
   previewTruncated: boolean;
+  rejectedTruncated?: boolean;
   previewRows: ClaimPreviewRow[];
+  rejectedRows: ClaimRejectedRow[];
+}
+
+export interface ClaimImportResponse {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+  batchId?: string;
+  fileName: string;
+  mode: ClaimImportMode;
+  totalRows: number;
+  importedCount: number;
+  updatedCount: number;
+  rejectedCount: number;
+  duplicateCount: number;
+  rejectedNotImportedCount?: number;
+  requiresCorrectionCount?: number;
+  remainingUnprocessedCount?: number;
+  rejectedAttemptedCount?: number;
+  rejectedImportedCount?: number;
+  storageSaved: boolean;
+  warnings?: string[];
   rejectedRows: ClaimRejectedRow[];
 }
 

@@ -579,10 +579,12 @@ END $$;
 CREATE TABLE IF NOT EXISTS public.medical_claims (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   claim_key TEXT UNIQUE NOT NULL,
+  sub_bill_no TEXT NOT NULL DEFAULT '',
   cisf_no TEXT NOT NULL,
   cisf_no_norm TEXT NOT NULL,
   rank TEXT NOT NULL DEFAULT '-',
   personnel_name TEXT NOT NULL,
+  patient_relation TEXT NOT NULL DEFAULT '',
   amount_claimed NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (amount_claimed >= 0),
   amount_passed NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (amount_passed >= 0),
   account_hash TEXT NOT NULL,
@@ -600,6 +602,8 @@ CREATE TABLE IF NOT EXISTS public.medical_claims (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS sub_bill_no TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS patient_relation TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL;
 ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS owner_scope TEXT NOT NULL DEFAULT 'admin';
 
@@ -702,10 +706,12 @@ BEGIN
     IF NOT FOUND THEN
       INSERT INTO public.medical_claims (
         claim_key,
+        sub_bill_no,
         cisf_no,
         cisf_no_norm,
         rank,
         personnel_name,
+        patient_relation,
         amount_claimed,
         amount_passed,
         account_hash,
@@ -720,10 +726,12 @@ BEGIN
       )
       VALUES (
         v_elem->>'claim_key',
+        COALESCE(v_elem->>'sub_bill_no', ''),
         v_elem->>'cisf_no',
         v_elem->>'cisf_no_norm',
         COALESCE(NULLIF(v_elem->>'rank', ''), '-'),
         v_elem->>'personnel_name',
+        COALESCE(v_elem->>'patient_relation', ''),
         COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0),
         COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0),
         v_elem->>'account_hash',
@@ -741,10 +749,12 @@ BEGIN
       v_inserted_count := v_inserted_count + 1;
     ELSE
       v_changed := (
-        COALESCE(TRIM(v_existing.cisf_no), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'cisf_no'), '')
+        COALESCE(TRIM(v_existing.sub_bill_no), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'sub_bill_no'), '')
+        OR COALESCE(TRIM(v_existing.cisf_no), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'cisf_no'), '')
         OR COALESCE(TRIM(v_existing.cisf_no_norm), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'cisf_no_norm'), '')
         OR COALESCE(NULLIF(TRIM(v_existing.rank), ''), '-') IS DISTINCT FROM COALESCE(NULLIF(TRIM(v_elem->>'rank'), ''), '-')
         OR COALESCE(TRIM(v_existing.personnel_name), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'personnel_name'), '')
+        OR COALESCE(TRIM(v_existing.patient_relation), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'patient_relation'), '')
         OR COALESCE(v_existing.amount_claimed, 0) IS DISTINCT FROM COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0)
         OR COALESCE(v_existing.amount_passed, 0) IS DISTINCT FROM COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0)
         OR COALESCE(TRIM(v_existing.account_hash), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'account_hash'), '')
@@ -756,10 +766,12 @@ BEGIN
 
       IF v_changed THEN
         UPDATE public.medical_claims SET
+          sub_bill_no = COALESCE(v_elem->>'sub_bill_no', ''),
           cisf_no = v_elem->>'cisf_no',
           cisf_no_norm = v_elem->>'cisf_no_norm',
           rank = COALESCE(NULLIF(v_elem->>'rank', ''), '-'),
           personnel_name = v_elem->>'personnel_name',
+          patient_relation = COALESCE(v_elem->>'patient_relation', ''),
           amount_claimed = COALESCE((v_elem->>'amount_claimed')::NUMERIC(14,2), 0),
           amount_passed = COALESCE((v_elem->>'amount_passed')::NUMERIC(14,2), 0),
           account_hash = v_elem->>'account_hash',

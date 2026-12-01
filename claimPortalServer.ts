@@ -13,6 +13,21 @@ export type DerivedClaimStatus =
   | 'Rejected'
   | 'Under Process';
 
+export type PendingBillStatus =
+  | 'Pending'
+  | 'Not-Passed'
+  | 'Passed'
+  | 'Rejected'
+  | 'Under Process';
+
+export interface BillPendingEvaluation {
+  claimStatus: DerivedClaimStatus;
+  pendingStatus: PendingBillStatus;
+  pendingOrNotPassedAmount: number;
+  amountClassification: 'Pending' | 'Not-Passed' | 'None';
+  includeInPendingSection: boolean;
+}
+
 export interface ClaimPortalAuthedRequest extends Request {
   sbAuth?: SupabaseAuthContext;
 }
@@ -31,10 +46,12 @@ export interface ClaimPortalDeps {
 
 export interface ParsedClaimRow {
   claimKey: string;
+  subBillNo: string;
   cisfNo: string;
   cisfNoNorm: string;
   rank: string;
   personnelName: string;
+  patientRelation: string;
   amountClaimed: number;
   amountPassed: number;
   accountHash: string;
@@ -45,20 +62,42 @@ export interface ParsedClaimRow {
   hospitalName: string;
   sourceRow: number;
   derivedStatus: DerivedClaimStatus;
+  pendingStatus: PendingBillStatus;
 }
+
+export type ClaimRejectionCategory =
+  | 'missing_or_invalid'
+  | 'duplicate'
+  | 'conflict'
+  | 'amount_mismatch';
+
+export type ClaimRejectedDecision = 'valid_only' | 'include_rejected' | 'cancel';
 
 export interface RejectedClaimRow {
   rowNumber: number;
+  subBillNo?: string;
   cisfNo: string;
+  rank?: string;
   name: string;
+  patientRelation?: string;
+  amountClaimed?: number | string;
+  amountPassed?: number | string;
+  remarks?: string;
   reason: string;
+  rejectionCategory?: ClaimRejectionCategory;
+  canSafelyImport?: boolean;
+  requiresCorrection?: boolean;
+  existingClaimKey?: string;
 }
 
 export interface ParsedClaimExcelResult {
   totalDataRows: number;
   validRows: ParsedClaimRow[];
+  conditionalRejectedRows: ParsedClaimRow[];
   rejectedRows: RejectedClaimRow[];
   duplicateCount: number;
+  missingOrInvalidCount: number;
+  conflictCount: number;
   warnings: string[];
 }
 
@@ -170,48 +209,153 @@ function roundCurrency(val: number): number {
   return Math.round((Number(val) || 0) * 100) / 100;
 }
 
+function analyzeRemarksText(explicitOverride?: string, remarks?: string) {
+  const overrideText = String(explicitOverride || '').trim();
+  const remarksText = String(remarks || '').trim();
+  const combinedHint = `${overrideText} ${remarksText}`.trim();
+
+  const isExplicitRejected =
+    overrideText === 'Rejected' ||
+    /\b(reject|rejected|disallowed|declined|not\s*admissible|cancelled)\b/i.test(combinedHint);
+
+  const isUnderProcess =
+    overrideText === 'Under Process' ||
+    /\b(under\s*process|in\s*process|under\s*scrutiny|under\s*verification|forwarded\s*to|awaiting\s*approval)\b/i.test(
+      combinedHint
+    );
+
+  // Guard against negated pass phrases ("Not Passed", "Not-Passed", "Unpassed")
+  // and only match whole status words (never "password", "passport", "passenger", "bypass").
+  const positiveRemarks = remarksText
+    .replace(/\bnot[\s\-]+pass(?:ed)?\b|\bunpassed\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const hasPartiallyPassedIndication =
+    overrideText === 'Partially Passed' ||
+    /\b(?:partially[\s\-]*pass(?:ed)?|part[\s\-]*pass(?:ed)?|partly[\s\-]*pass(?:ed)?|partial(?:ly)?[\s\-]*(?:approved|settled|paid|sanctioned))\b/i.test(
+      positiveRemarks
+    );
+
+  const hasPassedIndication =
+    overrideText === 'Passed' ||
+    hasPartiallyPassedIndication ||
+    /\b(?:passed|bill\s+pass(?:ed)?|claim\s+pass(?:ed)?|amount\s+pass(?:ed)?|full(?:y)?\s+pass(?:ed)?|settled|sanctioned|approved|paid)\b/i.test(
+      positiveRemarks
+    ) ||
+    /^\s*pass\s*$/i.test(positiveRemarks);
+
+  return {
+    isExplicitRejected,
+    isUnderProcess,
+    hasPartiallyPassedIndication,
+    hasPassedIndication,
+  };
+}
+
+export function evaluateIndividualBillStatusAndAmounts(
+  amountClaimed: number,
+  amountPassed: number,
+  explicitOverride?: string,
+  remarks?: string
+): BillPendingEvaluation {
+  const claimed = roundCurrency(Math.max(0, Number(amountClaimed) || 0));
+  const passed = roundCurrency(Math.max(0, Number(amountPassed) || 0));
+  const remaining = roundCurrency(Math.max(0, claimed - passed));
+  const {
+    isExplicitRejected,
+    isUnderProcess,
+    hasPartiallyPassedIndication,
+    hasPassedIndication,
+  } = analyzeRemarksText(explicitOverride, remarks);
+
+  // Explicit rejection always stays Rejected (never assumed without explicit indication)
+  if (isExplicitRejected) {
+    return {
+      claimStatus: 'Rejected',
+      pendingStatus: 'Rejected',
+      pendingOrNotPassedAmount: 0,
+      amountClassification: 'None',
+      includeInPendingSection: false,
+    };
+  }
+
+  // Case 4 & Case 6: Amount Claimed equals Amount Passed (or remaining <= 0)
+  if (claimed > 0 && remaining <= 0) {
+    return {
+      claimStatus: 'Passed',
+      pendingStatus: 'Passed',
+      pendingOrNotPassedAmount: 0,
+      amountClassification: 'None',
+      includeInPendingSection: false,
+    };
+  }
+
+  // Case 2: Remarks indicates Partially Passed with remaining amount > 0
+  if (hasPartiallyPassedIndication && remaining > 0) {
+    return {
+      claimStatus: 'Partially Passed',
+      pendingStatus: 'Not-Passed',
+      pendingOrNotPassedAmount: remaining,
+      amountClassification: 'Not-Passed',
+      includeInPendingSection: true,
+    };
+  }
+
+  // Case 3: Remarks indicates Passed, yet Amount Claimed > Amount Passed
+  if (hasPassedIndication && remaining > 0) {
+    return {
+      claimStatus: passed > 0 ? 'Partially Passed' : 'Partially Passed',
+      pendingStatus: 'Not-Passed',
+      pendingOrNotPassedAmount: remaining,
+      amountClassification: 'Not-Passed',
+      includeInPendingSection: true,
+    };
+  }
+
+  // Retained Under Process status
+  if (isUnderProcess && claimed > 0) {
+    return {
+      claimStatus: 'Under Process',
+      pendingStatus: 'Under Process',
+      pendingOrNotPassedAmount: remaining,
+      amountClassification: 'Pending',
+      includeInPendingSection: remaining > 0,
+    };
+  }
+
+  // Case 1 & Case 5: No Passed or Partially Passed indication in Remarks -> Pending (full Amount Claimed)
+  if (claimed > 0) {
+    return {
+      claimStatus: 'Pending',
+      pendingStatus: 'Pending',
+      pendingOrNotPassedAmount: claimed,
+      amountClassification: 'Pending',
+      includeInPendingSection: true,
+    };
+  }
+
+  return {
+    claimStatus: 'Pending',
+    pendingStatus: 'Pending',
+    pendingOrNotPassedAmount: 0,
+    amountClassification: 'None',
+    includeInPendingSection: false,
+  };
+}
+
 export function computeClaimStatus(
   amountClaimed: number,
   amountPassed: number,
   explicitOverride?: string,
   remarks?: string
 ): DerivedClaimStatus {
-  const claimed = roundCurrency(amountClaimed);
-  const passed = roundCurrency(amountPassed);
-  const combinedHint = `${String(explicitOverride || '').trim()} ${String(remarks || '').trim()}`.trim();
-
-  if (
-    explicitOverride === 'Rejected' ||
-    /\b(reject|rejected|disallowed|declined|not\s*admissible)\b/i.test(combinedHint)
-  ) {
-    return 'Rejected';
-  }
-
-  if (
-    explicitOverride === 'Under Process' ||
-    /\b(under\s*process|in\s*process|processing|under\s*scrutiny|under\s*verification|forwarded)\b/i.test(
-      combinedHint
-    )
-  ) {
-    return 'Under Process';
-  }
-
-  if (claimed > 0 && passed >= claimed) {
-    return 'Passed';
-  }
-
-  if (passed > 0 && passed < claimed) {
-    return 'Partially Passed';
-  }
-
-  if (explicitOverride === 'Passed' && passed > 0) {
-    return 'Passed';
-  }
-  if (explicitOverride === 'Partially Passed' && passed > 0) {
-    return 'Partially Passed';
-  }
-
-  return 'Pending';
+  return evaluateIndividualBillStatusAndAmounts(
+    amountClaimed,
+    amountPassed,
+    explicitOverride,
+    remarks
+  ).claimStatus;
 }
 
 function getClientIp(req: Request): string {
@@ -373,55 +517,59 @@ function readWorksheetCellAmount(
   row: number,
   col: number,
   allowPendingZero = false
-): { ok: boolean; empty: boolean; value: number } {
+): { ok: boolean; empty: boolean; value: number; rawDisplay: string } {
   const addr = XLSX.utils.encode_cell({ r: row, c: col });
   const cell = ws[addr] as XLSX.CellObject | undefined;
-  if (!cell || cell.v === undefined || cell.v === null) {
+  const rawFallback = cell?.v ?? cell?.w;
+  if (!cell || rawFallback === undefined || rawFallback === null) {
     return {
       ok: allowPendingZero,
       empty: true,
       value: 0,
+      rawDisplay: '',
     };
   }
 
   if (typeof cell.v === 'number') {
     if (!Number.isFinite(cell.v)) {
-      return { ok: false, empty: false, value: NaN };
+      return { ok: false, empty: false, value: NaN, rawDisplay: String(cell.w ?? cell.v) };
     }
     return {
       ok: true,
       empty: false,
       value: roundCurrency(cell.v),
+      rawDisplay: String(roundCurrency(cell.v)),
     };
   }
 
-  const rawText = String(cell.v).trim();
+  const rawText = String(rawFallback).trim();
   if (!rawText) {
-    return { ok: allowPendingZero, empty: true, value: 0 };
+    return { ok: allowPendingZero, empty: true, value: 0, rawDisplay: '' };
   }
 
-  if (allowPendingZero && /^(-|nil|na|n\/a|pending|none|null)$/i.test(rawText)) {
-    return { ok: true, empty: false, value: 0 };
+  if (allowPendingZero && /^(-|--|nil|na|n\/a|pending|none|null)$/i.test(rawText)) {
+    return { ok: true, empty: false, value: 0, rawDisplay: rawText };
   }
 
   const cleaned = rawText
     .replace(/^(rs\.?|inr|₹)\s*/i, '')
     .replace(/[₹,\s]/g, '')
-    .replace(/\/-$/, '');
+    .replace(/\/[-=]$/, '');
 
   if (!cleaned || !/^-?\d+(\.\d+)?$/.test(cleaned)) {
-    return { ok: false, empty: false, value: NaN };
+    return { ok: false, empty: false, value: NaN, rawDisplay: rawText };
   }
 
   const parsed = Number(cleaned);
   if (!Number.isFinite(parsed)) {
-    return { ok: false, empty: false, value: NaN };
+    return { ok: false, empty: false, value: NaN, rawDisplay: rawText };
   }
 
   return {
     ok: true,
     empty: false,
     value: roundCurrency(parsed),
+    rawDisplay: rawText,
   };
 }
 
@@ -510,54 +658,79 @@ export function parseMedicalClaimsExcel(
   if (range.e.c - range.s.c > 200) {
     throw new Error('Excel sheet exceeds maximum allowed column count (200).');
   }
-  if (range.e.c < 11) {
+  if (range.e.c < 7) {
     throw new Error(
-      'Excel sheet must contain Columns A (CISF No.), B (Rank), C (Name), H (Amount Claimed), K (Amount Passed), and L (Account No.).'
+      'Excel sheet must contain Columns B (R/NO), C (CISF No.), D (Rank), E (Name), G (Patient Name & Relation), H (Amount Claimed), M (Amount Passed), and N (Account No.).'
     );
   }
 
-  // Detect optional header row & auxiliary columns (Claim Ref, Status, Remarks, Hospital)
-  // while ALWAYS keeping strict positional reading of Cols A(0), B(1), C(2), H(7), K(10), L(11)
+  // Strictly read:
+  // Col B (1) = R/NO (Sub-Bill No.)
+  // Col C (2) = CISF No.
+  // Col D (3) = Rank
+  // Col E (4) = Name
+  // Col G (6) = Patient Name & Relation
+  // Col H (7) = Amount Claimed
+  // Col M (12) = Amount Passed (NEVER Column K)
+  // Col N (13) = Account No.
+  // Remarks column: discovered dynamically from existing header labels (never hardcoded)
   let headerRowIdx = -1;
   let claimRefCol = -1;
   let statusCol = -1;
   let remarksCol = -1;
+  let fallbackRemarksCol = -1;
   let hospitalCol = -1;
 
   const maxHeaderScan = Math.min(range.e.r, range.s.r + 15);
   for (let r = range.s.r; r <= maxHeaderScan; r++) {
-    const colA = readWorksheetCellText(ws, r, 0).toLowerCase();
+    const colB = readWorksheetCellText(ws, r, 1).toLowerCase();
     const colC = readWorksheetCellText(ws, r, 2).toLowerCase();
+    const colE = readWorksheetCellText(ws, r, 4).toLowerCase();
+    const colG = readWorksheetCellText(ws, r, 6).toLowerCase();
     const colH = readWorksheetCellText(ws, r, 7).toLowerCase();
-    const colK = readWorksheetCellText(ws, r, 10).toLowerCase();
-    const colL = readWorksheetCellText(ws, r, 11).toLowerCase();
+    const colM = readWorksheetCellText(ws, r, 12).toLowerCase();
+    const colN = readWorksheetCellText(ws, r, 13).toLowerCase();
 
     const matchesHeader =
-      (colA.includes('cisf') || colA.includes('force no') || colA.includes('emp')) &&
-      (colC.includes('name') || colH.includes('claim') || colK.includes('pass') || colL.includes('account'));
+      (colC.includes('cisf') || colC.includes('force no') || colC.includes('emp')) &&
+      (colE.includes('name') ||
+        colB.includes('r/no') ||
+        colB.includes('r.no') ||
+        colG.includes('patient') ||
+        colH.includes('claim') ||
+        colM.includes('pass') ||
+        colN.includes('account') ||
+        colN.includes('a/c'));
 
     const matchesGenericHeader =
-      colH.includes('amount') && colK.includes('amount') && colL.includes('account');
+      (colH.includes('amount') || colH.includes('claim')) &&
+      (colM.includes('amount') || colM.includes('pass')) &&
+      (colN.includes('account') || colN.includes('a/c') || colN.includes('bank'));
 
     if (matchesHeader || matchesGenericHeader) {
       headerRowIdx = r;
-      const reservedCols = new Set([0, 1, 2, 7, 10, 11]);
+      const reservedCols = new Set([1, 2, 3, 4, 6, 7, 12, 13]);
       for (let c = range.s.c; c <= range.e.c; c++) {
         if (reservedCols.has(c)) continue;
         const label = readWorksheetCellText(ws, r, c).toLowerCase();
         if (!label) continue;
-        if (
+        if (remarksCol === -1 && /remark/i.test(label)) {
+          remarksCol = c;
+        } else if (fallbackRemarksCol === -1 && /(reason|comment|note|processing)/i.test(label)) {
+          fallbackRemarksCol = c;
+        } else if (
           claimRefCol === -1 &&
-          /(claim\s*(id|no|ref)|bill\s*no|voucher|diary|ref\s*no)/i.test(label)
+          /^(claim\s*(id|no|ref)|unique\s*claim)/i.test(label)
         ) {
           claimRefCol = c;
         } else if (statusCol === -1 && /^(claim\s*)?status$/i.test(label)) {
           statusCol = c;
-        } else if (remarksCol === -1 && /(remark|reason|note|comment|rejection)/i.test(label)) {
-          remarksCol = c;
         } else if (hospitalCol === -1 && /(hospital|clinic|centre)/i.test(label)) {
           hospitalCol = c;
         }
+      }
+      if (remarksCol === -1 && fallbackRemarksCol !== -1) {
+        remarksCol = fallbackRemarksCol;
       }
       break;
     }
@@ -565,33 +738,41 @@ export function parseMedicalClaimsExcel(
 
   const startRow = headerRowIdx >= 0 ? headerRowIdx + 1 : range.s.r;
   const validRows: ParsedClaimRow[] = [];
+  const conditionalRejectedRows: ParsedClaimRow[] = [];
   const rejectedRows: RejectedClaimRow[] = [];
   const warnings: string[] = [];
   const seenClaimKeys = new Set<string>();
   const sigOccurrenceMap = new Map<string, number>();
   const cisfAccountConsistencyMap = new Map<string, Set<string>>();
   let duplicateCount = 0;
+  let missingOrInvalidCount = 0;
+  let conflictCount = 0;
   let totalDataRows = 0;
 
   for (let r = startRow; r <= range.e.r; r++) {
     const excelRowNum = r + 1;
-    const rawCisf = readWorksheetCellText(ws, r, 0);
-    const rawRank = readWorksheetCellText(ws, r, 1);
-    const rawName = readWorksheetCellText(ws, r, 2);
-    const claimedCell = readWorksheetCellAmount(ws, r, 7, false);
-    const passedCell = readWorksheetCellAmount(ws, r, 10, true);
-    const rawAccount = readWorksheetCellText(ws, r, 11);
+    const rawSubBillNo = readWorksheetCellText(ws, r, 1); // Col B: R/NO (Sub-Bill No.)
+    const rawCisf = readWorksheetCellText(ws, r, 2); // Col C: CISF No.
+    const rawRank = readWorksheetCellText(ws, r, 3); // Col D: Rank
+    const rawName = readWorksheetCellText(ws, r, 4); // Col E: Name
+    const rawPatientRelation = readWorksheetCellText(ws, r, 6); // Col G: Patient Name & Relation
+    const claimedCell = readWorksheetCellAmount(ws, r, 7, false); // Col H: Amount Claimed
+    const passedCell = readWorksheetCellAmount(ws, r, 12, true); // Col M: Amount Passed (strictly Column M)
+    const rawAccount = readWorksheetCellText(ws, r, 13); // Col N: Account No.
 
-    const claimRef = claimRefCol >= 0 ? readWorksheetCellText(ws, r, claimRefCol) : '';
+    const rawClaimRef = claimRefCol >= 0 ? readWorksheetCellText(ws, r, claimRefCol) : '';
+    const claimRef = /^(-|--|nil|na|n\/a|none)$/i.test(rawClaimRef) ? '' : rawClaimRef;
     const explicitStatusRaw = statusCol >= 0 ? readWorksheetCellText(ws, r, statusCol) : '';
     const remarks = remarksCol >= 0 ? readWorksheetCellText(ws, r, remarksCol) : '';
     const hospitalName = hospitalCol >= 0 ? readWorksheetCellText(ws, r, hospitalCol) : '';
 
-    // Skip blank trailing or spacer rows silently
+    // Skip blank trailing or spacer rows silently (without shifting columns)
     if (
+      !rawSubBillNo &&
       !rawCisf &&
       !rawRank &&
       !rawName &&
+      !rawPatientRelation &&
       claimedCell.empty &&
       passedCell.empty &&
       !rawAccount
@@ -602,17 +783,19 @@ export function parseMedicalClaimsExcel(
     // Skip footer total/summary rows cleanly
     if (
       /^(total|grand\s*total|sub\s*total|summary)$/i.test(rawCisf) ||
+      /^(total|grand\s*total|sub\s*total|summary)$/i.test(rawSubBillNo) ||
+      /^(total|grand\s*total|sub\s*total|summary)$/i.test(rawName) ||
       (!rawCisf && !rawName && !rawAccount && (!claimedCell.empty || !passedCell.empty))
     ) {
       continue;
     }
 
-    // Skip secondary column-number banner row right below header (e.g., "1 | 2 | 3 ...")
+    // Skip repeated page header rows or secondary column-number banner rows (e.g., "1 | 2 | 3 | 4 ...")
+    const cisfHdrCheck = rawCisf.toLowerCase();
+    const nameHdrCheck = rawName.toLowerCase();
     if (
-      headerRowIdx >= 0 &&
-      r === headerRowIdx + 1 &&
-      /^(1|a|col\.?\s*a)$/i.test(rawCisf) &&
-      /^(2|b|col\.?\s*b)$/i.test(rawRank)
+      (cisfHdrCheck.includes('cisf') && nameHdrCheck.includes('name')) ||
+      (/^\(?(2|b|col\.?\s*b)\)?$/i.test(rawSubBillNo) && /^\(?(3|c|col\.?\s*c)\)?$/i.test(rawCisf))
     ) {
       continue;
     }
@@ -621,22 +804,40 @@ export function parseMedicalClaimsExcel(
 
     const cisfNorm = normalizeCisfNo(rawCisf);
     const accountNorm = normalizeAccountNo(rawAccount);
-    const reasons: string[] = [];
+    const blockingReasons: string[] = [];
+    const softReasons: string[] = [];
+    let rowCategory: ClaimRejectionCategory = 'missing_or_invalid';
 
-    if (!cisfNorm || cisfNorm.length < 3 || !/[0-9A-Z]/i.test(cisfNorm)) {
-      reasons.push('Missing or invalid CISF No. (Column A)');
+    const hasAnyCisfAlnum = Boolean(cisfNorm && /[0-9A-Z]/i.test(cisfNorm));
+    const hasAnyAccountAlnum = Boolean(accountNorm && /[0-9A-Z]/i.test(accountNorm));
+
+    if (!hasAnyCisfAlnum) {
+      blockingReasons.push('Missing required CISF No. (Column C)');
+    } else if (cisfNorm.length < 3) {
+      softReasons.push('Short CISF No. (Column C) — fewer than 3 characters');
     }
-    if (!rawName || rawName.length < 2) {
-      reasons.push('Missing Personnel Name (Column C)');
+
+    if (!rawName) {
+      blockingReasons.push('Missing required Personnel Name (Column E)');
+    } else if (rawName.length < 2) {
+      softReasons.push('Short Personnel Name (Column E) — fewer than 2 characters');
     }
-    if (!accountNorm || accountNorm.length < 4 || !/[0-9A-Z]/i.test(accountNorm)) {
-      reasons.push('Missing or invalid Account No. (Column L)');
+
+    if (!hasAnyAccountAlnum) {
+      blockingReasons.push('Missing required Account No. (Column N)');
+    } else if (accountNorm.length < 4) {
+      softReasons.push('Short Account No. (Column N) — fewer than 4 characters');
     }
+
     if (!claimedCell.ok || Number.isNaN(claimedCell.value) || claimedCell.value < 0) {
-      reasons.push('Invalid Amount Claimed (Column H)');
+      blockingReasons.push(
+        claimedCell.empty
+          ? 'Missing Amount Claimed (Column H)'
+          : `Invalid Amount Claimed "${claimedCell.rawDisplay}" (Column H)`
+      );
     }
     if (!passedCell.ok || Number.isNaN(passedCell.value) || passedCell.value < 0) {
-      reasons.push('Invalid Amount Passed (Column K)');
+      blockingReasons.push(`Invalid Amount Passed "${passedCell.rawDisplay}" (Column M)`);
     }
     if (
       claimedCell.ok &&
@@ -645,27 +846,119 @@ export function parseMedicalClaimsExcel(
       !Number.isNaN(passedCell.value) &&
       passedCell.value > claimedCell.value
     ) {
-      reasons.push('Amount Passed (Column K) cannot exceed Amount Claimed (Column H)');
+      blockingReasons.push('Amount Passed (Column M) cannot exceed Amount Claimed (Column H)');
+      rowCategory = 'amount_mismatch';
     }
 
-    if (reasons.length > 0) {
-      rejectedRows.push({
+    const cleanSubBillNo = rawSubBillNo.trim();
+    const cleanPatientRelation = rawPatientRelation.trim();
+    const cleanClaimRef = claimRef.trim();
+    const cleanRank = rawRank.trim() || '-';
+    const cleanName = rawName.trim();
+    const explicitStatus = normalizeExplicitStatus(explicitStatusRaw);
+
+    if (blockingReasons.length > 0 || softReasons.length > 0) {
+      const allReasons = [...blockingReasons, ...softReasons];
+      let canSafelyImport = blockingReasons.length === 0;
+      let resolvedCategory: ClaimRejectionCategory = rowCategory;
+      let candidateRow: ParsedClaimRow | null = null;
+
+      if (canSafelyImport) {
+        const accountHash = hashAccountNo(cisfNorm, accountNorm, explicitServiceRoleKey);
+        const baseSignature = buildCanonicalClaimBaseSignature({
+          cisfNoNorm: cisfNorm,
+          accountHash,
+          subBillNo: cleanSubBillNo,
+          patientRelation: cleanPatientRelation,
+          rank: cleanRank,
+          personnelName: cleanName,
+          amountClaimed: claimedCell.value,
+          claimRef: cleanClaimRef,
+        });
+        let claimKey: string;
+        if (cleanClaimRef) {
+          claimKey = `${baseSignature}:REF`;
+        } else {
+          const nextOcc = (sigOccurrenceMap.get(baseSignature) || 0) + 1;
+          sigOccurrenceMap.set(baseSignature, nextOcc);
+          claimKey = `${baseSignature}:${nextOcc}`;
+        }
+
+        if (seenClaimKeys.has(claimKey)) {
+          canSafelyImport = false;
+          resolvedCategory = 'duplicate';
+          duplicateCount += 1;
+          allReasons.push(
+            cleanClaimRef
+              ? `Duplicate Claim ID "${cleanClaimRef}" for CISF No. ${rawCisf} inside uploaded file`
+              : `Duplicate claim record detected at row ${excelRowNum} inside uploaded file`
+          );
+        } else {
+          seenClaimKeys.add(claimKey);
+          const evalResult = evaluateIndividualBillStatusAndAmounts(
+            claimedCell.value,
+            passedCell.value,
+            explicitStatus,
+            remarks
+          );
+          candidateRow = {
+            claimKey,
+            subBillNo: cleanSubBillNo,
+            cisfNo: rawCisf.trim(),
+            cisfNoNorm: cisfNorm,
+            rank: cleanRank,
+            personnelName: cleanName,
+            patientRelation: cleanPatientRelation,
+            amountClaimed: claimedCell.value,
+            amountPassed: passedCell.value,
+            accountHash,
+            maskedAccount: maskAccountNo(accountNorm),
+            claimRef: cleanClaimRef,
+            claimStatusOverride: explicitStatus,
+            remarks: remarks.trim(),
+            hospitalName: hospitalName.trim(),
+            sourceRow: excelRowNum,
+            derivedStatus: evalResult.claimStatus,
+            pendingStatus: evalResult.pendingStatus,
+          };
+        }
+      }
+
+      if (resolvedCategory !== 'duplicate') {
+        missingOrInvalidCount += 1;
+      }
+
+      const rejectedEntry: RejectedClaimRow = {
         rowNumber: excelRowNum,
+        subBillNo: cleanSubBillNo,
         cisfNo: rawCisf || '-',
+        rank: cleanRank,
         name: rawName || '-',
-        reason: reasons.join('; '),
-      });
+        patientRelation: cleanPatientRelation,
+        amountClaimed: claimedCell.ok ? claimedCell.value : claimedCell.rawDisplay || '',
+        amountPassed: passedCell.ok ? passedCell.value : passedCell.rawDisplay || '',
+        remarks: remarks.trim(),
+        reason: allReasons.join('; '),
+        rejectionCategory: resolvedCategory,
+        canSafelyImport,
+        requiresCorrection: !canSafelyImport && resolvedCategory !== 'duplicate',
+        existingClaimKey: candidateRow?.claimKey,
+      };
+      rejectedRows.push(rejectedEntry);
+
+      if (canSafelyImport && candidateRow) {
+        conditionalRejectedRows.push(candidateRow);
+      }
       continue;
     }
 
     const accountHash = hashAccountNo(cisfNorm, accountNorm, explicitServiceRoleKey);
-    const cleanClaimRef = claimRef.trim();
-    const cleanRank = rawRank.trim() || '-';
-    const cleanName = rawName.trim();
 
     const baseSignature = buildCanonicalClaimBaseSignature({
       cisfNoNorm: cisfNorm,
       accountHash,
+      subBillNo: cleanSubBillNo,
+      patientRelation: cleanPatientRelation,
       rank: cleanRank,
       personnelName: cleanName,
       amountClaimed: claimedCell.value,
@@ -674,7 +967,7 @@ export function parseMedicalClaimsExcel(
 
     let claimKey: string;
     if (cleanClaimRef) {
-      claimKey = baseSignature;
+      claimKey = `${baseSignature}:REF`;
     } else {
       const nextOcc = (sigOccurrenceMap.get(baseSignature) || 0) + 1;
       sigOccurrenceMap.set(baseSignature, nextOcc);
@@ -685,11 +978,21 @@ export function parseMedicalClaimsExcel(
       duplicateCount += 1;
       rejectedRows.push({
         rowNumber: excelRowNum,
+        subBillNo: cleanSubBillNo,
         cisfNo: rawCisf,
+        rank: cleanRank,
         name: rawName,
+        patientRelation: cleanPatientRelation,
+        amountClaimed: claimedCell.value,
+        amountPassed: passedCell.value,
+        remarks: remarks.trim(),
         reason: cleanClaimRef
-          ? `Duplicate Claim ID "${cleanClaimRef}" for CISF No. ${rawCisf}`
-          : `Duplicate claim record detected at row ${excelRowNum}`,
+          ? `Duplicate Claim ID "${cleanClaimRef}" for CISF No. ${rawCisf} inside uploaded file`
+          : `Duplicate claim record detected at row ${excelRowNum} inside uploaded file`,
+        rejectionCategory: 'duplicate',
+        canSafelyImport: false,
+        requiresCorrection: false,
+        existingClaimKey: claimKey,
       });
       continue;
     }
@@ -699,8 +1002,7 @@ export function parseMedicalClaimsExcel(
     seenAccts.add(accountHash);
     cisfAccountConsistencyMap.set(cisfNorm, seenAccts);
 
-    const explicitStatus = normalizeExplicitStatus(explicitStatusRaw);
-    const derivedStatus = computeClaimStatus(
+    const evalResult = evaluateIndividualBillStatusAndAmounts(
       claimedCell.value,
       passedCell.value,
       explicitStatus,
@@ -709,10 +1011,12 @@ export function parseMedicalClaimsExcel(
 
     validRows.push({
       claimKey,
+      subBillNo: cleanSubBillNo,
       cisfNo: rawCisf.trim(),
       cisfNoNorm: cisfNorm,
-      rank: rawRank.trim() || '-',
-      personnelName: rawName.trim(),
+      rank: cleanRank,
+      personnelName: cleanName,
+      patientRelation: cleanPatientRelation,
       amountClaimed: claimedCell.value,
       amountPassed: passedCell.value,
       accountHash,
@@ -722,8 +1026,15 @@ export function parseMedicalClaimsExcel(
       remarks: remarks.trim(),
       hospitalName: hospitalName.trim(),
       sourceRow: excelRowNum,
-      derivedStatus,
+      derivedStatus: evalResult.claimStatus,
+      pendingStatus: evalResult.pendingStatus,
     });
+  }
+
+  if (headerRowIdx >= 0 && remarksCol === -1) {
+    warnings.push(
+      'No Remarks column header was detected in the Excel sheet; bills without a passed indication will default to Pending.'
+    );
   }
 
   for (const [cisfNorm, hashes] of cisfAccountConsistencyMap.entries()) {
@@ -737,31 +1048,48 @@ export function parseMedicalClaimsExcel(
   return {
     totalDataRows,
     validRows,
+    conditionalRejectedRows,
     rejectedRows,
     duplicateCount,
+    missingOrInvalidCount,
+    conflictCount,
     warnings,
   };
 }
 
-function formatClaimForClient(row: Record<string, unknown>, srNo: number) {
-  const claimed = roundCurrency(Number(row.amount_claimed) || 0);
-  const passed = roundCurrency(Number(row.amount_passed) || 0);
+export function formatClaimForClient(row: Record<string, unknown>, srNo: number) {
+  const claimed = roundCurrency(Math.max(0, Number(row.amount_claimed) || 0));
+  const passed = roundCurrency(Math.max(0, Number(row.amount_passed) || 0));
   const pending = roundCurrency(Math.max(0, claimed - passed));
   const explicitOverride = String(row.claim_status_override || '').trim();
   const remarks = String(row.remarks || '').trim();
-  const status = computeClaimStatus(claimed, passed, explicitOverride, remarks);
+  const evalResult = evaluateIndividualBillStatusAndAmounts(
+    claimed,
+    passed,
+    explicitOverride,
+    remarks
+  );
+
+  const subBillNo = String(row.sub_bill_no || row.claim_ref || '').trim();
+  const patientRelation = String(row.patient_relation || '').trim();
 
   return {
     id: String(row.id || ''),
     srNo,
+    subBillNo,
     cisfNo: String(row.cisf_no || ''),
     rank: String(row.rank || '-'),
     personnelName: String(row.personnel_name || ''),
+    patientRelation,
     amountClaimed: claimed,
     amountPassed: passed,
     amountPending: pending,
-    claimStatus: status,
-    claimRef: String(row.claim_ref || ''),
+    claimStatus: evalResult.claimStatus,
+    pendingStatus: evalResult.pendingStatus,
+    pendingOrNotPassedAmount: evalResult.pendingOrNotPassedAmount,
+    amountClassification: evalResult.amountClassification,
+    includeInPendingSection: evalResult.includeInPendingSection,
+    claimRef: String(row.claim_ref || subBillNo || ''),
     remarks,
     hospitalName: String(row.hospital_name || ''),
     sourceRow: Number(row.source_row) || srNo,
@@ -769,17 +1097,32 @@ function formatClaimForClient(row: Record<string, unknown>, srNo: number) {
   };
 }
 
-function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
+export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
   const claims = rows.map((row, idx) => formatClaimForClient(row, idx + 1));
   let totalClaimed = 0;
   let totalPassed = 0;
-  let totalPending = 0;
+  let pendingSectionCount = 0;
+  let pendingOnlyCount = 0;
+  let notPassedOnlyCount = 0;
+  let pendingOnlyAmount = 0;
+  let notPassedOnlyAmount = 0;
 
   for (const c of claims) {
     totalClaimed = roundCurrency(totalClaimed + c.amountClaimed);
     totalPassed = roundCurrency(totalPassed + c.amountPassed);
-    totalPending = roundCurrency(totalPending + c.amountPending);
+    if (c.includeInPendingSection) {
+      pendingSectionCount += 1;
+      if (c.pendingStatus === 'Not-Passed') {
+        notPassedOnlyCount += 1;
+        notPassedOnlyAmount = roundCurrency(notPassedOnlyAmount + c.pendingOrNotPassedAmount);
+      } else {
+        pendingOnlyCount += 1;
+        pendingOnlyAmount = roundCurrency(pendingOnlyAmount + c.pendingOrNotPassedAmount);
+      }
+    }
   }
+
+  const totalPending = roundCurrency(Math.max(0, totalClaimed - totalPassed));
 
   const first = claims[0];
   return {
@@ -795,6 +1138,11 @@ function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
       totalClaimed,
       totalPassed,
       totalPending,
+      pendingSectionCount,
+      pendingOnlyCount,
+      notPassedOnlyCount,
+      pendingOnlyAmount,
+      notPassedOnlyAmount,
     },
     claims,
   };
@@ -869,7 +1217,9 @@ function isMissingClaimColumnOrTableError(
     code === '42703' ||
     code === 'PGRST204' ||
     msg.includes('owner_scope') ||
-    msg.includes('uploaded_by_user_id')
+    msg.includes('uploaded_by_user_id') ||
+    msg.includes('sub_bill_no') ||
+    msg.includes('patient_relation')
   );
 }
 
@@ -883,6 +1233,8 @@ function normalizeIdentityPart(raw: unknown): string {
 function buildCanonicalClaimBaseSignature(input: {
   cisfNoNorm: string;
   accountHash: string;
+  subBillNo?: string;
+  patientRelation?: string;
   rank: string;
   personnelName: string;
   amountClaimed: number;
@@ -890,17 +1242,17 @@ function buildCanonicalClaimBaseSignature(input: {
 }): string {
   const cisfNorm = normalizeCisfNo(input.cisfNoNorm);
   const acctHash = String(input.accountHash || '').trim().toLowerCase();
-  const refNorm = normalizeIdentityPart(input.claimRef).replace(/\s+/g, '');
-  if (refNorm) {
-    return `REF:${cisfNorm}:${acctHash.slice(0, 12)}:${refNorm}`;
-  }
-
+  const refNorm = normalizeIdentityPart(input.claimRef || '').replace(/\s+/g, '');
+  const subBillNorm = normalizeIdentityPart(input.subBillNo || '').replace(/\s+/g, '');
+  const patientRelNorm = normalizeIdentityPart(input.patientRelation || '');
   const rankNorm = normalizeIdentityPart(input.rank || '-');
   const nameNorm = normalizeIdentityPart(input.personnelName);
   const claimedPaise = Math.round(roundCurrency(input.amountClaimed) * 100);
   const sigHex = crypto
     .createHash('sha256')
-    .update(`${cisfNorm}|${acctHash}|${rankNorm}|${nameNorm}|${claimedPaise}`)
+    .update(
+      `${cisfNorm}|${acctHash}|${subBillNorm}|${rankNorm}|${nameNorm}|${patientRelNorm}|${claimedPaise}|${refNorm}`
+    )
     .digest('hex')
     .slice(0, 24);
   return `CLM:${sigHex}`;
@@ -908,19 +1260,22 @@ function buildCanonicalClaimBaseSignature(input: {
 
 function isCanonicalClaimKey(claimKey: string, baseSignature: string): boolean {
   if (!claimKey) return false;
-  if (baseSignature.startsWith('REF:')) {
-    return claimKey === baseSignature;
-  }
-  return claimKey.startsWith(`${baseSignature}:`) && /^\d+$/.test(claimKey.slice(baseSignature.length + 1));
+  if (claimKey === `${baseSignature}:REF`) return true;
+  return (
+    claimKey.startsWith(`${baseSignature}:`) &&
+    /^\d+$/.test(claimKey.slice(baseSignature.length + 1))
+  );
 }
 
 function haveClaimFieldsChanged(
   existing: Record<string, unknown>,
   incoming: {
+    sub_bill_no?: string;
     cisf_no: string;
     cisf_no_norm: string;
     rank: string;
     personnel_name: string;
+    patient_relation?: string;
     amount_claimed: number;
     amount_passed: number;
     account_hash: string;
@@ -930,10 +1285,18 @@ function haveClaimFieldsChanged(
     hospital_name: string;
   }
 ): boolean {
+  if (String(existing.sub_bill_no || '').trim() !== String(incoming.sub_bill_no || '').trim()) {
+    return true;
+  }
   if (String(existing.cisf_no || '').trim() !== incoming.cisf_no.trim()) return true;
   if (normalizeCisfNo(String(existing.cisf_no_norm || '')) !== incoming.cisf_no_norm) return true;
   if (String(existing.rank || '-').trim() !== (incoming.rank.trim() || '-')) return true;
   if (String(existing.personnel_name || '').trim() !== incoming.personnel_name.trim()) return true;
+  if (
+    String(existing.patient_relation || '').trim() !== String(incoming.patient_relation || '').trim()
+  ) {
+    return true;
+  }
   if (roundCurrency(Number(existing.amount_claimed) || 0) !== roundCurrency(incoming.amount_claimed)) {
     return true;
   }
@@ -1059,6 +1422,8 @@ function assignCanonicalKeysToLegacyGroup<T extends Record<string, unknown>>(
     const baseSig = buildCanonicalClaimBaseSignature({
       cisfNoNorm: cisfNorm,
       accountHash: String(row.account_hash || ''),
+      subBillNo: String(row.sub_bill_no || ''),
+      patientRelation: String(row.patient_relation || ''),
       rank: String(row.rank || '-'),
       personnelName: String(row.personnel_name || ''),
       amountClaimed: Number(row.amount_claimed) || 0,
@@ -1070,8 +1435,8 @@ function assignCanonicalKeysToLegacyGroup<T extends Record<string, unknown>>(
       return { row, canonicalKey: existingKey };
     }
 
-    if (baseSig.startsWith('REF:')) {
-      return { row, canonicalKey: baseSig };
+    if (String(row.claim_ref || '').trim()) {
+      return { row, canonicalKey: `${baseSig}:REF` };
     }
 
     const bGroup = batchKeyFn(row);
@@ -1487,10 +1852,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         let action: 'Insert' | 'Update' | 'Duplicate (Skip)' = 'Insert';
         if (existingRow) {
           const changed = haveClaimFieldsChanged(existingRow, {
+            sub_bill_no: row.subBillNo,
             cisf_no: row.cisfNo,
             cisf_no_norm: row.cisfNoNorm,
             rank: row.rank,
             personnel_name: row.personnelName,
+            patient_relation: row.patientRelation,
             amount_claimed: row.amountClaimed,
             amount_passed: row.amountPassed,
             account_hash: row.accountHash,
@@ -1507,9 +1874,20 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             willSkipDuplicateCount += 1;
             duplicateRejectedPreview.push({
               rowNumber: row.sourceRow,
+              subBillNo: row.subBillNo,
               cisfNo: row.cisfNo,
+              rank: row.rank,
               name: row.personnelName,
-              reason: 'Duplicate record — already exists in shared Claim Register (will be skipped)',
+              patientRelation: row.patientRelation,
+              amountClaimed: row.amountClaimed,
+              amountPassed: row.amountPassed,
+              remarks: row.remarks,
+              reason:
+                'Duplicate record — already exists unchanged in shared Claim Register (will be skipped)',
+              rejectionCategory: 'duplicate',
+              canSafelyImport: false,
+              requiresCorrection: false,
+              existingClaimKey: row.claimKey,
             });
           }
         } else {
@@ -1518,14 +1896,18 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
         return {
           sourceRow: row.sourceRow,
+          subBillNo: row.subBillNo,
           cisfNo: row.cisfNo,
           rank: row.rank,
           name: row.personnelName,
+          patientRelation: row.patientRelation,
           amountClaimed: row.amountClaimed,
           amountPassed: row.amountPassed,
           amountPending: roundCurrency(Math.max(0, row.amountClaimed - row.amountPassed)),
           claimStatus: row.derivedStatus,
+          pendingStatus: row.pendingStatus,
           claimRef: row.claimRef,
+          remarks: row.remarks,
           maskedAccount: row.maskedAccount,
           action,
         };
@@ -1548,6 +1930,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       const combinedRejected = [...parsed.rejectedRows, ...duplicateRejectedPreview].sort(
         (a, b) => a.rowNumber - b.rowNumber
       );
+      const safelyImportableRejectedCount = parsed.conditionalRejectedRows.length;
 
       res.json({
         ok: true,
@@ -1557,14 +1940,18 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         validCount: scopedRows.length,
         rejectedCount: parsed.rejectedRows.length + willSkipDuplicateCount,
         duplicateCount: parsed.duplicateCount + willSkipDuplicateCount,
+        missingOrInvalidCount: parsed.missingOrInvalidCount,
+        conflictCount: parsed.conflictCount,
+        safelyImportableRejectedCount,
         willInsertCount,
         willUpdateCount,
         willSkipDuplicateCount,
         willRemoveCount,
         warnings,
         previewTruncated: scopedRows.length > 150,
+        rejectedTruncated: combinedRejected.length > 5000,
         previewRows: previewRows.slice(0, 150),
-        rejectedRows: combinedRejected.slice(0, 200),
+        rejectedRows: combinedRejected.slice(0, 5000),
       });
     } catch (err) {
       res.status(400).json({
@@ -1589,11 +1976,59 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     try {
-      const { fileName, fileBase64, mode } = req.body as {
+      const {
+        fileName,
+        fileBase64,
+        mode,
+        rejectedDecision,
+        approvedRejectedRows,
+        confirmRejectedImport,
+      } = req.body as {
         fileName?: string;
         fileBase64?: string;
         mode?: ClaimImportMode;
+        rejectedDecision?: ClaimRejectedDecision;
+        approvedRejectedRows?: number[] | 'all';
+        confirmRejectedImport?: boolean;
       };
+
+      const decision: ClaimRejectedDecision =
+        rejectedDecision === 'cancel'
+          ? 'cancel'
+          : rejectedDecision === 'include_rejected'
+            ? 'include_rejected'
+            : 'valid_only';
+
+      if (decision === 'cancel') {
+        res.json({
+          ok: true,
+          cancelled: true,
+          fileName: String(fileName || '').trim(),
+          mode: mode === 'replace' ? 'replace' : 'update',
+          totalRows: 0,
+          importedCount: 0,
+          updatedCount: 0,
+          rejectedCount: 0,
+          duplicateCount: 0,
+          rejectedNotImportedCount: 0,
+          requiresCorrectionCount: 0,
+          remainingUnprocessedCount: 0,
+          rejectedAttemptedCount: 0,
+          rejectedImportedCount: 0,
+          storageSaved: false,
+          rejectedRows: [],
+        });
+        return;
+      }
+
+      if (decision === 'include_rejected') {
+        if (!confirmRejectedImport) {
+          res.status(400).json({
+            error: 'Explicit confirmation is required before importing rejected records.',
+          });
+          return;
+        }
+      }
 
       const cleanName = String(fileName || '').trim();
       const importMode: ClaimImportMode = mode === 'replace' ? 'replace' : 'update';
@@ -1623,13 +2058,55 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         });
         return;
       }
-      if (parsed.validRows.length === 0) {
+
+      // Evaluate Admin-approved rejected records safely against schema, duplicate, and integrity rules
+      const approvedRowFilterSet =
+        decision === 'include_rejected' && Array.isArray(approvedRejectedRows)
+          ? new Set(approvedRejectedRows.map((n) => Number(n)).filter((n) => Number.isFinite(n)))
+          : null;
+
+      const conditionalByRowNum = new Map<number, ParsedClaimRow>();
+      for (const cr of parsed.conditionalRejectedRows) {
+        conditionalByRowNum.set(cr.sourceRow, cr);
+      }
+
+      const approvedSafeRows: ParsedClaimRow[] = [];
+      const approvedSafeRowNums = new Set<number>();
+      let rejectedAttemptedCount = 0;
+
+      if (decision === 'include_rejected') {
+        for (const rej of parsed.rejectedRows) {
+          const selected =
+            approvedRejectedRows === 'all' ||
+            approvedRejectedRows === undefined ||
+            (approvedRowFilterSet !== null && approvedRowFilterSet.has(rej.rowNumber));
+          if (!selected) continue;
+
+          rejectedAttemptedCount += 1;
+          const candidate = conditionalByRowNum.get(rej.rowNumber);
+          if (candidate && rej.canSafelyImport) {
+            approvedSafeRows.push(candidate);
+            approvedSafeRowNums.add(rej.rowNumber);
+          }
+        }
+      }
+
+      const combinedRowsToProcess = [...parsed.validRows, ...approvedSafeRows];
+
+      if (combinedRowsToProcess.length === 0) {
         res.status(400).json({
           error:
             parsed.rejectedRows.length > 0
-              ? 'All rows failed validation. Existing claim records remain unchanged.'
+              ? 'No valid or safely importable claim records found. Existing claim records remain unchanged.'
               : 'No valid claim records found in the uploaded Excel file.',
-          rejectedRows: parsed.rejectedRows.slice(0, 100),
+          totalRows: parsed.totalDataRows,
+          rejectedCount: parsed.rejectedRows.length,
+          rejectedNotImportedCount: parsed.rejectedRows.length,
+          requiresCorrectionCount: parsed.rejectedRows.filter((r) => r.requiresCorrection).length,
+          remainingUnprocessedCount: parsed.rejectedRows.length,
+          rejectedAttemptedCount,
+          rejectedImportedCount: 0,
+          rejectedRows: parsed.rejectedRows.slice(0, 5000),
         });
         return;
       }
@@ -1657,12 +2134,14 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         storagePath = null;
       }
 
-      const allNormalizedRows = parsed.validRows.map((r) => ({
+      const mapParsedToDbRow = (r: ParsedClaimRow) => ({
         claim_key: scopeClaimKeyForOwner(r.claimKey, scope),
+        sub_bill_no: r.subBillNo,
         cisf_no: r.cisfNo,
         cisf_no_norm: r.cisfNoNorm,
         rank: r.rank,
         personnel_name: r.personnelName,
+        patient_relation: r.patientRelation,
         amount_claimed: r.amountClaimed,
         amount_passed: r.amountPassed,
         account_hash: r.accountHash,
@@ -1671,7 +2150,31 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         remarks: r.remarks,
         hospital_name: r.hospitalName,
         source_row: r.sourceRow,
-      }));
+      });
+
+      const allNormalizedRows = combinedRowsToProcess.map(mapParsedToDbRow);
+
+      // Carry forward unimported rejected rows with clear updated reasons if attempted in Stage 2
+      const remainingParserRejected: RejectedClaimRow[] = parsed.rejectedRows
+        .filter((rej) => !approvedSafeRowNums.has(rej.rowNumber))
+        .map((rej) => {
+          if (decision !== 'include_rejected') return rej;
+          const wasSelected =
+            approvedRejectedRows === 'all' ||
+            approvedRejectedRows === undefined ||
+            (approvedRowFilterSet !== null && approvedRowFilterSet.has(rej.rowNumber));
+          if (!wasSelected) return rej;
+          if (rej.rejectionCategory === 'duplicate') {
+            return {
+              ...rej,
+              reason: `${rej.reason} — Duplicate claims cannot be inserted twice; use Update mode with modified fields or Replace All Records mode.`,
+            };
+          }
+          return {
+            ...rej,
+            reason: `${rej.reason} — Cannot be safely imported without breaking schema/integrity rules; please correct this field in the source Excel file.`,
+          };
+        });
 
       // Serialize concurrent imports with async mutex + DB-level transaction lock
       const importResult = await withClaimWriteLock(async () => {
@@ -1681,26 +2184,44 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         const rowsToInsert: typeof allNormalizedRows = [];
         const rowsToUpdate: typeof allNormalizedRows = [];
         const skippedDuplicates: RejectedClaimRow[] = [];
+        const dbConstraintConflicts: RejectedClaimRow[] = [];
+        let rejectedImportedCount = 0;
 
         for (const r of allNormalizedRows) {
           const prev = existingStore.byKey.get(r.claim_key);
+          const isRescuedRow = approvedSafeRowNums.has(r.source_row);
           if (!prev) {
             rowsToInsert.push(r);
+            if (isRescuedRow) rejectedImportedCount += 1;
           } else if (haveClaimFieldsChanged(prev, r)) {
             rowsToUpdate.push(r);
+            if (isRescuedRow) rejectedImportedCount += 1;
           } else {
             skippedDuplicates.push({
               rowNumber: r.source_row,
+              subBillNo: r.sub_bill_no,
               cisfNo: r.cisf_no,
+              rank: r.rank,
               name: r.personnel_name,
-              reason: 'Duplicate record — already exists in shared Claim Register (skipped)',
+              patientRelation: r.patient_relation,
+              amountClaimed: r.amount_claimed,
+              amountPassed: r.amount_passed,
+              remarks: r.remarks,
+              reason:
+                decision === 'include_rejected'
+                  ? 'Duplicate record — already exists unchanged in shared Claim Register (use Update with modified fields or Replace All Records mode)'
+                  : 'Duplicate record — already exists unchanged in shared Claim Register (skipped)',
+              rejectionCategory: 'duplicate',
+              canSafelyImport: false,
+              requiresCorrection: false,
+              existingClaimKey: r.claim_key,
             });
           }
         }
 
-        const totalRejectedCount = parsed.rejectedRows.length + skippedDuplicates.length;
+        const totalRejectedCount = remainingParserRejected.length + skippedDuplicates.length;
         const totalDuplicateCount = parsed.duplicateCount + skippedDuplicates.length;
-        const combinedRejectedRows = [...parsed.rejectedRows, ...skippedDuplicates].sort(
+        let combinedRejectedRows = [...remainingParserRejected, ...skippedDuplicates].sort(
           (a, b) => a.rowNumber - b.rowNumber
         );
         const errorSummarySlice = combinedRejectedRows.slice(0, 50);
@@ -1710,16 +2231,14 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         let finalRejectedCount = totalRejectedCount;
         let finalDuplicateCount = totalDuplicateCount;
 
-        // In update mode, only send new/changed rows to RPC so unchanged duplicates are never touched.
-        // In replace mode, send all normalized rows so Postgres deletes stale records outside the uploaded set
-        // and performs SQL-level diffing & skipping inside pg_advisory_xact_lock.
-        const rpcInputRows = importMode === 'replace' ? allNormalizedRows : [...rowsToInsert, ...rowsToUpdate];
+        const rpcInputRows =
+          importMode === 'replace' ? allNormalizedRows : [...rowsToInsert, ...rowsToUpdate];
         const rpcBaseRejected =
-          importMode === 'replace' ? parsed.rejectedRows.length : totalRejectedCount;
+          importMode === 'replace' ? remainingParserRejected.length : totalRejectedCount;
         const rpcBaseDuplicate =
           importMode === 'replace' ? parsed.duplicateCount : totalDuplicateCount;
         const rpcBaseErrorSummary =
-          importMode === 'replace' ? parsed.rejectedRows.slice(0, 50) : errorSummarySlice;
+          importMode === 'replace' ? remainingParserRejected.slice(0, 50) : errorSummarySlice;
 
         let { data: rpcData, error: rpcErr } = await admin.rpc('import_medical_claims_batch', {
           p_batch_id: batchId,
@@ -1768,7 +2287,6 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             finalRejectedCount = Number(resObj.rejected_count) ?? totalRejectedCount;
             finalDuplicateCount = Number(resObj.duplicate_count) ?? totalDuplicateCount;
           } else {
-            // Legacy RPC ran without diff_version=2: fix up history counts so duplicates are never reported as inserted/updated
             importedCount = rowsToInsert.length;
             updatedCount = rowsToUpdate.length;
             finalRejectedCount = totalRejectedCount;
@@ -1787,7 +2305,6 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           }
         } else if (isRpcMissingError(rpcErr) || isMissingClaimColumnOrTableError(rpcErr)) {
           if (existingStore.mode === 'fallback') {
-            // Seamless shared fallback store inside user_work table (deduplicated & lock-serialized)
             const nowIso = new Date().toISOString();
             const bucketMap = new Map<string, Array<Record<string, unknown>>>();
             for (const b of existingStore.fallbackBuckets) {
@@ -1795,7 +2312,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                 String(b.content?.cisfNoNorm || b.id.split('::cisf::').pop() || '')
               );
               const existingArr = bucketMap.get(norm) || [];
-              bucketMap.set(norm, [...existingArr, ...(Array.isArray(b.content?.claims) ? b.content.claims : [])]);
+              bucketMap.set(
+                norm,
+                [...existingArr, ...(Array.isArray(b.content?.claims) ? b.content.claims : [])]
+              );
             }
 
             if (importMode === 'replace') {
@@ -1933,12 +2453,81 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             );
           } else {
             // Staged rollback-safe fallback directly against medical_claims table
+            // With row-level isolation so one database constraint failure does NOT abort valid rows
             const deltaRows = [...rowsToInsert, ...rowsToUpdate].map((r) => ({
               ...r,
               batch_id: batchId,
               uploaded_by_user_id: scope.uploadedByUserId,
               owner_scope: scope.ownerScope,
             }));
+            const insertKeySet = new Set(rowsToInsert.map((r) => r.claim_key));
+            const upsertChunkSafe = async (chunk: typeof deltaRows) => {
+              let { error: upErr } = await admin
+                .from('medical_claims')
+                .upsert(chunk, { onConflict: 'claim_key' });
+              if (upErr && isMissingClaimColumnOrTableError(upErr)) {
+                const legacyChunk = chunk.map(
+                  ({
+                    uploaded_by_user_id: _u,
+                    owner_scope: _o,
+                    sub_bill_no: _sb,
+                    patient_relation: _pr,
+                    ...rest
+                  }) => rest
+                );
+                const retryUp = await admin
+                  .from('medical_claims')
+                  .upsert(legacyChunk, { onConflict: 'claim_key' });
+                upErr = retryUp.error;
+              }
+              if (!upErr) return;
+
+              // Chunk failed: isolate offending rows one by one so valid rows still succeed
+              for (const single of chunk) {
+                let { error: rowErr } = await admin
+                  .from('medical_claims')
+                  .upsert([single], { onConflict: 'claim_key' });
+                if (rowErr && isMissingClaimColumnOrTableError(rowErr)) {
+                  const {
+                    uploaded_by_user_id: _u,
+                    owner_scope: _o,
+                    sub_bill_no: _sb,
+                    patient_relation: _pr,
+                    ...legacySingle
+                  } = single;
+                  const retryRow = await admin
+                    .from('medical_claims')
+                    .upsert([legacySingle], { onConflict: 'claim_key' });
+                  rowErr = retryRow.error;
+                }
+                if (rowErr) {
+                  if (insertKeySet.has(single.claim_key)) {
+                    importedCount = Math.max(0, importedCount - 1);
+                  } else {
+                    updatedCount = Math.max(0, updatedCount - 1);
+                  }
+                  if (approvedSafeRowNums.has(single.source_row)) {
+                    rejectedImportedCount = Math.max(0, rejectedImportedCount - 1);
+                  }
+                  dbConstraintConflicts.push({
+                    rowNumber: single.source_row,
+                    subBillNo: single.sub_bill_no,
+                    cisfNo: single.cisf_no,
+                    rank: single.rank,
+                    name: single.personnel_name,
+                    patientRelation: single.patient_relation,
+                    amountClaimed: single.amount_claimed,
+                    amountPassed: single.amount_passed,
+                    remarks: single.remarks,
+                    reason: `Database constraint conflict: ${rowErr.message || 'Constraint violation'}`,
+                    rejectionCategory: 'conflict',
+                    canSafelyImport: false,
+                    requiresCorrection: true,
+                    existingClaimKey: single.claim_key,
+                  });
+                }
+              }
+            };
 
             if (importMode === 'replace') {
               const incomingKeySet = new Set(allNormalizedRows.map((r) => r.claim_key));
@@ -1951,20 +2540,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
               try {
                 for (let i = 0; i < deltaRows.length; i += 250) {
-                  const chunk = deltaRows.slice(i, i + 250);
-                  let { error: upErr } = await admin
-                    .from('medical_claims')
-                    .upsert(chunk, { onConflict: 'claim_key' });
-                  if (upErr && isMissingClaimColumnOrTableError(upErr)) {
-                    const legacyChunk = chunk.map(
-                      ({ uploaded_by_user_id: _u, owner_scope: _o, ...rest }) => rest
-                    );
-                    const retryUp = await admin
-                      .from('medical_claims')
-                      .upsert(legacyChunk, { onConflict: 'claim_key' });
-                    upErr = retryUp.error;
-                  }
-                  if (upErr) throw upErr;
+                  await upsertChunkSafe(deltaRows.slice(i, i + 250));
                 }
 
                 for (let i = 0; i < staleIdsToDelete.length; i += 250) {
@@ -1986,23 +2562,18 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               }
             } else {
               for (let i = 0; i < deltaRows.length; i += 250) {
-                const chunk = deltaRows.slice(i, i + 250);
-                let { error: upErr } = await admin
-                  .from('medical_claims')
-                  .upsert(chunk, { onConflict: 'claim_key' });
-                if (upErr && isMissingClaimColumnOrTableError(upErr)) {
-                  const legacyChunk = chunk.map(
-                    ({ uploaded_by_user_id: _u, owner_scope: _o, ...rest }) => rest
-                  );
-                  const retryUp = await admin
-                    .from('medical_claims')
-                    .upsert(legacyChunk, { onConflict: 'claim_key' });
-                  upErr = retryUp.error;
-                }
-                if (upErr) throw upErr;
+                await upsertChunkSafe(deltaRows.slice(i, i + 250));
               }
             }
 
+            if (dbConstraintConflicts.length > 0) {
+              combinedRejectedRows = [...combinedRejectedRows, ...dbConstraintConflicts].sort(
+                (a, b) => a.rowNumber - b.rowNumber
+              );
+              finalRejectedCount = remainingParserRejected.length + skippedDuplicates.length + dbConstraintConflicts.length;
+            }
+
+            const finalHistErrorSlice = combinedRejectedRows.slice(0, 50);
             const histInsertPayload = {
               id: batchId,
               file_name: cleanName,
@@ -2015,7 +2586,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               duplicate_count: finalDuplicateCount,
               imported_by: scope.username,
               status: finalRejectedCount > 0 ? 'Partial' : 'Success',
-              error_summary: errorSummarySlice,
+              error_summary: finalHistErrorSlice,
               uploaded_by_user_id: scope.uploadedByUserId,
               owner_scope: scope.ownerScope,
             };
@@ -2035,7 +2606,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                 duplicate_count: finalDuplicateCount,
                 imported_by: scope.username,
                 status: finalRejectedCount > 0 ? 'Partial' : 'Success',
-                error_summary: errorSummarySlice,
+                error_summary: finalHistErrorSlice,
               });
             }
           }
@@ -2043,11 +2614,21 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           throw rpcErr;
         }
 
+        const rejectedNotImportedCount = combinedRejectedRows.length;
+        const requiresCorrectionCount = combinedRejectedRows.filter((r) => r.requiresCorrection).length;
+        const remainingUnprocessedCount =
+          remainingParserRejected.length + dbConstraintConflicts.length;
+
         return {
           importedCount,
           updatedCount,
           rejectedCount: finalRejectedCount,
           duplicateCount: finalDuplicateCount,
+          rejectedNotImportedCount,
+          requiresCorrectionCount,
+          remainingUnprocessedCount,
+          rejectedAttemptedCount,
+          rejectedImportedCount,
           combinedRejectedRows,
         };
       });
@@ -2063,7 +2644,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         user_id: scope.uid,
         username: scope.username,
         action: 'CLAIM_EXCEL_IMPORT',
-        details: `[${scope.mode.toUpperCase()}] Imported ${cleanName} (${importMode}): ${importResult.importedCount} inserted, ${importResult.updatedCount} updated, ${importResult.rejectedCount} rejected (${importResult.duplicateCount} duplicates skipped)`,
+        details: `[${scope.mode.toUpperCase()}] Imported ${cleanName} (${importMode}, decision=${decision}): ${importResult.importedCount} inserted, ${importResult.updatedCount} updated, ${importResult.rejectedCount} rejected (${importResult.duplicateCount} duplicates skipped)`,
         device: 'Web Browser',
       });
 
@@ -2077,9 +2658,14 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         updatedCount: importResult.updatedCount,
         rejectedCount: importResult.rejectedCount,
         duplicateCount: importResult.duplicateCount,
+        rejectedNotImportedCount: importResult.rejectedNotImportedCount,
+        requiresCorrectionCount: importResult.requiresCorrectionCount,
+        remainingUnprocessedCount: importResult.remainingUnprocessedCount,
+        rejectedAttemptedCount: importResult.rejectedAttemptedCount,
+        rejectedImportedCount: importResult.rejectedImportedCount,
         storageSaved: Boolean(storagePath),
         warnings,
-        rejectedRows: importResult.combinedRejectedRows.slice(0, 200),
+        rejectedRows: importResult.combinedRejectedRows.slice(0, 5000),
         historyEntry: {
           id: batchId,
           fileName: cleanName,

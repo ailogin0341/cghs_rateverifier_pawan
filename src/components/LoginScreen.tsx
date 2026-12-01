@@ -279,9 +279,14 @@ export function LoginScreen({
                 </div>
               </div>
 
-              {/* Top-Right Force Motto */}
-              <div className="sm:self-start text-xs sm:text-sm font-semibold italic text-white/95 tracking-wide whitespace-nowrap">
-                Always Alert... Always United...
+              {/* Top-Right Developer Name */}
+              <div className="sm:self-start text-center sm:text-right whitespace-nowrap">
+                <div className="text-[10px] font-bold tracking-wider uppercase text-[#FACC15]">
+                  Developed by
+                </div>
+                <div className="text-xs sm:text-sm font-semibold text-white/95 tracking-wide">
+                  ASI/Min Pawan Kr. Choubey
+                </div>
               </div>
             </div>
           </div>

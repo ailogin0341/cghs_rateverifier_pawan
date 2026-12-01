@@ -315,7 +315,7 @@ export function createApp(options: CreateAppOptions = {}) {
         "object-src 'self' blob: data:",
         "base-uri 'self'",
         "form-action 'self'",
-        "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.usercontent.goog",
+        "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.usercontent.goog https://*.run.app",
       ].join('; ')
     );
     next();
@@ -324,7 +324,11 @@ export function createApp(options: CreateAppOptions = {}) {
   // Block direct HTTP access to dotfiles, SQL schema, server sources, and config files
   app.use((req: Request, res: Response, next: NextFunction) => {
     const p = (req.path || '').toLowerCase();
-    const isHiddenDotPath = p.split('/').some((seg) => seg.startsWith('.'));
+    const isViteDevDep =
+      process.env.NODE_ENV !== 'production' && p.startsWith('/node_modules/.vite/');
+    const isHiddenDotPath =
+      !isViteDevDep &&
+      p.split('/').some((seg) => seg.startsWith('.') && seg !== '.well-known');
     const blockedServerFile =
       p === '/server.ts' ||
       p === '/supabaseserver.ts' ||
