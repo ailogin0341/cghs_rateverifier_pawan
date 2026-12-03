@@ -481,6 +481,7 @@ export interface PublicClaimAnalyticsResponse {
     month: number | 'all';
   };
   availableYears: number[];
+  availableMonths?: number[];
   summary: PublicClaimAnalyticsSummary;
   breakdown: ClaimAnalyticsBreakdownItem[];
   lastUpdated: string | null;

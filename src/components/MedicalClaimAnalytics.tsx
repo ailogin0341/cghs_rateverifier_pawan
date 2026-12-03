@@ -633,13 +633,23 @@ export function MedicalClaimAnalytics() {
 
   const yearOptions = useMemo(() => {
     const years = new Set<number>(analytics?.availableYears || []);
-    const currentYear = new Date().getFullYear();
-    if (years.size === 0) years.add(currentYear);
     if (selectedYear !== 'all' && /^\d{4}$/.test(selectedYear)) {
       years.add(Number(selectedYear));
     }
     return Array.from(years).sort((a, b) => b - a);
   }, [analytics?.availableYears, selectedYear]);
+
+  const monthOptions = useMemo(() => {
+    const months = new Set<number>(analytics?.availableMonths || []);
+    if (selectedMonth !== 'all' && /^\d{1,2}$/.test(selectedMonth)) {
+      const m = Number(selectedMonth);
+      if (m >= 1 && m <= 12) months.add(m);
+    }
+    return Array.from(months)
+      .sort((a, b) => a - b)
+      .map((m) => MONTHS.find((item) => item.value === m))
+      .filter((item): item is { value: number; label: string } => Boolean(item));
+  }, [analytics?.availableMonths, selectedMonth]);
 
   const activeItem = useMemo(() => {
     if (!activeKey || !analytics?.breakdown) return null;
@@ -713,7 +723,7 @@ export function MedicalClaimAnalytics() {
                 className="bg-white text-slate-900 text-xs font-semibold px-3 py-1.5 rounded-lg border border-blue-200 focus:outline-none focus:ring-2 focus:ring-[#FACC15] cursor-pointer"
               >
                 <option value="all">All Months</option>
-                {MONTHS.map((m) => (
+                {monthOptions.map((m) => (
                   <option key={m.value} value={String(m.value)}>
                     {m.label}
                   </option>

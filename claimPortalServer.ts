@@ -4921,6 +4921,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         ok: true,
         filters: { year: yearFilter, month: monthFilter },
         availableYears: [],
+        availableMonths: [],
         summary: { totalClaims: 0, totalClaimed: 0, totalPassed: 0, totalPending: 0 },
         breakdown: [],
         lastUpdated: null,
@@ -5038,20 +5039,48 @@ export interface AnalyticsClaimInputRow {
   updatedAt?: string;
 }
 
-const IST_DATE_PARTS_FORMATTER = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Kolkata',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
+const REMARKS_DT_DATE_REGEX =
+  /(?:^|[^a-z])dt\.?\s*[:\-]?\s*(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})(?!\d|\.\d)/gi;
 
-function extractIstCalendarYearMonth(isoStr: string): { year: number; month: number } | null {
-  const ts = Date.parse(isoStr);
-  if (!Number.isFinite(ts)) return null;
-  const formatted = IST_DATE_PARTS_FORMATTER.format(new Date(ts)); // YYYY-MM-DD
-  const match = formatted.match(/^(\d{4})-(\d{2})-\d{2}$/);
-  if (!match) return null;
-  return { year: Number(match[1]), month: Number(match[2]) };
+export function extractRemarksDateYearMonth(
+  remarks?: string
+): { year: number; month: number } | null {
+  const text = String(remarks || '').trim();
+  if (!text) return null;
+
+  REMARKS_DT_DATE_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REMARKS_DT_DATE_REGEX.exec(text)) !== null) {
+    const day = Number(match[1]);
+    const month = Number(match[2]);
+    const yearToken = match[3];
+    const year = yearToken.length === 2 ? 2000 + Number(yearToken) : Number(yearToken);
+
+    if (
+      !Number.isInteger(day) ||
+      !Number.isInteger(month) ||
+      !Number.isInteger(year) ||
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      year < 2000 ||
+      year > 2100
+    ) {
+      continue;
+    }
+
+    const utcCheck = new Date(Date.UTC(year, month - 1, day));
+    if (
+      utcCheck.getUTCFullYear() === year &&
+      utcCheck.getUTCMonth() === month - 1 &&
+      utcCheck.getUTCDate() === day
+    ) {
+      return { year, month };
+    }
+  }
+
+  return null;
 }
 
 export function classifyClaimAnalyticsStatus(row: {
@@ -5123,14 +5152,18 @@ export function computeClaimRegisterAnalytics(
 
   const allUniqueRows = [...dedupedMap.values(), ...anonymousRows];
   const yearsSet = new Set<number>();
+  const monthsSet = new Set<number>();
   let latestRowMs = 0;
 
   for (const row of allUniqueRows) {
-    const dateStr = String(row.updatedAt || row.createdAt || '').trim();
-    const ym = extractIstCalendarYearMonth(dateStr);
+    const ym = extractRemarksDateYearMonth(row.remarks);
     if (ym && ym.year >= 2000 && ym.year <= 2100) {
       yearsSet.add(ym.year);
+      if (yearFilter === 'all' || ym.year === yearFilter) {
+        monthsSet.add(ym.month);
+      }
     }
+    const dateStr = String(row.updatedAt || row.createdAt || '').trim();
     const ms = Date.parse(dateStr);
     if (Number.isFinite(ms) && ms > latestRowMs) {
       latestRowMs = ms;
@@ -5146,8 +5179,7 @@ export function computeClaimRegisterAnalytics(
 
   const filteredRows = allUniqueRows.filter((row) => {
     if (yearFilter === 'all' && monthFilter === 'all') return true;
-    const dateStr = String(row.updatedAt || row.createdAt || '').trim();
-    const ym = extractIstCalendarYearMonth(dateStr);
+    const ym = extractRemarksDateYearMonth(row.remarks);
     if (!ym) return false;
     if (yearFilter !== 'all' && ym.year !== yearFilter) return false;
     if (monthFilter !== 'all' && ym.month !== monthFilter) return false;
@@ -5223,6 +5255,7 @@ export function computeClaimRegisterAnalytics(
       month: monthFilter,
     },
     availableYears: Array.from(yearsSet).sort((a, b) => b - a),
+    availableMonths: Array.from(monthsSet).sort((a, b) => a - b),
     summary: {
       totalClaims,
       totalClaimed,
