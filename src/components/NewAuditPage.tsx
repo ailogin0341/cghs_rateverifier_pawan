@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   Eye,
   EyeOff,
@@ -10,6 +14,7 @@ import {
   FileText,
   Hospital,
   IdCard,
+  Info,
   Maximize2,
   Minimize2,
   Plus,
@@ -27,14 +32,24 @@ import {
 } from 'lucide-react';
 import {
   AuditEntry,
+  BillDocumentType,
   BillRecord,
   CghsRate,
+  ExcludedMetadataItem,
+  OtherChargeItem,
+  SectionReconciliation,
   SystemConfig,
   UploadedBillFile,
   User,
 } from '../types/cghs';
 import { CameraScannerModal } from './CameraScannerModal';
 import { SystemScannerModal } from './SystemScannerModal';
+import {
+  type CandidateExtractedRow,
+  parseRawBillTextToStructured,
+  structureAndValidateExtractedRows,
+} from '../utils/billExtraction';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 import {
   calcCeiling,
   calcDeduction,
@@ -45,10 +60,10 @@ import {
   formatRate,
   inr,
   matchEntriesWithMaster,
-  parsePastedBillText,
 } from '../utils/calculations';
 import { detectDeviceCapabilities } from '../utils/deviceDetection';
-import { runLocalOcrOnFiles } from '../utils/localOcr';
+import { type DetectedTableRegion, runLocalOcrOnFiles } from '../utils/localOcr';
+import { extractTextPdfStructured } from '../utils/pdfTextExtractor';
 
 export interface AuditDraft {
   editingBillId?: string;
@@ -129,7 +144,24 @@ export function NewAuditPage({
   const [pastedText, setPastedText] = useState('');
   const [extractError, setExtractError] = useState<string | null>(null);
 
-  // Device-Aware Camera Scanner & System Printer Scanner state
+  // Transient extraction intelligence state (never persisted to Supabase or localStorage)
+  const [otherCharges, setOtherCharges] = useState<OtherChargeItem[]>([]);
+  const [excludedItems, setExcludedItems] = useState<ExcludedMetadataItem[]>([]);
+  const [sectionReconciliations, setSectionReconciliations] = useState<SectionReconciliation[]>([]);
+  const [ocrDiagnostics, setOcrDiagnostics] = useState<{
+    rawText: string;
+    detectedRegions: DetectedTableRegion[];
+    documentType: BillDocumentType;
+    hasContinuation: boolean;
+    printedGrandTotal: number | null;
+    stageLabel: string;
+  } | null>(null);
+  const [otherPanelOpen, setOtherPanelOpen] = useState(true);
+  const [diagnosticsPanelOpen, setDiagnosticsPanelOpen] = useState(false);
+  const [pendingSaveConfirm, setPendingSaveConfirm] = useState(false);
+  const [previewImgDims, setPreviewImgDims] = useState<{ w: number; h: number } | null>(null);
+
+  // Device-Aware Camera Scanner & System Printer/Scanner state
   const [systemScannerOpen, setSystemScannerOpen] = useState(false);
   const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
   const deviceCaps = useMemo(() => detectDeviceCapabilities(), []);
@@ -159,7 +191,27 @@ export function NewAuditPage({
     setPreviewPageIdx(0);
     setPreviewFullPage(false);
     setShowBillPreview(false);
+    setPreviewImgDims(null);
   };
+
+  const clearTransientDiagnostics = () => {
+    setOtherCharges([]);
+    setExcludedItems([]);
+    setSectionReconciliations([]);
+    setOcrDiagnostics(null);
+    setPendingSaveConfirm(false);
+    setDiagnosticsPanelOpen(false);
+  };
+
+  // Clear all temporary image URLs & transient OCR diagnostics when starting "+ New Audit"
+  useEffect(() => {
+    clearTempFiles();
+    clearTransientDiagnostics();
+    setClearedAfterOcrMsg(null);
+    setExtractError(null);
+    setActiveRowIdx(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftSessionId]);
 
   // Automatically revoke & clear temporary image memory if user leaves this page or closes tab
   useEffect(() => {
@@ -237,7 +289,7 @@ export function NewAuditPage({
       const img = new Image();
       img.onload = async () => {
         try {
-          const maxDim = 1600;
+          const maxDim = 2400;
           let { width, height } = img;
           if (width > maxDim || height > maxDim) {
             const scale = maxDim / Math.max(width, height);
@@ -255,7 +307,7 @@ export function NewAuditPage({
           ctx.fillStyle = '#ffffff';
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          const compressedData = canvas.toDataURL('image/jpeg', 0.84);
+          const compressedData = canvas.toDataURL('image/jpeg', 0.92);
           canvas.width = 0;
           canvas.height = 0;
           resolve({ ...rawFile, type: 'image/jpeg', data: compressedData });
@@ -339,7 +391,7 @@ export function NewAuditPage({
   const extractSinglePageWithOpenAI = async (
     file: UploadedBillFile,
     pageNum: number
-  ): Promise<AuditEntry[]> => {
+  ): Promise<CandidateExtractedRow[]> => {
     const resp = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -352,7 +404,7 @@ export function NewAuditPage({
           {
             role: 'system',
             content:
-              'Extract EVERY line item from the medical bill image/document strictly in the EXACT top-to-bottom serial order as printed on the bill. Do NOT group by category, do NOT sort alphabetically, and do NOT reorder items. Each JSON item must be: {"srNo": number, "date": string, "treatment": string, "qty": number, "unitRate": number, "amount": number, "discount": number, "netAmount": number}. Preserve exact printed line sequence. Return ONLY a valid JSON array.',
+              'Extract EVERY billed line item from the Indian medical bill image/document strictly in exact top-to-bottom serial order as printed on the bill. Do NOT group, sort, or reorder items. Preserve prefixes like SCODE:... and OG3:2Days-... Exclude headers/addresses/phone/GSTIN/PAN/UHID, column titles, section headings, tax summary rows (CGST/SGST/IGST), Sub-Total/Grand Total/Net Payable/Advance/Balance Due/Round Off/Amount in Words, and signatures — while keeping clinical tests like "Total Bilirubin", "Total Protein", "Total Cholesterol", and "Total Hip Replacement". Parse numeric qty accurately ("2 Days" -> 2, "10 x 15" -> qty 10 & unitRate 15). Each JSON item must be: {"srNo": number, "sectionName": string, "date": string, "treatment": string, "qty": number, "unitRate": number, "tariffAmount": number, "amount": number, "discount": number, "netAmount": number, "rawText": string}. Return ONLY a valid JSON array.',
           },
           {
             role: 'user',
@@ -363,27 +415,37 @@ export function NewAuditPage({
       }),
     });
 
-    if (!resp.ok) throw new Error(`API error (${resp.status}) on page ${pageNum}`);
-    const data = await resp.json();
+    const { data, rawText, isJson } = await safeParseJsonResponse<{
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: string | { message?: string };
+    }>(resp);
+    if (!resp.ok || !isJson || !data) {
+      const apiErr =
+        typeof data?.error === 'string' ? data.error : data?.error?.message;
+      throw new Error(
+        extractSafeApiError(
+          resp,
+          apiErr ? { error: apiErr } : null,
+          rawText,
+          `API error on page ${pageNum}`
+        )
+      );
+    }
     const text = data.choices?.[0]?.message?.content || '';
     const jsonMatch = text.match(/\[[\s\S]*\]/);
     if (!jsonMatch) throw new Error(`Could not parse AI response for page ${pageNum}`);
     const parsed = JSON.parse(jsonMatch[0]) as Array<Record<string, unknown>>;
-    return parsed.map((it, i) => ({
-      srNo: i + 1,
+    return parsed.map((it) => ({
       billPage: pageNum,
-      date: String(it.date || ''),
-      treatment: String(it.treatment || ''),
-      cghsName: '',
-      qty: Number(it.qty) || 1,
-      billedRate: Number(it.unitRate) || 0,
-      billedAmount: Number(it.netAmount || it.amount) || 0,
-      discount: Number(it.discount) || 0,
-      cghsCode: '',
-      cghsRate: null,
-      confidence: '',
-      status: 'Pending',
-      remarks: `Page ${pageNum} (bill serial)`,
+      date: String(it.date || '').trim(),
+      treatment: String(it.treatment || '').replace(/\s+/g, ' ').trim(),
+      rawText: String(it.rawText || it.treatment || '').trim(),
+      sectionName: String(it.sectionName || '').trim(),
+      explicitQty: Number(it.qty) > 0 ? Number(it.qty) : undefined,
+      unitRate: Number(it.unitRate) > 0 ? Number(it.unitRate) : undefined,
+      tariffAmount: Number(it.tariffAmount) > 0 ? Number(it.tariffAmount) : undefined,
+      discount: Number(it.discount) > 0 ? Number(it.discount) : 0,
+      billedAmount: Math.max(0, Number(it.netAmount ?? it.amount) || 0),
     }));
   };
 
@@ -392,6 +454,20 @@ export function NewAuditPage({
     hospitalName?: string;
     billNumber?: string;
     billDate?: string;
+  }
+
+  interface AggregatedExtractionResult {
+    entries: AuditEntry[];
+    otherCharges: OtherChargeItem[];
+    excludedItems: ExcludedMetadataItem[];
+    sectionReconciliations: SectionReconciliation[];
+    documentType: BillDocumentType;
+    hasContinuation: boolean;
+    printedGrandTotal: number | null;
+    detectedRegions: DetectedTableRegion[];
+    rawText: string;
+    billMeta?: ExtractedBillMeta;
+    sourceLabel: string;
   }
 
   const applyExtractedBillMeta = (meta?: ExtractedBillMeta) => {
@@ -411,7 +487,7 @@ export function NewAuditPage({
       pageOffset?: number;
     },
     signal?: AbortSignal
-  ): Promise<{ entries: AuditEntry[]; billMeta?: ExtractedBillMeta }> => {
+  ): Promise<AggregatedExtractionResult> => {
     const doFetch = authedFetch || fetch;
     const resp = await doFetch('/api/extract-bill', {
       method: 'POST',
@@ -425,13 +501,16 @@ export function NewAuditPage({
       items?: Array<{
         srNo?: number;
         billPage?: number;
+        sectionName?: string;
         date?: string;
         treatment?: string;
         qty?: number;
         unitRate?: number;
+        tariffAmount?: number;
         amount?: number;
         discount?: number;
         netAmount?: number;
+        rawText?: string;
       }>;
       error?: string;
     } = {};
@@ -452,35 +531,46 @@ export function NewAuditPage({
     }
     const items = Array.isArray(data.items) ? data.items : [];
     const fallbackDate = (data.billMeta?.billDate || '').trim();
-    const entries: AuditEntry[] = items.map((it, idx) => {
-      const qty = Number(it.qty) > 0 ? Number(it.qty) : 1;
-      const billedAmount = Number(it.netAmount ?? it.amount) || 0;
-      const billedRate = Number(it.unitRate) || (qty > 0 ? billedAmount / qty : billedAmount);
-      return {
-        srNo: idx + 1,
-        billPage: Number(it.billPage) || 1,
-        date: String(it.date || fallbackDate || ''),
-        treatment: String(it.treatment || '').trim(),
-        cghsName: '',
-        qty,
-        billedRate,
-        billedAmount,
-        discount: Number(it.discount) || 0,
-        cghsCode: '',
-        cghsRate: null,
-        confidence: '',
-        status: 'Pending',
-        remarks: `Page ${Number(it.billPage) || 1} (bill serial)`,
-      };
+    const candidates: CandidateExtractedRow[] = items.map((it) => ({
+      billPage: Number(it.billPage) || payload.pageOffset || 1,
+      sectionName: it.sectionName ? String(it.sectionName).trim() : undefined,
+      date: String(it.date || fallbackDate || ''),
+      treatment: String(it.treatment || '').trim(),
+      rawText: String(it.rawText || it.treatment || '').trim(),
+      explicitQty: Number(it.qty) > 0 ? Number(it.qty) : undefined,
+      unitRate: Number(it.unitRate) > 0 ? Number(it.unitRate) : undefined,
+      tariffAmount: Number(it.tariffAmount) > 0 ? Number(it.tariffAmount) : undefined,
+      discount: Number(it.discount) || 0,
+      billedAmount: Number(it.netAmount ?? it.amount) || 0,
+    }));
+
+    const structured = structureAndValidateExtractedRows({
+      candidates,
+      pageCount: payload.files?.length || 1,
+      defaultDate: fallbackDate || new Date().toISOString().slice(0, 10),
+      sourceLabel: 'bill serial',
     });
-    return { entries, billMeta: data.billMeta };
+
+    return {
+      entries: structured.medicalEntries,
+      otherCharges: structured.otherCharges,
+      excludedItems: structured.excludedItems,
+      sectionReconciliations: structured.sectionReconciliations,
+      documentType: structured.documentType,
+      hasContinuation: structured.hasContinuation,
+      printedGrandTotal: structured.printedGrandTotal,
+      detectedRegions: [],
+      rawText: items.map((i) => i.rawText || i.treatment || '').filter(Boolean).join('\n'),
+      billMeta: data.billMeta,
+      sourceLabel: 'AI Cloud OCR',
+    };
   };
 
   const extractFilesWithServerParallel = async (
     files: UploadedBillFile[],
     signal: AbortSignal,
     startPageOffset = 1
-  ): Promise<{ entries: AuditEntry[]; billMeta?: ExtractedBillMeta }> => {
+  ): Promise<AggregatedExtractionResult> => {
     setScanProgress(`Optimizing ${files.length} page(s)...`);
     const optimizedFiles = await Promise.all(files.map((f) => compressImageForOcr(f)));
 
@@ -493,7 +583,7 @@ export function NewAuditPage({
     }
 
     const total = optimizedFiles.length;
-    const resultsByPage: AuditEntry[][] = new Array(total);
+    const resultsByPage: AggregatedExtractionResult[] = new Array(total);
     let combinedMeta: ExtractedBillMeta = {};
     let completed = 0;
     let nextIdx = 0;
@@ -518,18 +608,105 @@ export function NewAuditPage({
             billDate: combinedMeta.billDate || pageRes.billMeta.billDate,
           };
         }
-        resultsByPage[idx] = pageRes.entries.map((e) => ({
-          ...e,
-          billPage: pageNum,
-          remarks: `Page ${pageNum} (bill serial)`,
-        }));
+        resultsByPage[idx] = {
+          ...pageRes,
+          entries: pageRes.entries.map((e) => ({
+            ...e,
+            billPage: pageNum,
+            remarks: `Page ${pageNum} (bill serial)`,
+          })),
+        };
         completed += 1;
         setScanProgress(`Scanning ${completed} / ${total} pages...`);
       }
     };
 
     await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => worker()));
-    return { entries: reindexSerial(resultsByPage.flat()), billMeta: combinedMeta };
+    return {
+      entries: reindexSerial(resultsByPage.flatMap((r) => r.entries)),
+      otherCharges: resultsByPage.flatMap((r) => r.otherCharges),
+      excludedItems: resultsByPage.flatMap((r) => r.excludedItems),
+      sectionReconciliations: resultsByPage.flatMap((r) => r.sectionReconciliations),
+      documentType: resultsByPage[0]?.documentType || 'multi_page_bill',
+      hasContinuation: resultsByPage.some((r) => r.hasContinuation),
+      printedGrandTotal: resultsByPage[resultsByPage.length - 1]?.printedGrandTotal ?? null,
+      detectedRegions: resultsByPage.flatMap((r) => r.detectedRegions),
+      rawText: resultsByPage.map((r) => r.rawText).filter(Boolean).join('\n\n--- PAGE BREAK ---\n\n'),
+      billMeta: combinedMeta,
+      sourceLabel: 'AI Cloud OCR',
+    };
+  };
+
+  const applyStructuredAuditResult = (
+    res: AggregatedExtractionResult,
+    appendToExisting: boolean,
+    fileCount: number,
+    auditAction: string,
+    auditDetail: string
+  ) => {
+    applyExtractedBillMeta(res.billMeta);
+    const matched = matchEntriesWithMaster(
+      res.entries,
+      cghsMaster,
+      draft.tier,
+      draft.facility,
+      activeWard
+    );
+
+    onChangeDraft((prev) => ({
+      ...prev,
+      files: [],
+      entries: appendToExisting
+        ? reindexSerial([...prev.entries, ...matched])
+        : reindexSerial(matched),
+    }));
+
+    setOtherCharges((prev) =>
+      appendToExisting ? [...prev, ...res.otherCharges] : res.otherCharges
+    );
+    setExcludedItems((prev) =>
+      appendToExisting ? [...prev, ...res.excludedItems] : res.excludedItems
+    );
+    setSectionReconciliations((prev) =>
+      appendToExisting
+        ? [...prev, ...res.sectionReconciliations]
+        : res.sectionReconciliations
+    );
+    setOcrDiagnostics({
+      rawText: res.rawText,
+      detectedRegions: res.detectedRegions,
+      documentType: res.documentType,
+      hasContinuation: res.hasContinuation,
+      printedGrandTotal: res.printedGrandTotal,
+      stageLabel: res.sourceLabel,
+    });
+    if (res.otherCharges.length > 0) {
+      setOtherPanelOpen(true);
+    }
+
+    const uncertainCount = matched.filter((e) => e.ocrUncertain).length;
+    const reviewCount = matched.filter(
+      (e) => e.status === 'Pending' && Boolean(e.suggestedMatches?.length)
+    ).length;
+    const otherMsg =
+      res.otherCharges.length > 0
+        ? ` + ${res.otherCharges.length} non-medical/other charge(s) separated for review`
+        : '';
+    const verifyHint =
+      uncertainCount > 0 || reviewCount > 0
+        ? ` (${uncertainCount > 0 ? `${uncertainCount} Verify OCR` : ''}${
+            uncertainCount > 0 && reviewCount > 0 ? ', ' : ''
+          }${reviewCount > 0 ? `${reviewCount} Manual Review` : ''})`
+        : '';
+
+    setClearedAfterOcrMsg(
+      `Extracted ${matched.length} medical item(s)${otherMsg} (${res.sourceLabel}). Scan stays strictly in browser RAM and auto-clears on Final Save.${verifyHint}`
+    );
+    onToast(
+      `Extracted ${matched.length} medical item(s)${otherMsg} serially across ${fileCount} file(s).`,
+      'success'
+    );
+    onLogAudit(auditAction, auditDetail);
   };
 
   const handleCancelScan = () => {
@@ -553,94 +730,183 @@ export function NewAuditPage({
     setExtracting(true);
     setScanProgress('Preparing bill scan...');
     setExtractError(null);
-    try {
-      let extracted: AuditEntry[] = [];
-      let extractedMeta: ExtractedBillMeta | undefined;
-      const pageOffset = options?.pageOffset || 1;
-      const useOpenAi =
-        config.aiProvider === 'openai' &&
-        Boolean(config.openaiKey && config.openaiKey.trim().startsWith('sk-'));
+    setPendingSaveConfirm(false);
 
-      if (useOpenAi) {
-        try {
-          for (let pageIdx = 0; pageIdx < targetFiles.length; pageIdx++) {
-            if (controller.signal.aborted) {
-              throw new DOMException('Scan cancelled', 'AbortError');
-            }
-            setScanProgress(`Scanning page ${pageOffset + pageIdx}...`);
-            const optimized = await compressImageForOcr(targetFiles[pageIdx]);
-            const pageEntries = await extractSinglePageWithOpenAI(
-              optimized,
-              pageOffset + pageIdx
+    try {
+      const pageOffset = options?.pageOffset || 1;
+      const append = Boolean(options?.appendToExisting);
+
+      const isPdfFile = (f: UploadedBillFile) =>
+        f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
+      const pdfFiles = targetFiles.filter(isPdfFile);
+      const imageFiles = targetFiles.filter((f) => !isPdfFile(f));
+
+      const combinedResults: AggregatedExtractionResult[] = [];
+      let nextOffset = pageOffset;
+
+      // 1. Pure-TS embedded-text PDF extraction before falling back to server OCR
+      if (pdfFiles.length > 0) {
+        const scannedPdfs: UploadedBillFile[] = [];
+        for (const pf of pdfFiles) {
+          if (controller.signal.aborted) throw new DOMException('Scan cancelled', 'AbortError');
+          setScanProgress(`Inspecting PDF (${pf.name})...`);
+          const pdfRes = await extractTextPdfStructured([pf], nextOffset);
+          if (pdfRes && pdfRes.hasEmbeddedText && (pdfRes.entries.length > 0 || pdfRes.otherCharges.length > 0)) {
+            combinedResults.push({
+              entries: pdfRes.entries,
+              otherCharges: pdfRes.otherCharges,
+              excludedItems: pdfRes.excludedItems,
+              sectionReconciliations: pdfRes.sectionReconciliations,
+              documentType: pdfRes.documentType,
+              hasContinuation: pdfRes.hasContinuation,
+              printedGrandTotal: pdfRes.printedGrandTotal,
+              detectedRegions: pdfRes.detectedRegions,
+              rawText: pdfRes.rawText,
+              billMeta: pdfRes.billMeta,
+              sourceLabel: 'Text PDF Extractor',
+            });
+            const maxP = Math.max(
+              nextOffset,
+              ...pdfRes.entries.map((e) => Number(e.billPage) || nextOffset)
             );
-            extracted.push(...pageEntries);
+            nextOffset = maxP + 1;
+          } else {
+            scannedPdfs.push(pf);
           }
-          extracted = reindexSerial(extracted);
-        } catch (openAiErr) {
-          if (openAiErr instanceof DOMException && openAiErr.name === 'AbortError') {
-            throw openAiErr;
-          }
-          const errMsg = openAiErr instanceof Error ? openAiErr.message : '';
-          onToast(
-            errMsg.includes('429')
-              ? 'OpenAI rate limit (429) hit — switching to built-in bill scanner...'
-              : 'OpenAI scan failed — switching to built-in bill scanner...',
-            'warning'
-          );
-          const res = await extractFilesWithServerParallel(
-            targetFiles,
-            controller.signal,
-            pageOffset
-          );
-          extracted = res.entries;
-          extractedMeta = res.billMeta;
         }
-      } else {
-        const res = await extractFilesWithServerParallel(
-          targetFiles,
-          controller.signal,
-          pageOffset
-        );
-        extracted = res.entries;
-        extractedMeta = res.billMeta;
+        if (scannedPdfs.length > 0) {
+          const srvPdfRes = await extractFilesWithServerParallel(
+            scannedPdfs,
+            controller.signal,
+            nextOffset
+          );
+          combinedResults.push(srvPdfRes);
+          nextOffset += scannedPdfs.length;
+        }
       }
 
-      applyExtractedBillMeta(extractedMeta);
+      // 2. Image files: OpenAI (if configured) -> /api/extract-bill -> seamless Browser Local OCR fallback
+      if (imageFiles.length > 0) {
+        const useOpenAi =
+          config.aiProvider === 'openai' &&
+          Boolean(config.openaiKey && config.openaiKey.trim().startsWith('sk-'));
 
-      if (extracted.length === 0) {
+        let imageResult: AggregatedExtractionResult | null = null;
+
+        if (useOpenAi) {
+          try {
+            const allCands: CandidateExtractedRow[] = [];
+            for (let pageIdx = 0; pageIdx < imageFiles.length; pageIdx++) {
+              if (controller.signal.aborted) throw new DOMException('Scan cancelled', 'AbortError');
+              setScanProgress(`Scanning page ${nextOffset + pageIdx}...`);
+              const optimized = await compressImageForOcr(imageFiles[pageIdx]);
+              const cands = await extractSinglePageWithOpenAI(optimized, nextOffset + pageIdx);
+              allCands.push(...cands);
+            }
+            const structured = structureAndValidateExtractedRows({
+              candidates: allCands,
+              pageCount: imageFiles.length,
+              sourceLabel: 'OpenAI Vision',
+            });
+            imageResult = {
+              entries: reindexSerial(structured.medicalEntries),
+              otherCharges: structured.otherCharges,
+              excludedItems: structured.excludedItems,
+              sectionReconciliations: structured.sectionReconciliations,
+              documentType: structured.documentType,
+              hasContinuation: structured.hasContinuation,
+              printedGrandTotal: structured.printedGrandTotal,
+              detectedRegions: [],
+              rawText: allCands.map((c) => c.rawText || c.treatment).join('\n'),
+              sourceLabel: 'OpenAI Vision',
+            };
+          } catch (openAiErr) {
+            if (openAiErr instanceof DOMException && openAiErr.name === 'AbortError') {
+              throw openAiErr;
+            }
+            onToast('OpenAI scan failed — switching to built-in bill scanner...', 'warning');
+          }
+        }
+
+        if (!imageResult) {
+          try {
+            imageResult = await extractFilesWithServerParallel(
+              imageFiles,
+              controller.signal,
+              nextOffset
+            );
+          } catch (srvErr) {
+            if (srvErr instanceof DOMException && srvErr.name === 'AbortError') {
+              throw srvErr;
+            }
+            setScanProgress('Using browser-local precision OCR...');
+            const localRes = await runLocalOcrOnFiles(imageFiles, {
+              pageOffset: nextOffset,
+              signal: controller.signal,
+              onProgress: (stage, detail) => {
+                setScanProgress(detail ? `${stage} · ${detail}` : stage);
+              },
+            });
+            imageResult = {
+              entries: localRes.entries,
+              otherCharges: localRes.otherCharges,
+              excludedItems: localRes.excludedItems,
+              sectionReconciliations: localRes.sectionReconciliations,
+              documentType: localRes.documentType,
+              hasContinuation: localRes.hasContinuation,
+              printedGrandTotal: localRes.printedGrandTotal,
+              detectedRegions: localRes.detectedRegions,
+              rawText: localRes.rawText,
+              billMeta: localRes.billMeta,
+              sourceLabel: `Browser OCR (${localRes.languagesUsed.toUpperCase()})`,
+            };
+          }
+        }
+
+        if (imageResult) {
+          combinedResults.push(imageResult);
+        }
+      }
+
+      const merged: AggregatedExtractionResult = {
+        entries: reindexSerial(combinedResults.flatMap((r) => r.entries)),
+        otherCharges: combinedResults.flatMap((r) => r.otherCharges),
+        excludedItems: combinedResults.flatMap((r) => r.excludedItems),
+        sectionReconciliations: combinedResults.flatMap((r) => r.sectionReconciliations),
+        documentType: combinedResults[0]?.documentType || 'unknown',
+        hasContinuation: combinedResults.some((r) => r.hasContinuation),
+        printedGrandTotal:
+          combinedResults[combinedResults.length - 1]?.printedGrandTotal ?? null,
+        detectedRegions: combinedResults.flatMap((r) => r.detectedRegions),
+        rawText: combinedResults
+          .map((r) => r.rawText)
+          .filter(Boolean)
+          .join('\n\n--- PAGE BREAK ---\n\n'),
+        billMeta: combinedResults.reduce<ExtractedBillMeta>(
+          (acc, r) => ({
+            patientName: acc.patientName || r.billMeta?.patientName,
+            hospitalName: acc.hospitalName || r.billMeta?.hospitalName,
+            billNumber: acc.billNumber || r.billMeta?.billNumber,
+            billDate: acc.billDate || r.billMeta?.billDate,
+          }),
+          {}
+        ),
+        sourceLabel: combinedResults.map((r) => r.sourceLabel).filter(Boolean).join(' + ') || 'OCR',
+      };
+
+      if (merged.entries.length === 0 && merged.otherCharges.length === 0) {
         const msg = 'No line items were detected in the uploaded bill.';
         setExtractError(msg);
         onToast(msg, 'warning');
         return;
       }
 
-      const matched = matchEntriesWithMaster(
-        extracted,
-        cghsMaster,
-        draft.tier,
-        draft.facility,
-        activeWard
-      );
-      onChangeDraft((prev) => ({
-        ...prev,
-        files: [],
-        entries: options?.appendToExisting
-          ? reindexSerial([...prev.entries, ...matched])
-          : reindexSerial(matched),
-      }));
-
-      // Automatically clear temporary image files & object URLs immediately after extraction
-      clearTempFiles();
-      setClearedAfterOcrMsg(
-        `Extracted ${matched.length} item(s). Temporary image data cleared from memory — only extracted text & audit data will be saved.`
-      );
-      onToast(
-        `Extracted ${matched.length} bill items serially. Temporary image cleared from memory.`,
-        'success'
-      );
-      onLogAudit(
+      applyStructuredAuditResult(
+        merged,
+        append,
+        targetFiles.length,
         'BILL_EXTRACT',
-        `Extracted ${matched.length} entries serially across ${targetFiles.length} file(s)`
+        `Extracted ${merged.entries.length} medical entries and ${merged.otherCharges.length} other charge(s) across ${targetFiles.length} file(s)`
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -689,6 +955,7 @@ export function NewAuditPage({
     setScanProgress('Preparing Image');
     setExtractError(null);
     setClearedAfterOcrMsg(null);
+    setPendingSaveConfirm(false);
     setInputMode('upload');
 
     try {
@@ -704,9 +971,7 @@ export function NewAuditPage({
         throw new DOMException('Scan cancelled', 'AbortError');
       }
 
-      applyExtractedBillMeta(ocrResult.billMeta);
-
-      if (ocrResult.entries.length === 0) {
+      if (ocrResult.entries.length === 0 && ocrResult.otherCharges.length === 0) {
         const msg =
           'No bill line items were detected by browser OCR. Try brighter lighting, tighter crop, or B&W Crisp filter.';
         setExtractError(msg);
@@ -715,50 +980,42 @@ export function NewAuditPage({
       }
 
       setScanProgress('Matching CGHS Rates');
-      const matched = matchEntriesWithMaster(
-        ocrResult.entries,
-        cghsMaster,
-        draft.tier,
-        draft.facility,
-        activeWard
-      );
+      // Keep camera pages strictly in transient RAM preview during verification; clear on Final Save / Clear Scan
+      setTempFiles((prev) => [...prev, ...cameraFiles]);
+      setShowBillPreview(true);
+      setPreviewPageIdx(hasExisting ? tempFilesRef.current.length : 0);
 
-      onChangeDraft((prev) => ({
-        ...prev,
-        files: [],
-        entries: hasExisting
-          ? reindexSerial([...prev.entries, ...matched])
-          : reindexSerial(matched),
-      }));
-
-      setScanProgress('Extraction Completed');
-      const verifyHint =
-        ocrResult.uncertainCount > 0
-          ? ` (${ocrResult.uncertainCount} row(s) flagged "Verify OCR" for quick review.)`
-          : '';
-      setClearedAfterOcrMsg(
-        `Extracted ${matched.length} item(s) locally in your browser (${ocrResult.languagesUsed.toUpperCase()}). Temporary camera images cleared from memory.${verifyHint}`
-      );
-      onToast(
-        `Extracted ${matched.length} item(s) via browser-local OCR. Zero images uploaded to server.`,
-        'success'
-      );
-      onLogAudit(
+      applyStructuredAuditResult(
+        {
+          entries: ocrResult.entries,
+          otherCharges: ocrResult.otherCharges,
+          excludedItems: ocrResult.excludedItems,
+          sectionReconciliations: ocrResult.sectionReconciliations,
+          documentType: ocrResult.documentType,
+          hasContinuation: ocrResult.hasContinuation,
+          printedGrandTotal: ocrResult.printedGrandTotal,
+          detectedRegions: ocrResult.detectedRegions,
+          rawText: ocrResult.rawText,
+          billMeta: ocrResult.billMeta,
+          sourceLabel: `Browser OCR (${ocrResult.languagesUsed.toUpperCase()})`,
+        },
+        hasExisting,
+        cameraFiles.length,
         'BILL_LOCAL_CAMERA_OCR',
-        `Extracted ${matched.length} entries locally across ${cameraFiles.length} camera page(s) (${ocrResult.languagesUsed})`
+        `Extracted ${ocrResult.entries.length} entries locally across ${cameraFiles.length} camera page(s) (${ocrResult.languagesUsed})`
       );
+      setScanProgress('Extraction Completed');
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
+      }
+      for (const f of cameraFiles) {
+        revokeBlobUrl(f.data);
       }
       const msg = err instanceof Error ? err.message : 'Browser-local OCR extraction failed.';
       setExtractError(msg);
       onToast(msg, 'error');
     } finally {
-      // Strictly clear temporary camera Blobs & ObjectURLs immediately after extraction or abort
-      for (const f of cameraFiles) {
-        revokeBlobUrl(f.data);
-      }
       abortRef.current = null;
       setExtracting(false);
       setScanProgress('');
@@ -815,29 +1072,47 @@ export function NewAuditPage({
     }
     setExtracting(true);
     setExtractError(null);
+    setPendingSaveConfirm(false);
     try {
-      let extracted = parsePastedBillText(pastedText);
-      if (extracted.length === 0) {
-        const res = await extractWithServerGemini({ rawText: pastedText });
-        extracted = res.entries;
-        applyExtractedBillMeta(res.billMeta);
+      const structured = parseRawBillTextToStructured(pastedText, {
+        sourceLabel: 'Parsed from pasted bill',
+      });
+      if (structured.medicalEntries.length > 0 || structured.otherCharges.length > 0) {
+        applyStructuredAuditResult(
+          {
+            entries: structured.medicalEntries,
+            otherCharges: structured.otherCharges,
+            excludedItems: structured.excludedItems,
+            sectionReconciliations: structured.sectionReconciliations,
+            documentType: structured.documentType,
+            hasContinuation: structured.hasContinuation,
+            printedGrandTotal: structured.printedGrandTotal,
+            detectedRegions: [],
+            rawText: pastedText,
+            sourceLabel: 'Pasted Text Parser',
+          },
+          false,
+          1,
+          'BILL_PASTE_PARSE',
+          `Parsed ${structured.medicalEntries.length} medical and ${structured.otherCharges.length} other charge(s) from pasted text`
+        );
+        return;
       }
-      if (extracted.length === 0) {
+
+      const res = await extractWithServerGemini({ rawText: pastedText });
+      if (res.entries.length === 0 && res.otherCharges.length === 0) {
         const msg = 'Could not detect line items from pasted text.';
         setExtractError(msg);
         onToast(msg, 'warning');
         return;
       }
-      const matched = matchEntriesWithMaster(
-        extracted,
-        cghsMaster,
-        draft.tier,
-        draft.facility,
-        activeWard
+      applyStructuredAuditResult(
+        res,
+        false,
+        1,
+        'BILL_PASTE_PARSE',
+        `Parsed ${res.entries.length} entries serially from pasted text`
       );
-      onChangeDraft((prev) => ({ ...prev, entries: reindexSerial(matched) }));
-      onToast(`Parsed ${matched.length} bill items serially.`, 'success');
-      onLogAudit('BILL_PASTE_PARSE', `Parsed ${matched.length} entries serially from pasted text`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to parse pasted bill.';
       setExtractError(msg);
@@ -1018,12 +1293,154 @@ export function NewAuditPage({
       .slice(0, 100);
   }, [selectorEntryIdx, cghsSearch, cghsMaster, draft.tier, draft.facility, activeWard]);
 
-  const handleSave = async () => {
+  const confirmRowOcrAndRematch = (idx: number) => {
+    onChangeDraft((prev) => {
+      const next = [...prev.entries];
+      const current = next[idx];
+      if (!current) return prev;
+      const confirmedRow: AuditEntry = {
+        ...current,
+        manuallyConfirmed: true,
+        ocrUncertain: false,
+      };
+      const [rematched] = matchEntriesWithMaster(
+        [confirmedRow],
+        cghsMaster,
+        prev.tier,
+        prev.facility,
+        prev.wardOverride || computeWard(prev.basicPay, config) || 'GENERAL WARD'
+      );
+      next[idx] = { ...rematched, srNo: idx + 1 };
+      return { ...prev, entries: next };
+    });
+    setPendingSaveConfirm(false);
+    onToast(`Row ${idx + 1} confirmed and matched against CGHS Master.`, 'info');
+  };
+
+  const handleOtherChargeDecision = (
+    chargeId: string,
+    decision: 'included' | 'excluded'
+  ) => {
+    const target = otherCharges.find((o) => o.id === chargeId);
+    if (!target) return;
+
+    setOtherCharges((prev) =>
+      prev.map((o) =>
+        o.id === chargeId
+          ? {
+              ...o,
+              decision,
+              exclusionReason:
+                decision === 'excluded'
+                  ? o.chargeNature === 'billing_adjustment'
+                    ? 'Non-medical billing/rupee adjustment excluded'
+                    : 'Administrative/registration fee excluded'
+                  : undefined,
+            }
+          : o
+      )
+    );
+
+    if (decision === 'included') {
+      const newEntryRaw: AuditEntry = {
+        srNo: draft.entries.length + 1,
+        billPage: target.billPage,
+        date: target.date,
+        treatment: target.treatment,
+        cghsName: '',
+        qty: target.qty || 1,
+        billedRate: target.billedAmount / Math.max(1, target.qty || 1),
+        billedAmount: target.billedAmount,
+        discount: target.discount || 0,
+        cghsCode: '',
+        cghsRate: null,
+        confidence: '',
+        status: 'Pending',
+        remarks: `Included from Other Charges (${target.chargeNature.replace('_', ' ')})`,
+        sectionName: target.sectionName,
+        chargeNature: target.chargeNature,
+        manuallyConfirmed: true,
+        sourceCoords: target.sourceCoords,
+      };
+      const [matchedNew] = matchEntriesWithMaster(
+        [newEntryRaw],
+        cghsMaster,
+        draft.tier,
+        draft.facility,
+        activeWard
+      );
+      onChangeDraft((prev) => {
+        const alreadyExists = prev.entries.some(
+          (e) =>
+            e.treatment === target.treatment &&
+            e.billedAmount === target.billedAmount &&
+            e.billPage === target.billPage &&
+            e.chargeNature === target.chargeNature
+        );
+        if (alreadyExists) return prev;
+        return { ...prev, entries: reindexSerial([...prev.entries, matchedNew]) };
+      });
+      onToast(`Included "${target.treatment}" in Serial Audit Entries.`, 'info');
+    } else {
+      onChangeDraft((prev) => ({
+        ...prev,
+        entries: reindexSerial(
+          prev.entries.filter(
+            (e) =>
+              !(
+                e.treatment === target.treatment &&
+                e.billedAmount === target.billedAmount &&
+                e.billPage === target.billPage &&
+                e.chargeNature === target.chargeNature
+              )
+          )
+        ),
+      }));
+    }
+    setPendingSaveConfirm(false);
+  };
+
+  const otherChargesPendingTotal = useMemo(
+    () =>
+      otherCharges
+        .filter((o) => o.decision !== 'included')
+        .reduce((s, o) => s + (Number(o.billedAmount) || 0), 0),
+    [otherCharges]
+  );
+
+  const saveValidationIssues = useMemo(() => {
+    const unverifiedOcr = draft.entries.filter(
+      (e) => e.ocrUncertain && !e.manuallyConfirmed
+    ).length;
+    const manualReview = draft.entries.filter(
+      (e) => e.status === 'Pending' && Boolean(e.suggestedMatches?.length)
+    ).length;
+    const mismatchedSections = sectionReconciliations.filter((s) => !s.matched).length;
+    const pendingOther = otherCharges.filter((o) => o.decision === 'pending').length;
+    return {
+      unverifiedOcr,
+      manualReview,
+      mismatchedSections,
+      pendingOther,
+      hasAny: unverifiedOcr + manualReview + mismatchedSections + pendingOther > 0,
+    };
+  }, [draft.entries, sectionReconciliations, otherCharges]);
+
+  const handleSave = async (forceSave = false) => {
     if (savingBill) return;
     if (draft.entries.length === 0) {
       onToast('No entries to save.', 'warning');
       return;
     }
+    if (!forceSave && saveValidationIssues.hasAny) {
+      setPendingSaveConfirm(true);
+      onToast(
+        'Some extracted rows or reconciliation checks need confirmation before Final Save.',
+        'warning'
+      );
+      return;
+    }
+    setPendingSaveConfirm(false);
     const todayIso = new Date().toISOString().slice(0, 10);
     const normalizedEntries = reindexSerial(draft.entries).map((e) => ({
       ...e,
@@ -1054,6 +1471,7 @@ export function NewAuditPage({
     const ok = await onSaveBill(bill);
     if (ok !== false) {
       clearTempFiles();
+      clearTransientDiagnostics();
       setClearedAfterOcrMsg(null);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -1518,7 +1936,7 @@ export function NewAuditPage({
           </div>
         </div>
 
-        {/* Temporary Bill Scan Cross-Check Viewer (in-memory only until extraction completes) */}
+        {/* Temporary Bill Scan Cross-Check Viewer (strictly in-memory until Final Save) */}
         {tempFiles.length > 0 && showBillPreview && activePreviewFile && (
           <div
             className={
@@ -1530,14 +1948,17 @@ export function NewAuditPage({
             <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2 bg-slate-50">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-xs font-semibold text-slate-800">
-                  Temporary Bill Preview (Cleared After Extraction)
+                  Temporary Bill Preview (Browser RAM Only · Cleared on Save)
                 </span>
                 <div className="flex items-center gap-1">
                   {tempFiles.map((f, idx) => (
                     <button
                       key={`${f.name}-tab-${idx}`}
                       type="button"
-                      onClick={() => setPreviewPageIdx(idx)}
+                      onClick={() => {
+                        setPreviewPageIdx(idx);
+                        setPreviewImgDims(null);
+                      }}
                       className={`px-2 py-1 text-xs rounded font-medium ${
                         previewPageIdx === idx
                           ? 'bg-blue-700 text-white'
@@ -1611,6 +2032,16 @@ export function NewAuditPage({
                   <EyeOff className="w-3.5 h-3.5" />
                   <span>Hide Scan</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearTempFiles();
+                    onToast('Temporary scanned bill cleared from memory.', 'info');
+                  }}
+                  className="px-2 py-1 text-xs font-medium text-red-700 hover:text-red-900"
+                >
+                  Clear Scan
+                </button>
               </div>
             </div>
 
@@ -1622,12 +2053,55 @@ export function NewAuditPage({
               }
             >
               {activePreviewFile.type.startsWith('image/') ? (
-                <img
-                  src={activePreviewUrl}
-                  alt={`Uploaded bill page ${previewPageIdx + 1}`}
+                <div
+                  className="relative inline-block self-start"
                   style={{ width: `${previewZoom}%`, maxWidth: 'none' }}
-                  className="rounded border border-slate-300 shadow-xs bg-white self-start"
-                />
+                >
+                  <img
+                    src={activePreviewUrl}
+                    alt={`Uploaded bill page ${previewPageIdx + 1}`}
+                    onLoad={(e) => {
+                      const el = e.currentTarget;
+                      if (el.naturalWidth && el.naturalHeight) {
+                        setPreviewImgDims({ w: el.naturalWidth, h: el.naturalHeight });
+                      }
+                    }}
+                    className="w-full h-auto block rounded border border-slate-300 shadow-xs bg-white"
+                  />
+                  {(() => {
+                    const activeEntry = activeRowIdx !== null ? draft.entries[activeRowIdx] : undefined;
+                    const coords = activeEntry?.sourceCoords;
+                    const region = ocrDiagnostics?.detectedRegions.find(
+                      (r) => r.page === previewPageIdx + 1
+                    );
+                    if (!coords || coords.page !== previewPageIdx + 1 || !previewImgDims) {
+                      return null;
+                    }
+                    // Map OCR space (~2800px height max) back proportionally into preview image percentages
+                    const scaleMax = Math.max(previewImgDims.w, previewImgDims.h);
+                    const normMax = scaleMax > 2800 ? 2800 : scaleMax < 2100 ? Math.min(2400, scaleMax * 2.4) : scaleMax;
+                    const ocrW = Math.round((previewImgDims.w / Math.max(1, scaleMax)) * normMax);
+                    const ocrH = Math.round((previewImgDims.h / Math.max(1, scaleMax)) * normMax);
+                    const effW = Math.max(coords.x1, ocrW);
+                    const effH = Math.max(region?.endY ? region.endY + 120 : coords.y1, ocrH);
+                    const leftPct = Math.max(0, Math.min(95, (coords.x0 / effW) * 100));
+                    const topPct = Math.max(0, Math.min(98, (coords.y0 / effH) * 100));
+                    const widthPct = Math.max(5, Math.min(100 - leftPct, ((coords.x1 - coords.x0) / effW) * 100));
+                    const heightPct = Math.max(1.2, Math.min(20, ((coords.y1 - coords.y0) / effH) * 100));
+                    return (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute border-2 border-blue-600 bg-blue-500/15 rounded-xs"
+                        style={{
+                          left: `${leftPct}%`,
+                          top: `${topPct}%`,
+                          width: `${widthPct}%`,
+                          height: `${heightPct}%`,
+                        }}
+                      />
+                    );
+                  })()}
+                </div>
               ) : (
                 <iframe
                   src={activePreviewUrl}
@@ -1637,6 +2111,177 @@ export function NewAuditPage({
                   }`}
                 />
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible Other Charges / Reconciliation Summary Panel */}
+        {(otherCharges.length > 0 || sectionReconciliations.length > 0 || ocrDiagnostics?.hasContinuation) && (
+          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setOtherPanelOpen((v) => !v)}
+              className="w-full px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-left"
+            >
+              <div className="flex items-center gap-2 flex-wrap">
+                {otherPanelOpen ? (
+                  <ChevronDown className="w-4 h-4 text-slate-600" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-slate-600" />
+                )}
+                <span className="font-display font-bold text-slate-900 text-xs sm:text-sm">
+                  Other Charges / Review &amp; Bill Reconciliation
+                </span>
+                {otherCharges.length > 0 && (
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                    {otherCharges.length} Administrative / Adjustment item(s)
+                  </span>
+                )}
+                {ocrDiagnostics?.hasContinuation && (
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                    Continues on next page
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3 text-xs tabular-nums">
+                <span className="text-slate-600">
+                  Medical: <strong className="text-slate-900">{inr(summary.billed)}</strong>
+                </span>
+                <span className="text-slate-600">
+                  Other: <strong className="text-amber-700">{inr(otherChargesPendingTotal)}</strong>
+                </span>
+                <span className="text-slate-600">
+                  Visible Total:{' '}
+                  <strong className="text-blue-800">
+                    {inr(summary.billed + otherChargesPendingTotal)}
+                  </strong>
+                </span>
+              </div>
+            </button>
+
+            {otherPanelOpen && (
+              <div className="p-4 space-y-3">
+                {otherCharges.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs text-slate-600">
+                      Administrative fees and billing/rupee adjustments are separated from CGHS medical lines so they do not skew clinical ceilings. Choose whether to include or exclude each item:
+                    </div>
+                    <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+                      {otherCharges.map((oc) => (
+                        <div
+                          key={oc.id}
+                          className="px-3 py-2 bg-white flex items-center justify-between gap-3 flex-wrap text-xs"
+                        >
+                          <div className="flex-1 min-w-[200px]">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-mono text-slate-500">P{oc.billPage} · {oc.date}</span>
+                              <span className="font-semibold text-slate-900">{oc.treatment}</span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-medium">
+                                {oc.chargeNature === 'billing_adjustment'
+                                  ? 'Billing Adjustment'
+                                  : 'Administrative'}
+                              </span>
+                              {oc.sectionName && (
+                                <span className="text-[11px] text-slate-500">({oc.sectionName})</span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="font-semibold tabular-nums text-slate-900">
+                            {inr(oc.billedAmount)}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOtherChargeDecision(oc.id, 'included')}
+                              className={`px-2 py-1 rounded text-[11px] font-semibold border ${
+                                oc.decision === 'included'
+                                  ? 'bg-emerald-700 text-white border-emerald-700'
+                                  : 'bg-white text-emerald-800 border-emerald-300 hover:bg-emerald-50'
+                              }`}
+                            >
+                              {oc.decision === 'included' ? 'Included' : 'Include in Audit'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOtherChargeDecision(oc.id, 'excluded')}
+                              className={`px-2 py-1 rounded text-[11px] font-semibold border ${
+                                oc.decision === 'excluded'
+                                  ? 'bg-slate-700 text-white border-slate-700'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              {oc.decision === 'excluded' ? 'Excluded' : 'Exclude'}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {sectionReconciliations.length > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap pt-1">
+                    <span className="text-[11px] font-semibold text-slate-600">Section Totals:</span>
+                    {sectionReconciliations.map((sr, i) => (
+                      <span
+                        key={`${sr.sectionName}-${i}`}
+                        className={`text-[11px] px-2 py-0.5 rounded border tabular-nums ${
+                          sr.matched
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        {sr.sectionName}: Printed {inr(sr.printedTotal)} / Extracted {inr(sr.extractedSum)}
+                        {!sr.matched && ` (Diff ${inr(sr.difference)})`}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Inline Final-Save Validation Warning Banner */}
+        {pendingSaveConfirm && saveValidationIssues.hasAny && (
+          <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex items-start justify-between gap-3 flex-wrap">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+              <div className="text-xs text-amber-900 space-y-1">
+                <div className="font-semibold">
+                  Review needed before Finalizing Bill (Save Draft remains always unlocked):
+                </div>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {saveValidationIssues.unverifiedOcr > 0 && (
+                    <li>{saveValidationIssues.unverifiedOcr} row(s) flagged &ldquo;Verify OCR&rdquo; (click Confirm in Status column).</li>
+                  )}
+                  {saveValidationIssues.manualReview > 0 && (
+                    <li>{saveValidationIssues.manualReview} generic/ambiguous row(s) awaiting manual CGHS selection.</li>
+                  )}
+                  {saveValidationIssues.mismatchedSections > 0 && (
+                    <li>{saveValidationIssues.mismatchedSections} section total mismatch(es) detected vs printed bill.</li>
+                  )}
+                  {saveValidationIssues.pendingOther > 0 && (
+                    <li>{saveValidationIssues.pendingOther} Other Charge item(s) still awaiting Include/Exclude decision.</li>
+                  )}
+                </ul>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingSaveConfirm(false)}
+                className="px-3 py-1.5 bg-white border border-amber-300 text-amber-900 rounded-lg text-xs font-semibold hover:bg-amber-100"
+              >
+                Review Items
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSave(true)}
+                className="px-3 py-1.5 bg-amber-700 text-white rounded-lg text-xs font-semibold hover:bg-amber-800"
+              >
+                Finalize &amp; Save Anyway
+              </button>
             </div>
           </div>
         )}
@@ -1963,18 +2608,48 @@ export function NewAuditPage({
                         <td className={`px-2 py-1.5 font-medium whitespace-nowrap ${statusColor}`}>
                           <div className="flex items-center gap-1.5">
                             <span>{entry.status}</span>
-                            {entry.ocrUncertain && (
-                              <span
-                                title={
-                                  entry.ocrConfidence
-                                    ? `Browser OCR confidence ${entry.ocrConfidence}% — verify text/amount`
-                                    : 'Low OCR confidence — please verify row'
-                                }
-                                className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold"
-                              >
-                                Verify OCR
-                              </span>
+                            {entry.ocrUncertain && !entry.manuallyConfirmed && (
+                              <>
+                                <span
+                                  title={
+                                    entry.reviewReason ||
+                                    (entry.ocrConfidence
+                                      ? `Browser OCR confidence ${entry.ocrConfidence}% — verify text/amount`
+                                      : 'Low OCR confidence — please verify row')
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold"
+                                >
+                                  Verify OCR
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    confirmRowOcrAndRematch(idx);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100 text-[10px] font-semibold"
+                                >
+                                  Confirm
+                                </button>
+                              </>
                             )}
+                            {!entry.ocrUncertain &&
+                              entry.status === 'Pending' &&
+                              entry.suggestedMatches &&
+                              entry.suggestedMatches.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectorEntryIdx(idx);
+                                    setCghsSearch(entry.treatment);
+                                  }}
+                                  title={entry.reviewReason || 'Select exact CGHS procedure'}
+                                  className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-300 hover:bg-blue-100 text-[10px] font-semibold"
+                                >
+                                  Select ({entry.suggestedMatches.length})
+                                </button>
+                              )}
                           </div>
                         </td>
                         <td className="px-2 py-1.5 text-center whitespace-nowrap">
@@ -2042,6 +2717,92 @@ export function NewAuditPage({
             </table>
           </div>
         </div>
+
+        {/* Collapsible OCR Diagnostics Panel (Collapsed by Default, Memory-Only) */}
+        {ocrDiagnostics && (
+          <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setDiagnosticsPanelOpen((v) => !v)}
+              className="w-full px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 text-left text-xs"
+            >
+              <div className="flex items-center gap-2 flex-wrap">
+                {diagnosticsPanelOpen ? (
+                  <ChevronDown className="w-4 h-4 text-slate-600" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-slate-600" />
+                )}
+                <Info className="w-3.5 h-3.5 text-slate-500" />
+                <span className="font-semibold text-slate-800">OCR Diagnostics</span>
+                <span className="text-slate-500 font-mono">
+                  {ocrDiagnostics.documentType} · {ocrDiagnostics.stageLabel}
+                </span>
+                <span className="text-slate-500">
+                  · Excluded {excludedItems.length} non-bill line(s)
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                {diagnosticsPanelOpen ? 'Hide' : 'Inspect (In-Memory Only)'}
+              </span>
+            </button>
+
+            {diagnosticsPanelOpen && (
+              <div className="p-4 space-y-3 text-xs">
+                {ocrDiagnostics.detectedRegions.length > 0 && (
+                  <div>
+                    <div className="font-semibold text-slate-700 mb-1">Detected Table Regions</div>
+                    <div className="grid sm:grid-cols-2 gap-2">
+                      {ocrDiagnostics.detectedRegions.map((reg, i) => (
+                        <div
+                          key={`reg-${i}`}
+                          className="p-2 bg-slate-50 border border-slate-200 rounded text-[11px] font-mono text-slate-700"
+                        >
+                          Page {reg.page}: Y[{reg.startY}..{reg.endY}] · Skew{' '}
+                          {reg.skewCorrectedDeg ?? 0}° · Cols:{' '}
+                          {reg.columnsDetected.join(', ') || 'Auto'}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {excludedItems.length > 0 && (
+                  <div>
+                    <div className="font-semibold text-slate-700 mb-1">
+                      Filtered Metadata / Totals / Headers ({excludedItems.length})
+                    </div>
+                    <div className="max-h-40 overflow-auto border border-slate-200 rounded divide-y divide-slate-100">
+                      {excludedItems.map((ex) => (
+                        <div
+                          key={ex.id}
+                          className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <span className="font-mono text-slate-700 truncate flex-1">
+                            P{ex.billPage}: {ex.rawText}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
+                            {ex.category}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {ocrDiagnostics.rawText && (
+                  <div>
+                    <div className="font-semibold text-slate-700 mb-1">
+                      Raw Extracted Text (Never Saved to Database)
+                    </div>
+                    <pre className="max-h-44 overflow-auto p-2.5 bg-slate-900 text-slate-100 rounded text-[11px] font-mono whitespace-pre-wrap">
+                      {ocrDiagnostics.rawText}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* CGHS Code Selector Modal */}
@@ -2061,6 +2822,52 @@ export function NewAuditPage({
                 <X className="w-5 h-5" />
               </button>
             </div>
+            {(() => {
+              const selEntry = draft.entries[selectorEntryIdx];
+              const suggestions = selEntry?.suggestedMatches || [];
+              if (suggestions.length === 0) return null;
+              return (
+                <div className="mb-3 p-3 bg-blue-50 border border-blue-200 rounded-lg">
+                  <div className="text-xs font-semibold text-blue-900 mb-1.5 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      Suggested CGHS Matches for &ldquo;{selEntry?.treatment}&rdquo; (Confirm manually):
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {suggestions.map((sug) => (
+                      <button
+                        key={`sug-${sug.cghsCode}-${sug.cghsName}`}
+                        type="button"
+                        onClick={() => {
+                          updateEntry(selectorEntryIdx, {
+                            cghsCode: sug.cghsCode,
+                            cghsName: sug.cghsName,
+                            cghsRate: sug.cghsRate,
+                            speciality: sug.speciality,
+                            status: 'Matched',
+                            confidence: 'Manual Select',
+                            manuallyConfirmed: true,
+                          });
+                          onLogAudit(
+                            'CGHS_MANUAL_MATCH',
+                            `Entry ${selectorEntryIdx + 1}: ${sug.cghsCode}`
+                          );
+                          setSelectorEntryIdx(null);
+                        }}
+                        className="px-2.5 py-1 bg-white hover:bg-blue-100 border border-blue-300 rounded text-xs text-slate-800 flex items-center gap-1.5"
+                      >
+                        <span className="font-mono font-semibold text-blue-800">{sug.cghsCode}</span>
+                        <span className="truncate max-w-[240px]">{sug.cghsName}</span>
+                        <span className="font-semibold text-emerald-700 tabular-nums">
+                          {formatRate(sug.cghsRate)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
             <input
               type="text"
               value={cghsSearch}
@@ -2107,8 +2914,10 @@ export function NewAuditPage({
                                 cghsCode: r.cghs_code,
                                 cghsName: r.procedure_name,
                                 cghsRate: r.rate,
+                                speciality: r.speciality_classification,
                                 status: 'Matched',
                                 confidence: 'Manual Select',
+                                manuallyConfirmed: true,
                               });
                               onLogAudit(
                                 'CGHS_MANUAL_MATCH',

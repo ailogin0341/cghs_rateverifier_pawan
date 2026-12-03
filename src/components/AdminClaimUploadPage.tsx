@@ -24,6 +24,7 @@ import {
   ClaimRejectedRow,
   ToastType,
 } from '../types/cghs';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 
 interface AdminClaimUploadPageProps {
   portalRole?: 'admin' | 'user';
@@ -118,14 +119,17 @@ export function AdminClaimUploadPage({
     setHistoryError(null);
     try {
       const resp = await sbFetch(`${apiBase}/history`);
-      const data = (await resp.json()) as {
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         error?: string;
         history?: ClaimImportHistoryItem[];
         stats?: ClaimPortalStats;
-      };
-      if (!resp.ok || !data.ok) {
-        setHistoryError(data.error || 'Unable to fetch claim import history.');
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson || !data.ok) {
+        setHistoryError(
+          extractSafeApiError(resp, data, rawText, 'Unable to fetch claim import history.')
+        );
         return;
       }
       setHistory(Array.isArray(data.history) ? data.history : []);
@@ -150,13 +154,17 @@ export function AdminClaimUploadPage({
           method: 'POST',
           body: JSON.stringify({ fileName, fileBase64, mode }),
         });
-        const data = (await resp.json()) as ClaimPreviewResponse & { error?: string };
-        if (!resp.ok || !data.ok) {
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<
+          ClaimPreviewResponse & { error?: string }
+        >(resp);
+        if (!resp.ok || !isJson || !parsedData || !parsedData.ok) {
           setPreview(null);
-          setErrorMsg(data.error || 'Failed to validate Excel file.');
+          setErrorMsg(
+            extractSafeApiError(resp, parsedData, rawText, 'Failed to validate Excel file.')
+          );
           return;
         }
-        setPreview(data);
+        setPreview(parsedData);
       } catch (err) {
         setPreview(null);
         setErrorMsg(
@@ -249,10 +257,17 @@ export function AdminClaimUploadPage({
           confirmRejectedImport,
         }),
       });
-      const data = (await resp.json()) as ClaimImportResponse;
+      const { data: parsedData, rawText, isJson } =
+        await safeParseJsonResponse<ClaimImportResponse>(resp);
+      const data = parsedData ?? ({} as ClaimImportResponse);
 
-      if (!resp.ok || !data.ok) {
-        const msg = data.error || 'Import failed. Existing records remain safe.';
+      if (!resp.ok || !isJson || !data.ok) {
+        const msg = extractSafeApiError(
+          resp,
+          data,
+          rawText,
+          'Import failed. Existing records remain safe.'
+        );
         setErrorMsg(msg);
         if (Array.isArray(data.rejectedRows) && data.rejectedRows.length > 0) {
           setLastImportResult({
@@ -366,9 +381,16 @@ export function AdminClaimUploadPage({
       const resp = await sbFetch(`/api/admin/claims/history/${encodeURIComponent(item.id)}`, {
         method: 'DELETE',
       });
-      const data = (await resp.json()) as { ok?: boolean; error?: string };
-      if (!resp.ok || !data.ok) {
-        onToast(data.error || 'Failed to delete claim upload batch.', 'error');
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        error?: string;
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson || !data.ok) {
+        onToast(
+          extractSafeApiError(resp, data, rawText, 'Failed to delete claim upload batch.'),
+          'error'
+        );
         return;
       }
       setConfirmDeleteBatchId(null);

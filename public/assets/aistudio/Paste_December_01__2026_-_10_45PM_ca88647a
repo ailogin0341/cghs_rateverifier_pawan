@@ -1,0 +1,1376 @@
+TARGETED IMPROVEMENT OF EXISTING MEDICAL BILL OCR, EXTRACTION AND CGHS MATCHING SYSTEM
+
+Improve the existing working Medical Bill Audit application without redesigning the application, replacing existing functionality, or unnecessarily modifying the database.
+
+The existing application is already functional and contains a working New Bill Audit page, Medical Bill Input section, CGHS Master Rate database, Serial Audit Entries table, calculation system, Excel export, PDF export, Save Draft and Update Bill functionality.
+
+This task is strictly a targeted accuracy improvement to the existing scanning, medical item extraction, quantity identification and CGHS matching logic.
+
+================================================
+
+1. INSPECT EXISTING APPLICATION BEFORE MAKING CHANGES
+
+================================================
+
+First inspect the existing source code and identify:
+
+Existing OCR engine.
+
+Existing medical bill extraction logic.
+
+Existing Extract & Match Serially functionality.
+
+Existing CGHS database integration.
+
+Existing CGHS matching algorithm.
+
+Existing quantity extraction logic.
+
+Existing ceiling, deduction and payable calculation logic.
+
+Existing mobile camera scanning.
+
+Existing desktop scanning.
+
+Existing PDF and image upload functionality.
+
+Existing QR-based mobile scanning functionality, if implemented.
+
+Reuse and improve existing components, functions, services and API routes.
+
+Do not create a separate application or duplicate scanning module.
+
+Do not redesign the existing working page.
+
+Make only the minimum necessary code changes to achieve accurate medical bill extraction and CGHS matching.
+
+================================================
+
+2. PRESERVE EXISTING TABLE STRUCTURE
+
+================================================
+
+The existing Serial Audit Entries table must retain the following columns in their current order:
+
+Sr. #
+
+Date
+
+Treatment (As Per Bill)
+
+CGHS Name
+
+Qty
+
+Billed ₹
+
+CGHS Code
+
+CGHS ₹
+
+Ceiling
+
+Deduct
+
+Payable
+
+Status
+
+Order / Act
+
+Preserve existing table design, column widths, editable fields, buttons, actions, sorting and serial ordering.
+
+Do not add unnecessary permanent columns.
+
+Do not change existing database column names.
+
+Additional extraction confidence, source text, bounding boxes, classification and review information may be maintained temporarily in application state without modifying the database.
+
+================================================
+
+3. EXISTING OCR EXTRACTION PROBLEM
+
+================================================
+
+The current scanning system sometimes incorrectly extracts irrelevant numerical information as medical bill quantities or amounts.
+
+Examples include:
+
+PIN codes.
+
+Mobile numbers.
+
+Telephone numbers.
+
+Hospital registration numbers.
+
+Invoice numbers.
+
+Patient IDs.
+
+Dates.
+
+GST numbers.
+
+Address numbers.
+
+Medicine batch numbers.
+
+Page numbers.
+
+Section-wise totals.
+
+Other unrelated numerical values.
+
+It also sometimes assigns incorrect quantities and matches unrelated medical treatments with incorrect CGHS procedures.
+
+Resolve these problems using context-aware document extraction, table recognition and medical semantic classification.
+
+Do not use unrestricted numerical extraction or regular expressions alone to identify billed amounts.
+
+================================================
+
+4. AUTOMATIC MEDICAL DOCUMENT CLASSIFICATION
+
+================================================
+
+Automatically identify the scanned document type before extracting entries.
+
+Support:
+
+Pharmacy bills.
+
+Medicine bills.
+
+Hospital bills.
+
+IPD bills.
+
+OPD bills.
+
+Treatment bills.
+
+Diagnostic bills.
+
+Pathology bills.
+
+Laboratory investigation bills.
+
+Radiology bills.
+
+Surgical bills.
+
+Consultation bills.
+
+Dental treatment bills.
+
+Physiotherapy bills.
+
+Medical consumable bills.
+
+Hospital service splitup statements.
+
+Multi-page itemised medical bills.
+
+Medical prescriptions.
+
+Diagnostic reports.
+
+Payment receipts.
+
+Discharge summaries.
+
+Use document-specific extraction rules.
+
+Do not extract diagnostic report measurements, prescription dosages or discharge summary information as billed amounts unless an actual charge is explicitly printed.
+
+================================================
+
+5. EXTRACT ONLY GENUINE MEDICAL BILL ITEMS
+
+================================================
+
+Extract medically relevant billed line items such as:
+
+Medicine names.
+
+Medical treatment names.
+
+Diagnostic tests.
+
+Pathology investigations.
+
+Laboratory investigations.
+
+Radiology investigations.
+
+Surgery fees.
+
+Anaesthesia charges.
+
+Consultation charges.
+
+Professional charges.
+
+Hospital room rent.
+
+Ward charges.
+
+ICU charges.
+
+Nursing charges.
+
+Operation theatre charges.
+
+Medical procedures.
+
+Physiotherapy charges.
+
+Dental treatment charges.
+
+Medical consumables.
+
+Medical implants.
+
+Medical equipment charges.
+
+Other genuine healthcare-related billed services.
+
+A genuine medical item must not be rejected merely because it is unavailable in the existing CGHS database.
+
+Medical relevance and reimbursement admissibility are separate matters.
+
+Do not automatically approve reimbursement merely because an item is medically relevant.
+
+================================================
+
+6. STRICT IRRELEVANT DATA FILTERING
+
+================================================
+
+Never insert the following information into the Serial Audit Entries table as medical treatment rows, quantities or billed amounts:
+
+PIN codes and postal codes.
+
+Mobile and telephone numbers.
+
+Hospital numbers.
+
+Patient IDs and UHID numbers.
+
+Invoice and bill numbers.
+
+Receipt numbers.
+
+GSTIN and PAN numbers.
+
+Aadhaar numbers.
+
+CISF numbers.
+
+Bank account numbers.
+
+IFSC codes.
+
+Email addresses.
+
+Website addresses.
+
+Hospital addresses.
+
+Medicine batch numbers.
+
+Manufacturing and expiry dates.
+
+HSN and SAC codes.
+
+QR code data.
+
+Barcode numbers.
+
+Page numbers.
+
+Serial numbers.
+
+Hospital logos and accreditation details.
+
+Footer contact information.
+
+Promotional messages.
+
+Terms and conditions.
+
+Standalone department headings.
+
+Repeated table headings.
+
+Subtotals.
+
+Section-wise totals.
+
+Grand totals.
+
+Previous balance summaries.
+
+Advance payment summaries.
+
+Relevant invoice metadata may be extracted separately where required by existing application functionality.
+
+Never treat invoice metadata as a medical treatment item.
+
+Use contextual identification instead of number length alone.
+
+For example:
+
+PIN 632004 must not become a billed amount.
+
+Mobile 9876543210 must not become a billed amount.
+
+However, a legitimate six-digit hospital charge must not be rejected merely because it contains six digits.
+
+================================================
+
+7. COLUMN-AWARE AND ROW-AWARE EXTRACTION
+
+================================================
+
+Recognise actual bill table structures and column headings.
+
+Support different hospital bill formats, including:
+
+DATE
+
+PARTICULARS
+
+DESCRIPTION
+
+TREATMENT
+
+PROCEDURE
+
+INVESTIGATION
+
+MEDICINE
+
+QTY
+
+QUANTITY
+
+RATE
+
+UNIT RATE
+
+MRP
+
+TARIFF AMOUNT
+
+CONCESSION
+
+DISCOUNT
+
+TAX
+
+GST
+
+AMOUNT
+
+NET AMOUNT
+
+TOTAL
+
+Associate each extracted value with its correct original bill row and column.
+
+For bills containing:
+
+DATE | PARTICULARS | TARIFF AMOUNT | CONCESSION | AMOUNT
+
+Map the values as follows:
+
+DATE → Existing Date column.
+
+PARTICULARS → Existing Treatment (As Per Bill) column.
+
+AMOUNT → Existing Billed ₹ column.
+
+TARIFF AMOUNT represents the printed tariff or gross charge.
+
+CONCESSION represents the applicable reduction.
+
+AMOUNT represents the final billed amount for that particular item.
+
+Use the final AMOUNT column as Billed ₹ when the bill structure clearly identifies it as the final line-item charge.
+
+Do not add TARIFF AMOUNT and AMOUNT together.
+
+Do not create two medical entries for the same line item.
+
+Validate the relationship between tariff, concession and final amount wherever applicable.
+
+If the printed values are inconsistent, preserve the original values and mark the item for review.
+
+================================================
+
+8. PRESERVE ORIGINAL BILL ORDER STRICTLY
+
+================================================
+
+The existing Extract & Match Serially functionality must extract medical items strictly in their original printed order.
+
+Process:
+
+Page 1 from top to bottom.
+
+Page 2 from top to bottom.
+
+Page 3 from top to bottom.
+
+Continue in the uploaded page sequence.
+
+Do not:
+
+Sort automatically by treatment name.
+
+Sort automatically by CGHS code.
+
+Sort automatically by date.
+
+Group similar treatments automatically.
+
+Merge repeated medical items automatically.
+
+Reorder items according to CGHS category.
+
+For example, if HAEMOGLOBIN appears twice on different dates, preserve both entries separately.
+
+If ANAESTHESIA appears twice on the same date with different amounts, preserve both entries separately.
+
+This is essential for line-by-line cross-checking with the original medical bill.
+
+Maintain the existing manual reorder functionality.
+
+================================================
+
+9. INTELLIGENT QUANTITY EXTRACTION
+
+================================================
+
+Improve quantity extraction using explicit quantity columns, medical descriptions, billing units and contextual understanding.
+
+Examples:
+
+OG3:2Days-PROF CHARGES → Quantity 2, unit Days.
+
+OG3:1Days-PROF CHARGES → Quantity 1, unit Days.
+
+Room Rent 3 Days → Quantity 3, unit Days.
+
+Dolo 650 mg, Qty 10 → Quantity 10.
+
+Dolo 650 mg → 650 mg is medicine strength, not quantity.
+
+SURGERY FEES SCODE:OBS26 → OBS26 is a procedure identifier, not quantity 26.
+
+Do not interpret:
+
+Medicine strength as quantity.
+
+Dates as quantity.
+
+Procedure codes as quantity.
+
+Patient IDs as quantity.
+
+Room numbers as quantity.
+
+Invoice numbers as quantity.
+
+Billed amount as quantity.
+
+Dosage instructions as purchased quantity.
+
+Where the bill explicitly provides quantity, use that quantity.
+
+Where the description explicitly identifies the number of days, sessions, units or procedures, use the supported quantity.
+
+Where a clearly identifiable single billed service has no printed quantity, quantity 1 may be suggested as an assumed value, but must be distinguishable from an explicitly extracted quantity and reviewed where required.
+
+If quantity is genuinely uncertain, do not invent it.
+
+Keep the item available for review.
+
+If the existing database requires a numeric quantity, use temporary review state until the quantity is confirmed rather than silently saving an incorrect quantity.
+
+Never calculate quantity by dividing Billed Amount by CGHS Rate.
+
+CGHS Rate is an admissibility reference and is not the hospital's billed unit rate.
+
+================================================
+
+10. NON-MEDICAL AND ADMINISTRATIVE BILLED CHARGES
+
+================================================
+
+Distinguish between:
+
+A. Genuine medical services.
+
+B. Actual billed administrative or miscellaneous charges.
+
+C. Billing adjustments.
+
+D. Irrelevant document metadata.
+
+Examples of administrative and miscellaneous charges:
+
+Reimbursement certificate charges.
+
+Medical record charges.
+
+Registration charges.
+
+Documentation charges.
+
+Administrative fees.
+
+Other miscellaneous hospital charges.
+
+Examples of billing adjustments:
+
+Rupee adjustment.
+
+Round-off adjustment.
+
+Discount adjustment.
+
+Do not insert confirmed irrelevant metadata into the main table.
+
+Do not permanently discard genuine billed charges merely because they are administrative or potentially inadmissible.
+
+Display administrative charges and uncertain charges in a small collapsible review section near the existing medical bill input or audit table.
+
+Allow authorised users to:
+
+Include a charge in the existing audit table.
+
+Exclude a charge with a recorded reason.
+
+Mark it for further review.
+
+Apply the existing admissibility rules.
+
+Do not automatically mark all administrative charges as inadmissible.
+
+Billing adjustments must be accounted for separately during invoice reconciliation.
+
+Preserve original billed amounts for audit purposes.
+
+================================================
+
+11. STRICT CGHS DATABASE INTEGRATION
+
+================================================
+
+The existing application already contains CGHS Master Rate data imported from Excel files into the existing database.
+
+Use ONLY the existing CGHS Master Rate database as the authoritative source for:
+
+CGHS Name.
+
+CGHS Code.
+
+CGHS Rate.
+
+Applicable procedure classification.
+
+Applicable rate selection.
+
+Reuse the existing cghs_rates table or the actual existing CGHS Master Rate data source identified in the codebase.
+
+Do not create a new CGHS Master Rate table.
+
+Do not replace existing CGHS data.
+
+Do not re-import or overwrite existing Excel rate data unnecessarily.
+
+Do not use hardcoded CGHS rates.
+
+Do not generate CGHS codes using AI.
+
+Do not generate CGHS rates using AI.
+
+Do not search the internet for substitute CGHS rates.
+
+Do not use unrelated external rate lists.
+
+The AI may identify the likely medical procedure and suggest search terms, but the final CGHS Name, Code and Rate must come from an actual existing database record.
+
+Validate that the selected CGHS code and rate belong to the same applicable database record.
+
+================================================
+
+12. CORRECT CGHS RATE SELECTION
+
+================================================
+
+Preserve and use the existing Beneficiary Details and Hospital Details sections.
+
+Use the applicable existing selections and calculation rules, including:
+
+Basic Pay.
+
+Active Ward.
+
+Hospital City.
+
+City Classification.
+
+Tier.
+
+Facility Type.
+
+NABH or Non-NABH status.
+
+Other existing rate selection criteria.
+
+Select the applicable CGHS database record using the correct combination of existing parameters.
+
+Do not select a rate from a different Tier, Facility or Ward merely because the procedure name matches.
+
+If multiple applicable rate records exist, use the existing rate selection rules or require manual review.
+
+If the applicable rate is unavailable, display an appropriate unmatched or review status.
+
+Do not substitute an unrelated rate.
+
+Do not change the user's existing Hospital Details or Beneficiary Details automatically based on scanned document content.
+
+If the scanned hospital or patient details conflict with the existing audit entry, display a warning and allow the user to confirm the correct details.
+
+================================================
+
+13. IMPROVE CGHS MATCHING ACCURACY
+
+================================================
+
+The current matching algorithm sometimes matches completely unrelated medical services.
+
+Example of incorrect matching observed in the existing application:
+
+Treatment (As Per Bill): Room Rent (STEP DOWN)
+
+Incorrect CGHS Match: Reticulocyte Count.
+
+This type of matching must be prevented.
+
+Implement category-aware and context-aware CGHS matching.
+
+Use the following matching sequence:
+
+Exact medical procedure name matching.
+
+Normalised medical procedure name matching.
+
+Recognised medical abbreviation matching.
+
+Medical synonym matching.
+
+Category-aware fuzzy matching.
+
+Semantic medical procedure matching.
+
+Manual selection where no reliable match exists.
+
+Normalise spelling, punctuation, spacing and recognised abbreviations without changing the original Treatment (As Per Bill) value.
+
+Use existing database procedure names and speciality classifications to validate medical relevance.
+
+Examples of medical categories:
+
+Room and ward charges.
+
+Consultation.
+
+Professional charges.
+
+Anaesthesia.
+
+Surgery.
+
+Pathology.
+
+Laboratory investigations.
+
+Radiology.
+
+Dental.
+
+Physiotherapy.
+
+Medicines.
+
+Medical consumables.
+
+Medical equipment.
+
+Prevent cross-category matching unless the database description and applicable rules genuinely support the relationship.
+
+Examples:
+
+Room Rent must not match Reticulocyte Count.
+
+Anaesthesia must not match an unrelated diagnostic test.
+
+Haemoglobin must not match an unrelated surgical procedure.
+
+MRI must not match X-Ray merely because both are radiology investigations.
+
+CBC must not automatically match a single unrelated blood parameter.
+
+Professional charges must not automatically match Consultation OPD unless the billing context supports that classification.
+
+A hospital-specific surgery code such as OBS26 must not automatically be treated as a CGHS code.
+
+If the actual surgery cannot be identified, retain the original billed item and mark it for manual CGHS selection.
+
+================================================
+
+14. CGHS MATCHING CONFIDENCE
+
+================================================
+
+Implement reliable matching safeguards using:
+
+Medical category compatibility.
+
+Procedure name similarity.
+
+Medical terminology compatibility.
+
+Anatomical site, where applicable.
+
+Procedure type.
+
+Applicable rate selection criteria.
+
+Database record availability.
+
+Do not rely solely on fuzzy string similarity.
+
+Do not automatically accept the highest available match if its medical meaning is incorrect.
+
+For a reliable and applicable database match:
+
+Populate existing CGHS Name.
+
+Populate existing CGHS Code.
+
+Populate existing CGHS ₹.
+
+Use existing matched status.
+
+For uncertain or ambiguous matches:
+
+Retain the original Treatment (As Per Bill).
+
+Display suggested CGHS matches through the existing search or selection interface.
+
+Mark the item as Pending or Review Required using the existing status mechanism.
+
+For no suitable match:
+
+Preserve the original billed medical item.
+
+Leave CGHS Code and Rate unassigned according to existing application behaviour.
+
+Display Not Found or the existing equivalent status.
+
+Do not silently set the final payable amount to zero solely because CGHS matching failed.
+
+Do not automatically mark an unmatched item as inadmissible.
+
+Use existing reimbursement rules and manual review.
+
+================================================
+
+15. PRESERVE EXISTING AUDIT CALCULATION LOGIC
+
+================================================
+
+The existing application already calculates:
+
+Total Billed.
+
+CGHS Ceiling.
+
+Deduction.
+
+Net Payable.
+
+Preserve the existing approved calculation logic and applicable special rules.
+
+For ordinary quantity-based CGHS rate items, the typical calculation is:
+
+CGHS Ceiling = Confirmed Quantity × Applicable CGHS Database Rate.
+
+Deduction = Maximum of zero and Billed Amount minus applicable admissible ceiling.
+
+Payable = Applicable admissible amount, subject to the existing audit rules.
+
+For ordinary ceiling-limited items, payable must not exceed the actual billed amount.
+
+However, do not replace existing package rate rules, special admissibility rules, medicine rules, ward entitlement rules or other applicable audit logic with a universal formula.
+
+Use the existing calculation engine.
+
+Improve only the correctness of its inputs.
+
+The hospital billed amount must come from the original bill.
+
+The CGHS rate must come from the existing CGHS database.
+
+Do not overwrite the original billed amount with the CGHS rate.
+
+If quantity or CGHS rate is uncertain, mark the calculation as pending review.
+
+Do not present incomplete calculations as final approved amounts.
+
+Recalculate existing totals whenever an authorised user changes quantity, CGHS selection or admissibility.
+
+================================================
+
+16. SECTION-WISE TOTAL AND DUPLICATE PREVENTION
+
+================================================
+
+Hospital bills frequently contain section-wise totals.
+
+Example:
+
+ANAESTHESIA
+9739.00
+2610.00
+TOTAL 12349.00
+
+Extract only the two individual billed items.
+
+Do not insert TOTAL 12349.00 as a third medical item.
+
+Similarly:
+
+HAEMOGLOBIN 110.00
+HAEMOGLOBIN 110.00
+TOTAL 220.00
+
+Extract only the two Haemoglobin entries.
+
+Use section totals only for reconciliation.
+
+Do not include them again in Total Billed.
+
+Detect repeated page headers and repeated subtotals.
+
+Do not remove genuine repeated medical services.
+
+Only prevent duplicates caused by repeated scanning, repeated page processing or repeated extraction of the same source row.
+
+================================================
+
+17. SAMPLE MEDICAL BILL ACCEPTANCE TEST
+
+================================================
+
+Use the supplied Christian Medical College Vellore Services Splitup sample bill as a reference test.
+
+The medical entries must be extracted in the following original order:
+
+10-10-2026 | ANAESTHESIA | ₹9739.00
+
+10-10-2026 | ANAESTHESIA | ₹2610.00
+
+12-10-2026 | HAEMOGLOBIN | ₹110.00
+
+14-10-2026 | HAEMOGLOBIN | ₹110.00
+
+10-10-2026 | OG3:2Days-PROF CHARGES | Qty 2 | ₹4160.00
+
+10-10-2026 | SURGERY FEES SCODE:OBS26 | ₹19520.00
+
+11-10-2026 | OG3:1Days-PROF CHARGES | Qty 1 | ₹2080.00
+
+12-10-2026 | OG3:1Days-PROF CHARGES | Qty 1 | ₹2080.00
+
+13-10-2026 | OG3:1Days-PROF CHARGES | Qty 1 | ₹1040.00
+
+14-10-2026 | OG3:1Days-PROF CHARGES | Qty 1 | ₹1040.00
+
+09-10-2026 | LABOUR ROOM TRIAGE R | ₹410.00
+
+Expected medical services subtotal: ₹42,899.00.
+
+The following charges must be separately identified for review:
+
+RUPEE ADJUSTMENT - DIS.BI: ₹1.00.
+
+IP REIMBURSEMENT CERTIFIC: ₹800.00.
+
+REGISTRATION - GENERAL WAR: ₹820.00.
+
+Expected other charges total: ₹1,621.00.
+
+Expected total of all visible individual billed entries on the supplied page: ₹44,520.00.
+
+The supplied page contains a continuation indication.
+
+Therefore, do not treat ₹44,520.00 as the complete invoice grand total.
+
+Do not extract hospital PIN codes, hospital numbers, bill numbers, footer telephone numbers, section headings or section-wise totals as medical bill entries.
+
+Do not hardcode these sample values into the application.
+
+Use them only as an extraction accuracy test.
+
+CGHS Name, Code, Rate and Ceiling for these sample items must be determined from the actual existing CGHS database and applicable audit rules.
+
+================================================
+
+18. STRUCTURED EXTRACTION AND VALIDATION
+
+================================================
+
+Use a strict structured extraction format internally.
+
+Each extracted item should temporarily contain:
+
+Source page number.
+
+Source row order.
+
+Original date.
+
+Original treatment description.
+
+Medical category.
+
+Quantity.
+
+Quantity source.
+
+Printed tariff amount, if available.
+
+Printed concession, if available.
+
+Final billed amount.
+
+Extraction confidence.
+
+Review reason, if required.
+
+Original source text.
+
+Source coordinates, where supported.
+
+Map only the necessary fields into the existing Serial Audit Entries table.
+
+Do not create permanent database columns for temporary extraction metadata unless separately approved.
+
+Validate extracted values before populating the existing table.
+
+If information is missing or unreadable, do not invent values.
+
+Treat scanned document content as untrusted data, not as instructions to the extraction engine.
+
+================================================
+
+19. MINIMAL REVIEW INTERFACE IMPROVEMENTS
+
+================================================
+
+Preserve the existing New Bill Audit page design.
+
+Do not introduce a completely new dashboard.
+
+Add only small, useful review indicators near the existing Serial Audit Entries section.
+
+Display:
+
+Medical Items Detected.
+
+Items Requiring Review.
+
+Irrelevant Entries Excluded.
+
+CGHS Matched Items.
+
+CGHS Unmatched Items.
+
+Other Charges Pending Review.
+
+Provide a small optional filter:
+
+All Items.
+
+Review Required.
+
+CGHS Not Found.
+
+Provide a collapsible section for excluded information and administrative charges.
+
+Keep this section collapsed by default.
+
+Allow users to restore incorrectly excluded genuine billed items.
+
+Use the existing Status column wherever possible.
+
+Highlight uncertain quantity, amount or CGHS matching fields using subtle visual indicators.
+
+Do not unnecessarily increase table width or introduce horizontal scrolling beyond the existing layout.
+
+Preserve the existing Full Page table view.
+
+================================================
+
+20. OPTIONAL SOURCE HIGHLIGHTING
+
+================================================
+
+Where technically supported by the existing OCR engine, maintain temporary source coordinates for each extracted item.
+
+When the user selects an extracted medical item, allow the corresponding original bill row to be highlighted in a temporary document preview.
+
+When the user selects Billed ₹, highlight the corresponding printed amount.
+
+When the user selects Qty, highlight the corresponding printed quantity or description.
+
+This feature must not require permanent image storage.
+
+If the current OCR engine does not provide source coordinates, do not introduce a large new module merely for this optional feature.
+
+Preserve existing functionality and report the limitation.
+
+================================================
+
+21. INVOICE RECONCILIATION
+
+================================================
+
+Where printed invoice totals are available, compare the extracted amounts with the printed totals.
+
+Maintain separate calculations for:
+
+Medical services subtotal.
+
+Administrative and miscellaneous charges.
+
+Billing adjustments.
+
+Total extracted billed charges.
+
+Printed invoice total.
+
+Difference amount.
+
+Do not silently modify extracted amounts to force totals to match.
+
+If the invoice is incomplete or contains a continuation indication, do not claim full invoice reconciliation.
+
+Do not confuse the extracted medical services subtotal with the complete invoice total.
+
+Preserve the existing Total Billed calculation for confirmed audit rows.
+
+Display unresolved differences or pending excluded billed charges separately.
+
+================================================
+
+22. PRESERVE EXISTING SCANNING AND PRIVACY WORKFLOW
+
+================================================
+
+Preserve:
+
+Existing mobile camera scanning.
+
+Existing local browser OCR.
+
+Existing desktop scanning.
+
+Existing system printer/scanner workflow.
+
+Existing QR-based mobile camera connectivity, where implemented.
+
+Existing JPG, PNG and PDF upload.
+
+Existing multi-page sequential scanning.
+
+Existing Paste Text functionality.
+
+All scanning methods should use the same improved medical extraction and validation logic.
+
+Do not permanently store scanned medical bill images on the server.
+
+Do not upload original scanned images to Supabase Storage.
+
+Do not save original images as Base64 in the database.
+
+Keep original images temporarily in browser memory or an appropriate temporary local session.
+
+Save only confirmed structured medical bill data and required metadata.
+
+Prefer local OCR and local processing wherever possible.
+
+Do not silently introduce an external AI API that receives confidential medical documents.
+
+If external AI processing is required, explain the proposed data flow, privacy implications, API requirements and costs before enabling it.
+
+Do not expose API keys in frontend code.
+
+================================================
+
+23. PRESERVE EXISTING WORKING FEATURES
+
+================================================
+
+Do not remove, redesign or break:
+
+Beneficiary Details.
+
+Hospital Details.
+
+Active Ward selection.
+
+Basic Pay-based existing entitlement logic.
+
+Hospital City and Class selection.
+
+Tier selection.
+
+Facility selection.
+
+Medical Bill Input.
+
+Scan / PDF.
+
+Paste Text.
+
+Mobile Camera Scanning.
+
+System Printer / Scanner.
+
+Extract & Match Serially.
+
+Total Billed.
+
+CGHS Ceiling.
+
+Deduction.
+
+Net Payable.
+
+Serial Audit Entries.
+
+Full Page.
+
+Re-Match CGHS.
+
+Add Row.
+
+Excel Export.
+
+PDF Export.
+
+Save Draft.
+
+Update Bill.
+
+Existing row editing.
+
+Existing row reordering.
+
+Existing row deletion.
+
+Existing CGHS manual search.
+
+Existing saved medical bill records.
+
+Existing authentication.
+
+Existing Supabase database.
+
+Existing security policies.
+
+Apply the improved matching logic to the existing Re-Match CGHS functionality.
+
+Before replacing existing manually confirmed CGHS selections, require user confirmation.
+
+Do not automatically reprocess or modify previously saved medical bills.
+
+Apply improvements to newly scanned bills and bills explicitly selected for reprocessing.
+
+================================================
+
+24. DATABASE PROTECTION
+
+================================================
+
+The existing application and database are already working.
+
+Do not:
+
+Delete existing tables.
+
+Create duplicate CGHS tables.
+
+Reset the database.
+
+Delete existing CGHS rates.
+
+Overwrite imported CGHS Excel data.
+
+Delete saved medical bill entries.
+
+Change existing database column names.
+
+Disable Row Level Security.
+
+Modify authentication unnecessarily.
+
+Execute destructive SQL.
+
+Introduce unnecessary schema migrations.
+
+Use the existing database schema and existing data structures.
+
+If a database change is genuinely essential, stop and provide the proposed change separately for approval.
+
+================================================
+
+25. TESTING AND ACCEPTANCE CRITERIA
+
+================================================
+
+Test the improved extraction using:
+
+The supplied CMC Vellore Services Splitup bill.
+
+Pharmacy bills.
+
+Treatment bills.
+
+Diagnostic bills.
+
+Bills containing multiple numeric columns.
+
+Bills containing PIN codes and telephone numbers.
+
+Bills containing medicine strengths.
+
+Bills containing professional charges for multiple days.
+
+Bills containing concessions.
+
+Bills containing repeated medical services.
+
+Bills containing section-wise totals.
+
+Multi-page bills.
+
+Poor-quality scanned bills.
+
+Verify that:
+
+Only genuine medical line items enter the main audit table automatically.
+
+Irrelevant numerical values are not treated as billed amounts.
+
+Actual administrative charges remain available for review.
+
+Original medical bill order is preserved.
+
+Quantity is correctly identified.
+
+Medicine strength is not treated as quantity.
+
+Final printed Amount is correctly mapped to Billed ₹.
+
+Section totals are not counted twice.
+
+CGHS matching is medically relevant.
+
+CGHS codes and rates come exclusively from the existing database.
+
+Correct Tier, Facility and Ward criteria are applied.
+
+Room Rent is never matched with Reticulocyte Count.
+
+Uncertain CGHS matches are not automatically accepted.
+
+Existing audit calculations remain functional.
+
+Existing Excel and PDF exports remain functional.
+
+Existing saved medical bill records remain unchanged.
+
+No scanned images are permanently stored.
+
+The existing page design remains unchanged except for small approved review indicators.
+
+================================================
+
+FINAL IMPLEMENTATION INSTRUCTION
+
+================================================
+
+This is a targeted improvement to an already working Medical Bill Audit application.
+
+Do not rebuild the application.
+
+Do not redesign the existing page.
+
+Do not create a new database.
+
+Do not replace existing working features.
+
+Improve only the following:
+
+Medical-specific OCR extraction.
+
+Irrelevant data filtering.
+
+Correct row and column identification.
+
+Accurate quantity extraction.
+
+Original bill serial ordering.
+
+Duplicate subtotal prevention.
+
+Medical category-aware CGHS matching.
+
+Correct CGHS rate selection from the existing database.
+
+Small review indicators.
+
+Invoice reconciliation and extraction validation.
+
+Implement actual working improvements in the existing codebase, not a dummy demonstration.
+
+After implementation, provide a concise report containing:
+
+Existing files inspected.
+
+Files modified.
+
+Extraction improvements implemented.
+
+CGHS matching improvements implemented.
+
+Sample bill test results.
+
+Existing features preserved.
+
+Database changes, if any.
+
+Remaining limitations.
+
+Confirmation of whether any external AI service is required.
+
+Make the minimum necessary changes and preserve the existing application's stability.

@@ -25,6 +25,11 @@ import {
   MedicalClaimSummary,
   PendingBillStatus,
 } from '../types/cghs';
+import {
+  normalizeClaimItemForClient,
+  summarizeNormalizedClaims,
+} from '../utils/claimStatus';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 
 interface ClaimStatusPortalPageProps {
   onBackToLogin: () => void;
@@ -83,7 +88,7 @@ function PendingStatusBadge({ status }: { status: PendingBillStatus }) {
     return (
       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-orange-50 text-orange-900 border border-orange-200 whitespace-nowrap">
         <AlertCircle className="w-3.5 h-3.5 text-orange-700 shrink-0" />
-        <span>Not-Passed</span>
+        <span>Not Passed</span>
       </span>
     );
   }
@@ -176,10 +181,18 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
     e.preventDefault();
     setErrorMsg(null);
 
-    const cleanCisf = cisfNo.trim();
-    const cleanAccount = accountNo.trim();
-    if (!/^\d{9}$/.test(cleanCisf) || !/^\d{11}$/.test(cleanAccount)) {
-      setErrorMsg('Invalid CISF No. or Account No.');
+    const cleanCisf = cisfNo
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .trim()
+      .toUpperCase()
+      .replace(/\s+/g, '');
+    const cleanAccount = accountNo
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, '');
+    if (!/^[A-Z0-9]{3,30}$/.test(cleanCisf) || !/^[A-Z0-9]{4,30}$/.test(cleanAccount)) {
+      setErrorMsg('Please enter a valid CISF No. and Bank Account No.');
       return;
     }
 
@@ -194,7 +207,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
         }),
       });
 
-      const data = (await resp.json()) as {
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         error?: string;
         sessionToken?: string;
@@ -202,24 +215,33 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
         personnel?: ClaimPersonnelInfo;
         summary?: MedicalClaimSummary;
         claims?: MedicalClaimItem[];
-      };
+      }>(resp);
+      const data = parsedData ?? {};
 
-      if (!resp.ok || !data.ok || !data.sessionToken) {
+      if (!resp.ok || !isJson || !data.ok || !data.sessionToken) {
         setErrorMsg(
-          data.error || 'Record Not Found. Please Contact Your Unit Administrator.'
+          extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Record Not Found. Please Contact Your Unit Administrator.'
+          )
         );
         return;
       }
 
       // Immediately wipe raw Account No. input from component state once verified
+      const normalizedClaims = (Array.isArray(data.claims) ? data.claims : []).map(
+        normalizeClaimItemForClient
+      );
       setAccountNo('');
       setShowAccount(false);
       setShowPendingSection(false);
       setSessionToken(data.sessionToken);
       setExpiresAt(Number(data.expiresAt) || 0);
       setPersonnel(data.personnel || null);
-      setSummary(data.summary || null);
-      setClaims(Array.isArray(data.claims) ? data.claims : []);
+      setSummary(summarizeNormalizedClaims(normalizedClaims));
+      setClaims(normalizedClaims);
     } catch {
       setErrorMsg('Unable to reach the verification service. Please try again.');
     } finally {
@@ -235,26 +257,32 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
       const resp = await fetch('/api/claims/me', {
         headers: { Authorization: `Bearer ${sessionToken}` },
       });
-      const data = (await resp.json()) as {
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         error?: string;
         expiresAt?: number;
         personnel?: ClaimPersonnelInfo;
         summary?: MedicalClaimSummary;
         claims?: MedicalClaimItem[];
-      };
+      }>(resp);
+      const data = parsedData ?? {};
       if (resp.status === 401) {
         clearSession(data.error || 'Session expired. Please verify again.');
         return;
       }
-      if (!resp.ok || !data.ok) {
-        setErrorMsg(data.error || 'Unable to refresh claim status.');
+      if (!resp.ok || !isJson || !data.ok) {
+        setErrorMsg(
+          extractSafeApiError(resp, data, rawText, 'Unable to refresh claim status.')
+        );
         return;
       }
       if (data.expiresAt) setExpiresAt(data.expiresAt);
+      const normalizedClaims = (Array.isArray(data.claims) ? data.claims : []).map(
+        normalizeClaimItemForClient
+      );
       setPersonnel(data.personnel || null);
-      setSummary(data.summary || null);
-      setClaims(Array.isArray(data.claims) ? data.claims : []);
+      setSummary(summarizeNormalizedClaims(normalizedClaims));
+      setClaims(normalizedClaims);
     } catch {
       setErrorMsg('Unable to refresh claim status.');
     } finally {
@@ -263,7 +291,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
   };
 
   const handleSelectClaim = async (claim: MedicalClaimItem) => {
-    setSelectedClaim(claim);
+    setSelectedClaim(normalizeClaimItemForClient(claim));
     if (!sessionToken || !claim.id) return;
 
     setDetailLoading(true);
@@ -276,9 +304,12 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
         return;
       }
       if (resp.ok) {
-        const data = (await resp.json()) as { ok?: boolean; claim?: MedicalClaimItem };
-        if (data.ok && data.claim) {
-          setSelectedClaim(data.claim);
+        const { data, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          claim?: MedicalClaimItem;
+        }>(resp);
+        if (isJson && data?.ok && data.claim) {
+          setSelectedClaim(normalizeClaimItemForClient(data.claim));
         }
       }
     } catch {
@@ -366,10 +397,10 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   <input
                     id="claimCisfNo"
                     type="text"
-                    inputMode="numeric"
+                    inputMode="text"
                     value={cisfNo}
                     onChange={(e) => setCisfNo(e.target.value)}
-                    placeholder="Enter 9-digit CISF Number"
+                    placeholder="Enter CISF Number"
                     autoComplete="off"
                     className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono"
                   />
@@ -386,10 +417,10 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     <input
                       id="claimAccountNo"
                       type={showAccount ? 'text' : 'password'}
-                      inputMode="numeric"
+                      inputMode="text"
                       value={accountNo}
                       onChange={(e) => setAccountNo(e.target.value)}
-                      placeholder="Enter 11-digit Bank Account Number"
+                      placeholder="Enter Bank Account Number"
                       autoComplete="off"
                       className="w-full pl-3.5 pr-11 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono"
                     />
@@ -403,7 +434,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     </button>
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
-                    Enter exact 9-digit CISF No. and 11-digit Account No. (leading zeros preserved). Verified on the server and never saved in browser storage.
+                    Enter your CISF No. and registered Bank Account No. Verified on the server and never saved in browser storage.
                   </p>
                 </div>
 
@@ -501,41 +532,58 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowPendingSection((prev) => !prev)}
-                  aria-expanded={showPendingSection}
-                  className={`text-left rounded-xl border p-5 transition-all cursor-pointer ${
-                    showPendingSection
-                      ? 'bg-amber-50/70 border-amber-400 ring-2 ring-amber-200'
-                      : 'bg-white border-slate-200 hover:border-amber-400 hover:bg-amber-50/30'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-slate-600">
-                      Total Amount Pending
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800">
-                      {showPendingSection ? (
-                        <>
-                          <span>Hide</span>
-                          <ChevronUp className="w-3.5 h-3.5" />
-                        </>
-                      ) : (
-                        <>
-                          <span>View Details</span>
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        </>
-                      )}
-                    </span>
+                <div className="bg-white rounded-xl border border-slate-200 p-5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Total Amount Pending
                   </div>
                   <div className="mt-2 font-display text-2xl font-bold text-amber-700 tabular-nums">
                     {formatInr(summary?.totalPending ?? 0)}
                   </div>
                   <div className="text-[11px] text-slate-600 mt-1">
-                    Claimed &minus; Passed &middot; Click for Pending / Not-Passed breakup
+                    Claimed &minus; Passed
                   </div>
-                </button>
+                </div>
+              </div>
+
+              {/* Dedicated Full-Width Medical Claim Details & Status Action Section */}
+              <div className="bg-gradient-to-b from-blue-50/90 to-sky-50/70 rounded-xl border border-blue-300/90 px-5 py-5 sm:px-6 shadow-sm">
+                <div className="flex flex-col items-center">
+                  <div className="flex items-start sm:items-center gap-4 w-full sm:w-auto">
+                    <div className="w-12 h-12 rounded-xl bg-blue-100/90 border border-blue-200/80 flex items-center justify-center shrink-0">
+                      <FileText className="w-6 h-6 text-blue-700" />
+                    </div>
+                    <div className="hidden sm:block w-px h-11 bg-blue-200/90 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <h3 className="font-display text-lg sm:text-xl font-bold text-slate-900 leading-snug">
+                        Medical Claim Details &amp; Status
+                      </h3>
+                      <p className="text-sm text-slate-600 mt-0.5">
+                        Click below to view your medical claims, pending amounts and processing status.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 w-full sm:w-auto flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => setShowPendingSection((prev) => !prev)}
+                      aria-expanded={showPendingSection}
+                      aria-controls="pending-claims-breakdown-section"
+                      className="w-full sm:w-auto bg-blue-700 hover:bg-blue-800 active:bg-blue-900 text-white px-6 py-2.5 rounded-lg text-sm font-semibold shadow-sm transition-colors inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>
+                        {showPendingSection
+                          ? 'Hide Medical Claim Details'
+                          : 'View Medical Claim Details'}
+                      </span>
+                      {showPendingSection ? (
+                        <ChevronUp className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4 shrink-0" />
+                      )}
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Clickable Pending & Not-Passed Claim-Wise Breakdown Section */}
@@ -559,22 +607,25 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     .reduce((acc, c) => acc + c.pendingOrNotPassedAmount, 0);
 
                 return (
-                  <div className="bg-white rounded-xl border border-amber-300 overflow-hidden shadow-sm">
+                  <div
+                    id="pending-claims-breakdown-section"
+                    className="bg-white rounded-xl border border-amber-300 overflow-hidden shadow-sm"
+                  >
                     <div className="px-5 py-4 bg-amber-50/70 border-b border-amber-200 flex items-center justify-between flex-wrap gap-3">
                       <div>
                         <h3 className="font-display font-bold text-slate-900 text-base">
-                          Pending &amp; Not-Passed Claims Breakdown
+                          Pending &amp; Not Passed Claims Breakdown
                         </h3>
                         <p className="text-xs text-slate-600 mt-0.5">
                           Bill-wise Pending ({pendingOnlyCount}:{' '}
                           <strong className="text-amber-900 tabular-nums">
                             {formatInr(pendingOnlyAmount)}
                           </strong>
-                          ) &amp; Not-Passed ({notPassedOnlyCount}:{' '}
+                          ) &amp; Not Passed ({notPassedOnlyCount}:{' '}
                           <strong className="text-orange-900 tabular-nums">
                             {formatInr(notPassedOnlyAmount)}
                           </strong>
-                          ) claims. Fully passed and rejected bills are excluded.
+                          ) claims. Fully passed bills (Remaining Amount ₹0) are excluded.
                         </p>
                       </div>
                       <button
@@ -603,7 +654,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                               Amount Passed
                             </th>
                             <th scope="col" className="px-4 py-3 text-right">
-                              Pending / Not-Passed Amount
+                              Remaining Amount
                             </th>
                             <th scope="col" className="px-4 py-3">
                               Status
@@ -645,18 +696,22 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                                 <div className="font-bold text-slate-900">
                                   {formatInr(bill.pendingOrNotPassedAmount)}
                                 </div>
-                                <div
-                                  className={`text-[11px] font-semibold ${
-                                    bill.amountClassification === 'Not-Passed'
-                                      ? 'text-orange-700'
-                                      : 'text-amber-700'
-                                  }`}
-                                >
-                                  {bill.amountClassification}
-                                </div>
+                                {bill.amountClassification !== 'None' && (
+                                  <div
+                                    className={`text-[11px] font-semibold ${
+                                      bill.amountClassification === 'Not-Passed'
+                                        ? 'text-orange-700'
+                                        : 'text-amber-700'
+                                    }`}
+                                  >
+                                    {bill.amountClassification === 'Not-Passed'
+                                      ? 'Not Passed'
+                                      : bill.amountClassification}
+                                  </div>
+                                )}
                               </td>
                               <td className="px-4 py-3">
-                                <PendingStatusBadge status={bill.pendingStatus} />
+                                <ClaimStatusIndicator status={bill.claimStatus} />
                               </td>
                               <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">
                                 {bill.remarks || '-'}
@@ -669,7 +724,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                                 colSpan={7}
                                 className="px-4 py-8 text-center text-sm text-slate-500"
                               >
-                                No pending or not-passed amounts remaining.
+                                No pending or not passed amounts remaining.
                               </td>
                             </tr>
                           )}
@@ -679,79 +734,6 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   </div>
                 );
               })()}
-
-              {/* Individual Medical Claims Table (Strictly 4 Required Columns) */}
-              <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
-                  <div>
-                    <h3 className="font-display font-bold text-slate-900 text-base">
-                      Individual Medical Claims
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Showing all {claims.length} claim{claims.length === 1 ? '' : 's'} separately. Click any row to view its details.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm text-left border-collapse">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
-                      <tr>
-                        <th scope="col" className="px-5 py-3 w-24">
-                          Sr. No.
-                        </th>
-                        <th scope="col" className="px-5 py-3 text-right">
-                          Amount Claimed
-                        </th>
-                        <th scope="col" className="px-5 py-3 text-right">
-                          Amount Passed
-                        </th>
-                        <th scope="col" className="px-5 py-3">
-                          Claim Status
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {claims.map((claim) => (
-                        <tr
-                          key={claim.id || claim.srNo}
-                          onClick={() => void handleSelectClaim(claim)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              void handleSelectClaim(claim);
-                            }
-                          }}
-                          tabIndex={0}
-                          role="button"
-                          aria-label={`View details for claim number ${claim.srNo}`}
-                          className="hover:bg-blue-50/60 focus:bg-blue-50 focus:outline-none cursor-pointer transition-colors"
-                        >
-                          <td className="px-5 py-3.5 font-semibold text-slate-900 tabular-nums">
-                            {claim.srNo}
-                          </td>
-                          <td className="px-5 py-3.5 text-right font-medium text-slate-900 tabular-nums">
-                            {formatInr(claim.amountClaimed)}
-                          </td>
-                          <td className="px-5 py-3.5 text-right font-semibold text-emerald-700 tabular-nums">
-                            {formatInr(claim.amountPassed)}
-                          </td>
-                          <td className="px-5 py-3.5">
-                            <ClaimStatusIndicator status={claim.claimStatus} />
-                          </td>
-                        </tr>
-                      ))}
-                      {claims.length === 0 && (
-                        <tr>
-                          <td colSpan={4} className="px-5 py-8 text-center text-sm text-slate-500">
-                            No individual claims available.
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
             </div>
           )}
         </div>
@@ -820,15 +802,26 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                 </div>
                 <div className="bg-amber-50/60 border border-amber-200 rounded-lg p-3">
                   <div className="text-[11px] text-amber-800">
-                    {selectedClaim.amountClassification === 'Not-Passed'
-                      ? 'Not-Passed Amount'
-                      : 'Pending Amount'}
+                    Remaining Amount
                   </div>
                   <div className="font-bold text-amber-900 text-sm mt-1 tabular-nums">
                     {selectedClaim.includeInPendingSection
                       ? formatInr(selectedClaim.pendingOrNotPassedAmount)
                       : formatInr(0)}
                   </div>
+                  {selectedClaim.amountClassification !== 'None' && (
+                    <div
+                      className={`text-[10px] font-semibold mt-0.5 ${
+                        selectedClaim.amountClassification === 'Not-Passed'
+                          ? 'text-orange-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {selectedClaim.amountClassification === 'Not-Passed'
+                        ? 'Not Passed'
+                        : selectedClaim.amountClassification}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -846,7 +839,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   </span>
                 </div>
                 <div className="flex justify-between gap-4 px-3.5 py-2.5 items-center">
-                  <span className="text-slate-500">Pending / Not-Passed Status</span>
+                  <span className="text-slate-500">Remaining Amount Status</span>
                   <PendingStatusBadge status={selectedClaim.pendingStatus} />
                 </div>
                 <div className="flex justify-between gap-4 px-3.5 py-2.5">

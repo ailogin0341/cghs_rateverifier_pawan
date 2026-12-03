@@ -58,6 +58,7 @@ import {
   ToastType,
   User,
 } from './types/cghs';
+import { extractSafeApiError, safeParseJsonResponse } from './utils/safeJson';
 import { getDeviceId, hashPassword, verifyPassword } from './utils/crypto';
 import {
   clearRememberedSession,
@@ -180,11 +181,12 @@ export default function App() {
           body: JSON.stringify({ refreshToken: sbRefreshTokenRef.current }),
         });
         if (refResp.ok) {
-          const refData = (await refResp.json()) as {
+          const { data: refData } = await safeParseJsonResponse<{
             accessToken?: string;
             refreshToken?: string;
             expiresAt?: number;
-          };
+          }>(refResp);
+          if (!refData) return fetch(url, { ...init, headers: new Headers(init.headers || {}) });
           if (refData.accessToken) sbAccessTokenRef.current = refData.accessToken;
           if (refData.refreshToken) sbRefreshTokenRef.current = refData.refreshToken;
           if (refData.expiresAt) sbExpiresAtRef.current = refData.expiresAt;
@@ -260,9 +262,9 @@ export default function App() {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
       if (!resp.ok) return;
-      const data = (await resp.json()) as { ok?: boolean; cghsMaster?: CghsRate[] };
+      const { data } = await safeParseJsonResponse<{ ok?: boolean; cghsMaster?: CghsRate[] }>(resp);
       if (sbAccessTokenRef.current !== accessToken) return;
-      if (Array.isArray(data.cghsMaster)) {
+      if (data && Array.isArray(data.cghsMaster)) {
         const masterRows = data.cghsMaster;
         setPersisted((prev) => ({
           ...prev,
@@ -288,7 +290,7 @@ export default function App() {
       if (!bootResp.ok) {
         return null;
       }
-      const boot = (await bootResp.json()) as {
+      const { data: parsedBoot, isJson } = await safeParseJsonResponse<{
         profile?: {
           id?: string;
           username: string;
@@ -327,7 +329,9 @@ export default function App() {
         auditLog?: AuditLogEntry[];
         loginHistory?: LoginHistoryEntry[];
         savedDraft?: Partial<AuditDraft> | null;
-      };
+      }>(bootResp);
+      if (!isJson || !parsedBoot) return null;
+      const boot = parsedBoot;
 
       if (!boot.profile || boot.profile.status !== 'active') return null;
       if (sbAccessTokenRef.current && sbAccessTokenRef.current !== accessToken) return null;
@@ -408,7 +412,7 @@ export default function App() {
       try {
         const resp = await fetch('/api/supabase/status');
         if (resp.ok) {
-          const status = (await resp.json()) as {
+          const { data: status, isJson } = await safeParseJsonResponse<{
             enabled?: boolean;
             keysSwapped?: boolean;
             anonIsSecretOnly?: boolean;
@@ -416,18 +420,26 @@ export default function App() {
             url?: string;
             anonKey?: string;
             needsInitialAdmin?: boolean;
-          };
-          if (active && status.keysSwapped) {
-            addToast(
-              'Supabase keys are swapped in Environment Variables: put sb_publishable_* (or anon key) in SUPABASE_ANON_KEY and sb_secret_* (or service_role key) in SUPABASE_SERVICE_ROLE_KEY.',
-              'error'
-            );
-          } else if (active && status.anonIsSecretOnly) {
-            addToast(
-              'SUPABASE_ANON_KEY contains a secret/service_role key. Replace it with your Supabase anon/publishable key and redeploy.',
-              'error'
-            );
-          }
+          }>(resp);
+          if (!isJson || !status) {
+            if (active) {
+              addToast(
+                'Backend status returned an unexpected response. Running in offline local mode.',
+                'warning'
+              );
+            }
+          } else {
+            if (active && status.keysSwapped) {
+              addToast(
+                'Supabase keys are swapped in Environment Variables: put sb_publishable_* (or anon key) in SUPABASE_ANON_KEY and sb_secret_* (or service_role key) in SUPABASE_SERVICE_ROLE_KEY.',
+                'error'
+              );
+            } else if (active && status.anonIsSecretOnly) {
+              addToast(
+                'SUPABASE_ANON_KEY contains a secret/service_role key. Replace it with your Supabase anon/publishable key and redeploy.',
+                'error'
+              );
+            }
           if (active && status.enabled) {
             purgeLocalAuthArtifacts();
             setSupabaseEnabled(true);
@@ -495,6 +507,7 @@ export default function App() {
               `Supabase backend is not configured yet. Missing Environment Variables: ${missingList}. Add them in Vercel Project Settings -> Environment Variables (Production & Preview) and Redeploy.`,
               'error'
             );
+          }
           }
         } else if (active) {
           addToast(
@@ -726,7 +739,7 @@ export default function App() {
             device: getDeviceId(),
           }),
         });
-        const data = (await resp.json()) as {
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
           accessToken?: string;
           refreshToken?: string;
           expiresAt?: number;
@@ -743,9 +756,18 @@ export default function App() {
             createdAt: string;
           };
           error?: string;
-        };
-        if (!resp.ok || !data.accessToken || !data.user) {
-          return { ok: false, error: data.error || 'Invalid email/username or password.' };
+        }>(resp);
+        const data = parsedData ?? {};
+        if (!resp.ok || !isJson || !data.accessToken || !data.user) {
+          return {
+            ok: false,
+            error: extractSafeApiError(
+              resp,
+              data,
+              rawText,
+              'Invalid email/username or password.'
+            ),
+          };
         }
         if (data.user.status !== 'active') {
           return {
@@ -934,9 +956,20 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({ newPassword }),
         });
-        const data = (await resp.json()) as { ok?: boolean; error?: string };
-        if (!resp.ok) {
-          return { ok: false, error: data.error || 'Failed to update password in Supabase Auth.' };
+        const { data, rawText, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          error?: string;
+        }>(resp);
+        if (!resp.ok || !isJson) {
+          return {
+            ok: false,
+            error: extractSafeApiError(
+              resp,
+              data,
+              rawText,
+              'Failed to update password in Supabase Auth.'
+            ),
+          };
         }
         setCurrentUser((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
         addToast('Password updated in Supabase Auth successfully.', 'success');
@@ -986,15 +1019,19 @@ export default function App() {
           method: 'POST',
           body: JSON.stringify({ currentPassword, newPassword }),
         });
-        const data = (await resp.json()) as {
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
           ok?: boolean;
           accessToken?: string;
           refreshToken?: string;
           expiresAt?: number;
           error?: string;
-        };
-        if (!resp.ok) {
-          return { ok: false, error: data.error || 'Could not update password.' };
+        }>(resp);
+        const data = parsedData ?? {};
+        if (!resp.ok || !isJson) {
+          return {
+            ok: false,
+            error: extractSafeApiError(resp, data, rawText, 'Could not update password.'),
+          };
         }
         if (data.accessToken) {
           sbAccessTokenRef.current = data.accessToken;
@@ -1096,15 +1133,24 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier, mobile }),
       });
-      const data = (await resp.json()) as {
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         resetToken?: string;
         username?: string;
         message?: string;
         error?: string;
-      };
-      if (!resp.ok || !data.resetToken) {
-        return { ok: false, error: data.error || 'Could not verify registered mobile number.' };
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson || !data.resetToken) {
+        return {
+          ok: false,
+          error: extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Could not verify registered mobile number.'
+          ),
+        };
       }
       addToast(data.message || 'Registered mobile verified.', 'success');
       return {
@@ -1134,9 +1180,16 @@ export default function App() {
         },
         body: JSON.stringify({ newPassword }),
       });
-      const data = (await resp.json()) as { message?: string; error?: string };
-      if (!resp.ok) {
-        return { ok: false, error: data.error || 'Failed to update password.' };
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
+        message?: string;
+        error?: string;
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson) {
+        return {
+          ok: false,
+          error: extractSafeApiError(resp, data, rawText, 'Failed to update password.'),
+        };
       }
       recoveryTokenRef.current = '';
       addToast(data.message || 'Password updated successfully. You can now sign in.', 'success');
@@ -1158,9 +1211,17 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
-      if (!resp.ok) {
-        return { ok: false, error: data.error || 'Password reset failed.' };
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson) {
+        return {
+          ok: false,
+          error: extractSafeApiError(resp, data, rawText, 'Password reset failed.'),
+        };
       }
       addToast(data.message || 'Password reset successfully. You can now sign in.', 'success');
       return { ok: true };
@@ -1183,13 +1244,17 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        const data = (await resp.json()) as {
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
           ok?: boolean;
           message?: string;
           error?: string;
-        };
-        if (!resp.ok) {
-          return { ok: false, error: data.error || 'Registration failed.' };
+        }>(resp);
+        const data = parsedData ?? {};
+        if (!resp.ok || !isJson) {
+          return {
+            ok: false,
+            error: extractSafeApiError(resp, data, rawText, 'Registration failed.'),
+          };
         }
         addToast(
           data.message ||
@@ -1265,15 +1330,24 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await resp.json()) as {
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         accessToken?: string;
         refreshToken?: string;
         expiresAt?: number;
         error?: string;
-      };
-      if (!resp.ok) {
-        return { ok: false, error: data.error || 'Initial Administrator setup failed.' };
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson) {
+        return {
+          ok: false,
+          error: extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Initial Administrator setup failed.'
+          ),
+        };
       }
 
       setNeedsInitialAdmin(false);
@@ -1330,9 +1404,21 @@ export default function App() {
           `/api/supabase/admin/users/${encodeURIComponent(targetUsername)}/${decision}`,
           { method: 'POST' }
         );
-        const data = (await resp.json()) as { error?: string; user?: Partial<User> };
-        if (!resp.ok) {
-          addToast(data.error || `Failed to ${decision} user ${targetUsername}.`, 'error');
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
+          error?: string;
+          user?: Partial<User>;
+        }>(resp);
+        const data = parsedData ?? {};
+        if (!resp.ok || !isJson) {
+          addToast(
+            extractSafeApiError(
+              resp,
+              data,
+              rawText,
+              `Failed to ${decision} user ${targetUsername}.`
+            ),
+            'error'
+          );
           return false;
         }
         setPersisted((prev) => ({
@@ -1705,7 +1791,7 @@ export default function App() {
   }
 
   // ---------- RENDER ----------
-  if (claimPortalOpen && !currentUser) {
+  if (claimPortalOpen) {
     return (
       <>
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
@@ -2015,10 +2101,10 @@ export default function App() {
             </button>
             <div className="min-w-0">
               <h2 className="font-display text-lg font-bold text-slate-900 truncate">
-                {PAGE_META[activePage].title}
+                {PAGE_META[activePage]?.title || 'Dashboard'}
               </h2>
               <p className="text-xs text-slate-500 truncate">
-                {PAGE_META[activePage].subtitle}
+                {PAGE_META[activePage]?.subtitle || ''}
               </p>
             </div>
           </div>
@@ -2177,9 +2263,19 @@ export default function App() {
                           method: 'POST',
                           body: JSON.stringify(payload),
                         });
-                        const data = (await resp.json()) as { error?: string };
-                        if (!resp.ok) {
-                          return { ok: false, error: data.error || 'Failed to create user.' };
+                        const { data, rawText, isJson } = await safeParseJsonResponse<{
+                          error?: string;
+                        }>(resp);
+                        if (!resp.ok || !isJson) {
+                          return {
+                            ok: false,
+                            error: extractSafeApiError(
+                              resp,
+                              data,
+                              rawText,
+                              'Failed to create user.'
+                            ),
+                          };
                         }
                         return { ok: true };
                       } catch {
@@ -2199,9 +2295,19 @@ export default function App() {
                             body: JSON.stringify({ newPassword }),
                           }
                         );
-                        const data = (await resp.json()) as { error?: string };
-                        if (!resp.ok) {
-                          return { ok: false, error: data.error || 'Failed to reset password.' };
+                        const { data, rawText, isJson } = await safeParseJsonResponse<{
+                          error?: string;
+                        }>(resp);
+                        if (!resp.ok || !isJson) {
+                          return {
+                            ok: false,
+                            error: extractSafeApiError(
+                              resp,
+                              data,
+                              rawText,
+                              'Failed to reset password.'
+                            ),
+                          };
                         }
                         return { ok: true };
                       } catch {

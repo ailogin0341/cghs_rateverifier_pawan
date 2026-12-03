@@ -6,11 +6,11 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api"
+      "source": "/api/:path*",
+      "destination": "/api/index.ts?__apiPath=:path*"
     },
     {
-      "source": "/((?!api/|assets/|src/assets/|.*\\..*).*)",
+      "source": "/((?!api$|api/|assets/|src/assets/|.*\\..*).*)",
       "destination": "/index.html"
     }
   ],

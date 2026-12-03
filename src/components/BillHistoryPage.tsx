@@ -49,13 +49,14 @@ export function BillHistoryPage({
       if (
         mode === 'all' &&
         userFilter &&
-        !b.auditedBy.toLowerCase().includes(userFilter.toLowerCase())
+        !String(b.auditedBy || '').toLowerCase().includes(userFilter.toLowerCase())
       ) {
         return false;
       }
       if (statusFilter !== 'all' && b.status !== statusFilter) return false;
-      if (dateFrom && b.auditDate.slice(0, 10) < dateFrom) return false;
-      if (dateTo && b.auditDate.slice(0, 10) > dateTo) return false;
+      const auditDatePrefix = String(b.auditDate || '').slice(0, 10);
+      if (dateFrom && auditDatePrefix < dateFrom) return false;
+      if (dateTo && auditDatePrefix > dateTo) return false;
       return true;
     })
     .slice()

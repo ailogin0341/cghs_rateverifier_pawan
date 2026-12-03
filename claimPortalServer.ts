@@ -3,30 +3,18 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Express, NextFunction, Request, Response } from 'express';
 import * as XLSX from 'xlsx';
 import type { SupabaseAuthContext } from './supabaseServer.ts';
+import {
+  computeClaimStatus,
+  evaluateIndividualBillStatusAndAmounts,
+  type BillPendingEvaluation,
+  type DerivedClaimStatus,
+} from './src/utils/claimStatus.ts';
+import type { PendingBillStatus } from './src/types/cghs.ts';
 
 export type ClaimImportMode = 'replace' | 'update';
 
-export type DerivedClaimStatus =
-  | 'Pending'
-  | 'Partially Passed'
-  | 'Passed'
-  | 'Rejected'
-  | 'Under Process';
-
-export type PendingBillStatus =
-  | 'Pending'
-  | 'Not-Passed'
-  | 'Passed'
-  | 'Rejected'
-  | 'Under Process';
-
-export interface BillPendingEvaluation {
-  claimStatus: DerivedClaimStatus;
-  pendingStatus: PendingBillStatus;
-  pendingOrNotPassedAmount: number;
-  amountClassification: 'Pending' | 'Not-Passed' | 'None';
-  includeInPendingSection: boolean;
-}
+export type { BillPendingEvaluation, DerivedClaimStatus, PendingBillStatus };
+export { computeClaimStatus, evaluateIndividualBillStatusAndAmounts };
 
 export interface ClaimPortalAuthedRequest extends Request {
   sbAuth?: SupabaseAuthContext;
@@ -153,8 +141,29 @@ function getClaimSessionSecret(explicitServiceRoleKey?: string): string {
   );
 }
 
+function getCandidateClaimHashSecrets(explicitServiceRoleKey?: string): string[] {
+  const candidates = [
+    getClaimHashSecret(explicitServiceRoleKey),
+    cleanEnvValue(process.env.CLAIM_HASH_SECRET),
+    cleanEnvValue(explicitServiceRoleKey),
+    cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY),
+    cleanEnvValue(process.env.SUPABASE_SECRET_KEY),
+    cleanEnvValue(process.env.SUPABASE_SERVICE_KEY),
+    cleanEnvValue(process.env.OTP_SECRET),
+  ];
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const val of candidates) {
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    unique.push(val);
+  }
+  return unique;
+}
+
 export function normalizeCisfNo(raw: string): string {
   return String(raw || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim()
     .toUpperCase()
     .replace(/\s+/g, '');
@@ -162,9 +171,34 @@ export function normalizeCisfNo(raw: string): string {
 
 export function normalizeAccountNo(raw: string): string {
   return String(raw || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim()
     .toUpperCase()
     .replace(/[\s-]+/g, '');
+}
+
+function buildCisfLookupVariants(normCisf: string): string[] {
+  const clean = normalizeCisfNo(normCisf);
+  if (!clean) return [];
+  const variants = [clean];
+  // Support legacy rows where Excel numeric cells stripped a leading zero during import
+  if (/^0+[A-Z0-9]{4,}$/.test(clean)) {
+    const stripped = clean.replace(/^0+/, '');
+    if (stripped.length >= 4 && !variants.includes(stripped)) {
+      variants.push(stripped);
+    }
+  }
+  return variants;
+}
+
+function doesRowCisfMatchInput(rowCisfRaw: unknown, inputNormCisf: string): boolean {
+  const rowCisf = normalizeCisfNo(String(rowCisfRaw || ''));
+  if (!rowCisf || !inputNormCisf) return false;
+  if (rowCisf === inputNormCisf) return true;
+  if (/^0+[A-Z0-9]{4,}$/.test(inputNormCisf)) {
+    return rowCisf === inputNormCisf.replace(/^0+/, '');
+  }
+  return false;
 }
 
 export function maskAccountNo(normalizedAccount: string): string {
@@ -209,154 +243,7 @@ function roundCurrency(val: number): number {
   return Math.round((Number(val) || 0) * 100) / 100;
 }
 
-function analyzeRemarksText(explicitOverride?: string, remarks?: string) {
-  const overrideText = String(explicitOverride || '').trim();
-  const remarksText = String(remarks || '').trim();
-  const combinedHint = `${overrideText} ${remarksText}`.trim();
-
-  const isExplicitRejected =
-    overrideText === 'Rejected' ||
-    /\b(reject|rejected|disallowed|declined|not\s*admissible|cancelled)\b/i.test(combinedHint);
-
-  const isUnderProcess =
-    overrideText === 'Under Process' ||
-    /\b(under\s*process|in\s*process|under\s*scrutiny|under\s*verification|forwarded\s*to|awaiting\s*approval)\b/i.test(
-      combinedHint
-    );
-
-  // Guard against negated pass phrases ("Not Passed", "Not-Passed", "Unpassed")
-  // and only match whole status words (never "password", "passport", "passenger", "bypass").
-  const positiveRemarks = remarksText
-    .replace(/\bnot[\s\-]+pass(?:ed)?\b|\bunpassed\b/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const hasPartiallyPassedIndication =
-    overrideText === 'Partially Passed' ||
-    /\b(?:partially[\s\-]*pass(?:ed)?|part[\s\-]*pass(?:ed)?|partly[\s\-]*pass(?:ed)?|partial(?:ly)?[\s\-]*(?:approved|settled|paid|sanctioned))\b/i.test(
-      positiveRemarks
-    );
-
-  const hasPassedIndication =
-    overrideText === 'Passed' ||
-    hasPartiallyPassedIndication ||
-    /\b(?:passed|bill\s+pass(?:ed)?|claim\s+pass(?:ed)?|amount\s+pass(?:ed)?|full(?:y)?\s+pass(?:ed)?|settled|sanctioned|approved|paid)\b/i.test(
-      positiveRemarks
-    ) ||
-    /^\s*pass\s*$/i.test(positiveRemarks);
-
-  return {
-    isExplicitRejected,
-    isUnderProcess,
-    hasPartiallyPassedIndication,
-    hasPassedIndication,
-  };
-}
-
-export function evaluateIndividualBillStatusAndAmounts(
-  amountClaimed: number,
-  amountPassed: number,
-  explicitOverride?: string,
-  remarks?: string
-): BillPendingEvaluation {
-  const claimed = roundCurrency(Math.max(0, Number(amountClaimed) || 0));
-  const passed = roundCurrency(Math.max(0, Number(amountPassed) || 0));
-  const remaining = roundCurrency(Math.max(0, claimed - passed));
-  const {
-    isExplicitRejected,
-    isUnderProcess,
-    hasPartiallyPassedIndication,
-    hasPassedIndication,
-  } = analyzeRemarksText(explicitOverride, remarks);
-
-  // Explicit rejection always stays Rejected (never assumed without explicit indication)
-  if (isExplicitRejected) {
-    return {
-      claimStatus: 'Rejected',
-      pendingStatus: 'Rejected',
-      pendingOrNotPassedAmount: 0,
-      amountClassification: 'None',
-      includeInPendingSection: false,
-    };
-  }
-
-  // Case 4 & Case 6: Amount Claimed equals Amount Passed (or remaining <= 0)
-  if (claimed > 0 && remaining <= 0) {
-    return {
-      claimStatus: 'Passed',
-      pendingStatus: 'Passed',
-      pendingOrNotPassedAmount: 0,
-      amountClassification: 'None',
-      includeInPendingSection: false,
-    };
-  }
-
-  // Case 2: Remarks indicates Partially Passed with remaining amount > 0
-  if (hasPartiallyPassedIndication && remaining > 0) {
-    return {
-      claimStatus: 'Partially Passed',
-      pendingStatus: 'Not-Passed',
-      pendingOrNotPassedAmount: remaining,
-      amountClassification: 'Not-Passed',
-      includeInPendingSection: true,
-    };
-  }
-
-  // Case 3: Remarks indicates Passed, yet Amount Claimed > Amount Passed
-  if (hasPassedIndication && remaining > 0) {
-    return {
-      claimStatus: passed > 0 ? 'Partially Passed' : 'Partially Passed',
-      pendingStatus: 'Not-Passed',
-      pendingOrNotPassedAmount: remaining,
-      amountClassification: 'Not-Passed',
-      includeInPendingSection: true,
-    };
-  }
-
-  // Retained Under Process status
-  if (isUnderProcess && claimed > 0) {
-    return {
-      claimStatus: 'Under Process',
-      pendingStatus: 'Under Process',
-      pendingOrNotPassedAmount: remaining,
-      amountClassification: 'Pending',
-      includeInPendingSection: remaining > 0,
-    };
-  }
-
-  // Case 1 & Case 5: No Passed or Partially Passed indication in Remarks -> Pending (full Amount Claimed)
-  if (claimed > 0) {
-    return {
-      claimStatus: 'Pending',
-      pendingStatus: 'Pending',
-      pendingOrNotPassedAmount: claimed,
-      amountClassification: 'Pending',
-      includeInPendingSection: true,
-    };
-  }
-
-  return {
-    claimStatus: 'Pending',
-    pendingStatus: 'Pending',
-    pendingOrNotPassedAmount: 0,
-    amountClassification: 'None',
-    includeInPendingSection: false,
-  };
-}
-
-export function computeClaimStatus(
-  amountClaimed: number,
-  amountPassed: number,
-  explicitOverride?: string,
-  remarks?: string
-): DerivedClaimStatus {
-  return evaluateIndividualBillStatusAndAmounts(
-    amountClaimed,
-    amountPassed,
-    explicitOverride,
-    remarks
-  ).claimStatus;
-}
+// Claim status & remaining amount evaluation is shared via ./src/utils/claimStatus.ts
 
 function getClientIp(req: Request): string {
   const fwd = req.headers['x-forwarded-for'];
@@ -484,14 +371,18 @@ function readWorksheetCellText(ws: XLSX.WorkSheet, row: number, col: number): st
   if (cell.t === 'n' && typeof cell.v === 'number' && Number.isFinite(cell.v)) {
     // Preserve leading zeros if cell formatted text is purely digits and matches number
     if (typeof cell.w === 'string') {
-      const cleanW = cell.w.trim();
+      const cleanW = cell.w.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
       if (/^[0-9]+$/.test(cleanW) && Number(cleanW) === Math.round(cell.v)) {
         return cleanW;
       }
     }
-    // Preserve leading zeros when Excel stores a fixed-width zero-padded format (e.g. "000000000", "00000000000")
+    // Preserve leading zeros when Excel stores a fixed-width zero-padded format (e.g. "000000000", "000000000;@")
     if (typeof cell.z === 'string' && Number.isInteger(cell.v) && cell.v >= 0) {
-      const cleanZ = cell.z.trim().replace(/^"(.*)"$/, '$1');
+      const posSection = cell.z.split(';')[0] || '';
+      const cleanZ = posSection
+        .replace(/"[^"]*"/g, '')
+        .replace(/[_\\]./g, '')
+        .trim();
       if (/^0+$/.test(cleanZ)) {
         return String(Math.round(cell.v)).padStart(cleanZ.length, '0');
       }
@@ -509,7 +400,7 @@ function readWorksheetCellText(ws: XLSX.WorkSheet, row: number, col: number): st
     return cell.v.toISOString().slice(0, 10);
   }
 
-  return String(cell.v).trim();
+  return String(cell.v).replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
 }
 
 function readWorksheetCellAmount(
@@ -1033,7 +924,7 @@ export function parseMedicalClaimsExcel(
 
   if (headerRowIdx >= 0 && remarksCol === -1) {
     warnings.push(
-      'No Remarks column header was detected in the Excel sheet; bills without a passed indication will default to Pending.'
+      'No Remarks column header was detected in the Excel sheet; claim status will be derived from Amount Claimed and Amount Passed.'
     );
   }
 
@@ -1716,33 +1607,42 @@ async function fallbackQueryClaimsByCisf(
   admin: SupabaseClient,
   normCisf: string
 ): Promise<Array<Record<string, unknown>>> {
-  const [adminBucketRes, userBucketsRes] = await Promise.all([
+  const cisfVariants = buildCisfLookupVariants(normCisf);
+  const sharedBucketIds = cisfVariants.map((v) => `${WORK_CLAIM_PREFIX}${v}`);
+  const userBucketQueries = cisfVariants.map((v) =>
     admin
       .from('user_work')
       .select('content')
-      .eq('id', `${WORK_CLAIM_PREFIX}${normCisf}`)
-      .maybeSingle(),
+      .like('id', `${WORK_USER_ROOT_PREFIX}%::cisf::${v}`)
+  );
+
+  const [adminBucketRes, ...userBucketsResults] = await Promise.all([
     admin
       .from('user_work')
       .select('content')
-      .like('id', `${WORK_USER_ROOT_PREFIX}%::cisf::${normCisf}`),
+      .in('id', sharedBucketIds),
+    ...userBucketQueries,
   ]);
 
   if (adminBucketRes.error) throw adminBucketRes.error;
-  if (userBucketsRes.error) throw userBucketsRes.error;
-
-  const combinedRows: Array<Record<string, unknown>> = [];
-  const adminContent = (adminBucketRes.data?.content || null) as {
-    claims?: Array<Record<string, unknown>>;
-  } | null;
-  if (Array.isArray(adminContent?.claims)) {
-    combinedRows.push(...adminContent.claims);
+  for (const res of userBucketsResults) {
+    if (res.error) throw res.error;
   }
 
-  for (const row of userBucketsRes.data || []) {
+  const combinedRows: Array<Record<string, unknown>> = [];
+  for (const row of adminBucketRes.data || []) {
     const content = (row.content || null) as { claims?: Array<Record<string, unknown>> } | null;
     if (Array.isArray(content?.claims)) {
       combinedRows.push(...content.claims);
+    }
+  }
+
+  for (const res of userBucketsResults) {
+    for (const row of res.data || []) {
+      const content = (row.content || null) as { claims?: Array<Record<string, unknown>> } | null;
+      if (Array.isArray(content?.claims)) {
+        combinedRows.push(...content.claims);
+      }
     }
   }
 
@@ -3032,24 +2932,39 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
   );
 
   // Helper: fetch claims for a normalized CISF No. from primary medical_claims table + fallback store
+  // Note: Do NOT run full-table deduplication inside public lookup paths so verification stays fast and resilient.
   async function loadClaimsForCisf(
     admin: SupabaseClient,
     normCisf: string
   ): Promise<Array<Record<string, unknown>>> {
-    await ensureSharedRegisterDeduplicated(admin);
+    const cisfVariants = buildCisfLookupVariants(normCisf);
+    if (cisfVariants.length === 0) return [];
 
     const [primaryRes, fallbackRows] = await Promise.all([
       admin
         .from('medical_claims')
         .select('*')
-        .eq('cisf_no_norm', normCisf)
+        .in('cisf_no_norm', cisfVariants)
         .order('source_row', { ascending: true })
         .order('created_at', { ascending: true }),
       fallbackQueryClaimsByCisf(admin, normCisf).catch(() => [] as Array<Record<string, unknown>>),
     ]);
 
     if (!primaryRes.error) {
-      const list = (primaryRes.data || []) as Array<Record<string, unknown>>;
+      let list = (primaryRes.data || []) as Array<Record<string, unknown>>;
+      // Secondary fallback against cisf_no if any legacy row was inserted without cisf_no_norm
+      if (list.length === 0) {
+        const { data: rawCisfRows, error: rawCisfErr } = await admin
+          .from('medical_claims')
+          .select('*')
+          .in('cisf_no', cisfVariants);
+        if (!rawCisfErr && Array.isArray(rawCisfRows) && rawCisfRows.length > 0) {
+          list = (rawCisfRows as Array<Record<string, unknown>>).sort(
+            (a, b) => (Number(a.source_row) || 0) - (Number(b.source_row) || 0)
+          );
+        }
+      }
+
       if (list.length === 0) return fallbackRows;
       if (fallbackRows.length === 0) return list;
       const seenKeys = new Set(list.map((r) => String(r.claim_key || r.id || '')));
@@ -3068,7 +2983,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     const { data: retryRows, error: retryErr } = await admin
       .from('medical_claims')
       .select('*')
-      .eq('cisf_no_norm', normCisf);
+      .in('cisf_no_norm', cisfVariants);
 
     if (!retryErr) {
       const sorted = ((retryRows || []) as Array<Record<string, unknown>>).sort(
@@ -3095,16 +3010,13 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     const { cisfNo, accountNo } = req.body as { cisfNo?: string; accountNo?: string };
-    const cleanCisf = String(cisfNo ?? '').trim();
-    const cleanAccount = String(accountNo ?? '').trim();
+    const normCisf = normalizeCisfNo(String(cisfNo ?? ''));
+    const normAccount = normalizeAccountNo(String(accountNo ?? ''));
 
-    if (!/^\d{9}$/.test(cleanCisf) || !/^\d{11}$/.test(cleanAccount)) {
+    if (!/^[A-Z0-9]{3,30}$/.test(normCisf) || !/^[A-Z0-9]{4,30}$/.test(normAccount)) {
       res.status(400).json({ error: 'Invalid CISF No. or Account No.' });
       return;
     }
-
-    const normCisf = cleanCisf;
-    const normAccount = cleanAccount;
 
     const failKey = `${ip}:${normCisf}`;
     const failCheck = checkRateLimit(
@@ -3134,25 +3046,59 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     try {
-      const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
       const rows = await loadClaimsForCisf(admin, normCisf);
+      const scopedRows = rows.filter((r) =>
+        doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, normCisf)
+      );
 
+      const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
       let activeMatchHash = primaryAccountHash;
-      let matchedRows = rows.filter((r) =>
+      let matchedRows = scopedRows.filter((r) =>
         constantTimeHexEqual(String(r.account_hash || ''), primaryAccountHash)
       );
 
-      // Preserve verification compatibility for existing claim rows hashed prior to adding CLAIM_HASH_SECRET
-      const cleanSvcKey = cleanEnvValue(serviceRoleKey);
-      if (matchedRows.length === 0 && cleanSvcKey && cleanSvcKey !== getClaimHashSecret(serviceRoleKey)) {
-        const legacyAccountHash = hashAccountNoWithSecret(normCisf, normAccount, cleanSvcKey);
-        const legacyMatches = rows.filter((r) =>
-          constantTimeHexEqual(String(r.account_hash || ''), legacyAccountHash)
-        );
-        if (legacyMatches.length > 0) {
-          matchedRows = legacyMatches;
-          activeMatchHash = legacyAccountHash;
+      if (matchedRows.length === 0 && scopedRows.length > 0) {
+        const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
+        const candidateAccounts = [normAccount];
+        if (/^0+[A-Z0-9]{6,}$/.test(normAccount)) {
+          const strippedAcct = normAccount.replace(/^0+/, '');
+          if (strippedAcct.length >= 6 && !candidateAccounts.includes(strippedAcct)) {
+            candidateAccounts.push(strippedAcct);
+          }
         }
+        const candidateCisfs = Array.from(
+          new Set(
+            [
+              normCisf,
+              ...scopedRows.map((r) => normalizeCisfNo(String(r.cisf_no_norm || r.cisf_no || ''))),
+            ].filter(Boolean)
+          )
+        );
+
+        const candidateHashes: string[] = [];
+        for (const cisfCandidate of candidateCisfs) {
+          for (const acctCandidate of candidateAccounts) {
+            for (const secretCandidate of candidateSecrets) {
+              candidateHashes.push(
+                hashAccountNoWithSecret(cisfCandidate, acctCandidate, secretCandidate)
+              );
+            }
+          }
+        }
+
+        const matchedSet: Array<Record<string, unknown>> = [];
+        for (const row of scopedRows) {
+          const storedHash = String(row.account_hash || '');
+          if (!storedHash) continue;
+          const matchingHash = candidateHashes.find((cand) =>
+            constantTimeHexEqual(storedHash, cand)
+          );
+          if (matchingHash) {
+            matchedSet.push(row);
+            if (!matchedRows.length) activeMatchHash = matchingHash;
+          }
+        }
+        matchedRows = matchedSet;
       }
 
       if (matchedRows.length === 0) {
@@ -3165,9 +3111,13 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
       clearFailedAttempts(failKey);
 
+      const matchedHashes = Array.from(
+        new Set(matchedRows.map((r) => String(r.account_hash || '')).filter(Boolean))
+      );
+      const tokenHashBind = matchedHashes[0] || activeMatchHash;
       const { token, expiresAt } = signClaimSessionToken(
         normCisf,
-        activeMatchHash,
+        tokenHashBind,
         serviceRoleKey
       );
       const { personnel, summary, claims } = summarizeClaimsForClient(matchedRows);
@@ -3207,8 +3157,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
     try {
       const allForCisf = await loadClaimsForCisf(admin, verified.sub);
-      const rows = allForCisf.filter((r) =>
-        constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
+      const rows = allForCisf.filter(
+        (r) =>
+          doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub) &&
+          constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
       );
 
       if (rows.length === 0) {
@@ -3257,8 +3209,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
     try {
       const allForCisf = await loadClaimsForCisf(admin, verified.sub);
-      const rows = allForCisf.filter((r) =>
-        constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
+      const rows = allForCisf.filter(
+        (r) =>
+          doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub) &&
+          constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
       );
 
       const idx = rows.findIndex((r) => String(r.id || '') === claimId);

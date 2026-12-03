@@ -35,6 +35,92 @@ export interface CghsRate {
   import_date?: string;
 }
 
+export type BillDocumentType =
+  | 'hospital_services_splitup'
+  | 'pharmacy_bill'
+  | 'medicine_bill'
+  | 'ipd_bill'
+  | 'opd_bill'
+  | 'diagnostic_bill'
+  | 'pathology_bill'
+  | 'lab_bill'
+  | 'radiology_bill'
+  | 'surgical_bill'
+  | 'consultation_bill'
+  | 'dental_bill'
+  | 'physiotherapy_bill'
+  | 'consumable_bill'
+  | 'treatment_bill'
+  | 'multi_page_bill'
+  | 'prescription'
+  | 'diagnostic_report'
+  | 'payment_receipt'
+  | 'discharge_summary'
+  | 'unknown';
+
+export type ChargeNature = 'medical' | 'administrative' | 'billing_adjustment';
+export type QtySource = 'explicit' | 'derived_from_rate' | 'assumed' | 'uncertain';
+
+export interface SourceBBox {
+  page: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface CghsSuggestedMatch {
+  cghsCode: string;
+  cghsName: string;
+  cghsRate: number | string | null;
+  speciality?: string;
+  confidence: string;
+  reason?: string;
+}
+
+export interface OtherChargeItem {
+  id: string;
+  billPage: number;
+  date: string;
+  treatment: string;
+  sectionName?: string;
+  chargeNature: 'administrative' | 'billing_adjustment';
+  qty: number;
+  tariffAmount?: number;
+  discount?: number;
+  billedAmount: number;
+  decision: 'pending' | 'included' | 'excluded' | 'review';
+  exclusionReason?: string;
+  sourceCoords?: SourceBBox;
+}
+
+export interface ExcludedMetadataItem {
+  id: string;
+  billPage: number;
+  rawText: string;
+  category:
+    | 'section_total'
+    | 'section_header'
+    | 'table_header'
+    | 'metadata'
+    | 'non_billed_clinical'
+    | 'footer_noise';
+  reason: string;
+  amount?: number;
+  date?: string;
+  treatment?: string;
+}
+
+export interface SectionReconciliation {
+  sectionName: string;
+  billPage: number;
+  printedTotal: number;
+  extractedSum: number;
+  difference: number;
+  matched: boolean;
+  itemCount: number;
+}
+
 export interface AuditEntry {
   srNo: number;
   billPage?: number;
@@ -53,6 +139,16 @@ export interface AuditEntry {
   ocrUncertain?: boolean;
   status: 'Matched' | 'Not Found' | 'Pending' | 'Unlisted';
   remarks: string;
+  qtySource?: QtySource;
+  qtyUnit?: string;
+  tariffAmount?: number;
+  sectionName?: string;
+  chargeNature?: ChargeNature;
+  medicalCategory?: string;
+  reviewReason?: string;
+  manuallyConfirmed?: boolean;
+  sourceCoords?: SourceBBox;
+  suggestedMatches?: CghsSuggestedMatch[];
 }
 
 export interface BillRecord {

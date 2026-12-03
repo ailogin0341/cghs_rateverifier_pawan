@@ -27,9 +27,12 @@ interface ExtractedBillItem {
   treatment: string;
   qty: number;
   unitRate: number;
+  tariffAmount?: number;
   amount: number;
   discount: number;
   netAmount: number;
+  sectionName?: string;
+  rawText?: string;
 }
 
 function parseDataUrl(dataUrl: string, fallbackMime: string): { mimeType: string; base64: string } {
@@ -114,21 +117,29 @@ const BILL_ITEM_SCHEMA = {
             type: Type.STRING,
             description: 'Item date if printed, else empty string.',
           },
+          sectionName: {
+            type: Type.STRING,
+            description: 'Printed section heading above this row (e.g. ANAESTHESIA, CLINICAL PATHOLOGY, GEN UNITS), else "".',
+          },
           treatment: {
             type: Type.STRING,
             description: 'Exact treatment/investigation/medicine name as printed.',
           },
           qty: {
             type: Type.NUMBER,
-            description: 'Numeric quantity (default 1).',
+            description: 'Numeric quantity (default 1). Extract from "2Days", "2 Nos", Qty column, etc.',
           },
           unitRate: {
             type: Type.NUMBER,
             description: 'Printed unit rate per qty if shown, else 0.',
           },
+          tariffAmount: {
+            type: Type.NUMBER,
+            description: 'Printed Tariff Amount column if present, else 0.',
+          },
           discount: {
             type: Type.NUMBER,
-            description: 'Discount amount if printed, else 0.',
+            description: 'Discount / Concession amount if printed, else 0.',
           },
           netAmount: {
             type: Type.NUMBER,
@@ -142,10 +153,43 @@ const BILL_ITEM_SCHEMA = {
   required: ['items'],
 };
 
-const EXTRACTION_SYSTEM_INSTRUCTION = `Extract EVERY billed line item from the Indian medical bill strictly in exact top-to-bottom serial order (S. No. 1, 2, 3...).
-- Never group, sort, reorder, or omit rows (include bed/ICU charges, doctor visits, scans, admission, registration, diet, nursing, lab tests, medicines).
-- Keep full description as printed. Parse Qty ("2 Days" -> 2) and Amount ("13,000" -> 13000) as plain numbers. Exclude grand total/subtotal rows.
-- For billMeta (patientName, hospitalName, billNumber, billDate) and item date/unitRate: extract ONLY if clearly printed on the bill; leave "" or 0 if not printed — NEVER guess or invent missing data.`;
+const EXTRACTION_SYSTEM_INSTRUCTION = `Extract EVERY billed line item from the Indian medical bill strictly in exact top-to-bottom printed serial order (S. No. 1, 2, 3...).
+- Never group, sort, reorder, merge, or invent rows. Preserve exact line sequence from top to bottom (including bed/ICU charges, doctor visits, lab investigations, scans, admission, registration, billing adjustments, nursing, surgeries, implants, consumables, and medicines).
+- STRICTLY EXCLUDE non-billable/irrelevant lines: hospital headers/addresses/phone/email/GSTIN/PAN, patient demographics (UHID, MR No, IPD/OPD No, Age/Sex, DOA/DOD), table column headings ("S.No", "Particulars", "Qty", "Rate", "Amount"), pure section sub-headers, tax summary rows (CGST/SGST/IGST/Taxable Value), bill summary totals ("Sub-Total", "Grand Total", "Net Payable", "Advance Paid", "Balance Due", "Round Off", "Amount in Words"), and signatures/footers.
+- IMPORTANT: Keep genuine clinical tests/procedures that contain "Total", such as "Total Bilirubin", "Total Protein", "Total Cholesterol", "Total WBC/Leukocyte Count", or "Total Hip/Knee Replacement".
+- Keep full item description as printed (do NOT drop prefixes like "SURGERY FEES SCODE:..." or "OG3:2Days-PROF CHARGES"). Extract numeric qty accurately ("2Days" -> 2, "10 x 15" -> qty 10 & unitRate 15, "5 Nos" -> 5, "3 Tabs" -> 3) and netAmount ("13,000.00" -> 13000) as plain numbers.
+- For billMeta (patientName, hospitalName, billNumber, billDate) and item date/unitRate/tariffAmount/sectionName: extract ONLY if clearly printed on the bill; leave "" or 0 if not printed.`;
+
+const SERVER_IRRELEVANT_EXACT_OR_PREFIX_RE =
+  /^(?:(?:s\.?\s*no|sr\.?\s*no|sr\.?\s*#|serial\s*no|particulars|description|service\s*name|item\s*name|item\s*description|procedure\s*name|hsn\s*\/?\s*sac|qty|quantity|unit\s*rate|rate|amount|net\s*amount|gross\s*amount|sub[\s-]*total|subtotal|grand\s*total|gross\s*total|net\s*total|bill\s*total|total\s*(?:bill|amount|charges?|payable|claim(?:ed)?|due|discount|tax|gst|value|quantity|qty)?|net\s*(?:bill\s*)?payable|amount\s*payable|total\s*payable|balance\s*(?:due|payable|amount)?|amount\s*paid|total\s*paid|paid\s*amount|advance\s*(?:paid|received|adjusted)?|deposit\s*(?:paid|received)?|refund\s*(?:amount)?|less\s*[:\-]?\s*discount|discount\s*(?:allowed|given|amount|total)?|co[\s-]*pay(?:ment)?|patient\s*(?:share|liability|payable)|round(?:ing)?\s*off|taxable\s*(?:value|amount)|vat|service\s*tax|amount\s*in\s*words|rupees\s+.+\s+only|authorized\s*signatory|authorised\s*signatory|for\s+hospital|cashier\s*signature|patient\s*signature|thank\s*you|thanks\s*for\s*visiting|page\s+\d+\s+of\s+\d+|printed\s*(?:on|by|date))\b|(?:c|s|i|ut)?gst\b(?:\s*[@:\-]|\s*\d|\s*(?:amount|total)\b|\s*$)|e\.?\s*&?\s*o\.?\s*e\.?(?:\b|$))/i;
+
+const SERVER_IRRELEVANT_METADATA_RE =
+  /\b(?:gstin|gst\s*no|pan\s*(?:no|number)|tan\s*(?:no|number)|cin\s*(?:no|number)|uhid|mr\s*no|mrn|ipd\s*(?:no|number|id)|opd\s*(?:no|number|id)|reg(?:istration)?\s*no|bill\s*(?:no|number)|invoice\s*(?:no|number)|receipt\s*(?:no|number)|voucher\s*no|d\.?o\.?a|d\.?o\.?d|admission\s*date|discharge\s*date|patient\s*name|guardian\s*name|pin\s*code|pincode|helpline|toll\s*free)\b|\b(?:age\s*[:/]\s*\d+|(?:sex|gender)\s*[:/]|(?:bed|room|ward)\s*no\.?\s*[:\-]|(?:phone|mobile|tel)\s*(?:no\.?)?\s*[:\-]|e-?mail\s*[:\-]|www\.|https?:\/\/)/i;
+
+const SERVER_SECTION_HEADING_RE =
+  /^(?:pharmacy|medicines?|drugs?|consumables?|implants?|disposables?|pathology|biochemistry|haematology|hematology|microbiology|serology|radiology|imaging|diagnostics?|investigations?|room\s*charges?|bed\s*charges?|ward\s*charges?|doctor\s*charges?|consultation\s*charges?|OT\s*charges?|operation\s*theatre|surgery\s*charges?|nursing\s*charges?|other\s*charges?|miscellaneous|summary|bill\s*summary|breakup|details)$/i;
+
+function isIrrelevantBillLineServer(raw: string): boolean {
+  const text = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!text || text.length < 2) return true;
+  if (/^[\d\W_]+$/.test(text)) return true;
+
+  if (
+    /^total\s+(?:bilirubin|protein|cholesterol|triglyceride|thyroxine|t3|t4|psa|ige|iga|igg|igm|ldh|cpk|calcium|iron|tibc|count|leukocyte|leucocyte|wbc|rbc|platelet|hip|knee|joint|abdominal|parenteral|body)/i.test(
+      text
+    )
+  ) {
+    return false;
+  }
+
+  if (SERVER_IRRELEVANT_EXACT_OR_PREFIX_RE.test(text)) return true;
+  if (SERVER_IRRELEVANT_METADATA_RE.test(text)) return true;
+  if (SERVER_SECTION_HEADING_RE.test(text)) return true;
+  if (/\b(?:sub[\s-]*total|grand\s*total|net\s*payable|amount\s*in\s*words|balance\s*due|round\s*off)\b/i.test(text)) {
+    return true;
+  }
+  return false;
+}
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -228,24 +272,48 @@ function mapRawItems(
   rawItems: Array<Record<string, unknown>>,
   pageNum: number
 ): Omit<ExtractedBillItem, 'srNo'>[] {
-  return rawItems.map((it) => {
-    const qty = Number(it.qty) > 0 ? Number(it.qty) : 1;
-    const netAmount = Number(it.netAmount ?? it.amount) || 0;
-    const discount = Number(it.discount) || 0;
-    const amount = Number(it.amount) || netAmount + discount;
-    const unitRate = Number(it.unitRate) || (qty > 0 ? amount / qty : amount);
+  const mapped: Omit<ExtractedBillItem, 'srNo'>[] = [];
+  for (const it of rawItems) {
+    const treatment = String(it.treatment || '').replace(/\s+/g, ' ').trim();
+    if (!treatment || isIrrelevantBillLineServer(treatment)) continue;
 
-    return {
+    const rawQty = Number(it.qty);
+    const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
+    const rawNet = Number(it.netAmount ?? it.amount);
+    const netAmount = Number.isFinite(rawNet) ? Math.max(0, rawNet) : 0;
+    if (netAmount <= 0) continue;
+
+    const rawDiscount = Number(it.discount);
+    const discount = Number.isFinite(rawDiscount) && rawDiscount > 0 ? rawDiscount : 0;
+    const rawAmount = Number(it.amount);
+    const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : netAmount + discount;
+    const rawUnitRate = Number(it.unitRate);
+    const unitRate =
+      Number.isFinite(rawUnitRate) && rawUnitRate > 0
+        ? rawUnitRate
+        : qty > 0
+          ? Number((amount / qty).toFixed(2))
+          : amount;
+
+    const rawTariff = Number(it.tariffAmount);
+    const tariffAmount = Number.isFinite(rawTariff) && rawTariff > 0 ? rawTariff : undefined;
+    const sectionName = typeof it.sectionName === 'string' ? it.sectionName.trim() : undefined;
+
+    mapped.push({
       billPage: pageNum,
       date: String(it.date || '').trim(),
-      treatment: String(it.treatment || '').trim(),
+      treatment,
       qty,
       unitRate,
+      tariffAmount,
       amount,
       discount,
       netAmount,
-    };
-  });
+      sectionName: sectionName || undefined,
+      rawText: treatment,
+    });
+  }
+  return mapped;
 }
 
 export interface CreateAppOptions {
@@ -257,12 +325,27 @@ const ocrRateWindow = new Map<string, { count: number; resetAt: number }>();
 
 function getTrustedOrigins(req: Request): Set<string> {
   const trusted = new Set<string>();
-  const host = String(req.get('host') || '').trim();
-  if (host && /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(host)) {
-    trusted.add(`http://${host}`);
-    trusted.add(`https://${host}`);
+  const rawHosts = [
+    req.get('host'),
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0]
+      : '',
+  ];
+  for (const h of rawHosts) {
+    const host = String(h || '').trim();
+    if (host && /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(host)) {
+      trusted.add(`http://${host}`);
+      trusted.add(`https://${host}`);
+    }
   }
-  for (const rawUrl of [process.env.APP_URL, process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '']) {
+  for (const rawUrl of [
+    process.env.APP_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '',
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
+  ]) {
     const val = String(rawUrl || '').trim();
     if (!val || val === 'MY_APP_URL') continue;
     try {
@@ -317,7 +400,7 @@ export function createApp(options: CreateAppOptions = {}) {
         "object-src 'self' blob: data:",
         "base-uri 'self'",
         "form-action 'self'",
-        "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.usercontent.goog https://*.run.app",
+        "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.usercontent.goog https://*.googleusercontent.com https://*.run.app",
       ].join('; ')
     );
     next();
@@ -588,6 +671,37 @@ export function createApp(options: CreateAppOptions = {}) {
         body.files.length = 0;
       }
     }
+  });
+
+  // Ensure unmatched /api/* routes always return JSON (never Express HTML 404 or SPA HTML)
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Ensure JSON parser errors (400/413) and uncaught /api/* errors always return JSON
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    const errObj = err as {
+      status?: number;
+      statusCode?: number;
+      type?: string;
+      message?: string;
+    } | null;
+    const status = Number(errObj?.status || errObj?.statusCode) || 500;
+    if (errObj?.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({
+        error: 'Uploaded payload is too large. Please scan fewer pages or reduce image resolution.',
+      });
+      return;
+    }
+    if (errObj?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      res.status(400).json({ error: 'Invalid JSON request payload.' });
+      return;
+    }
+    console.error('Unhandled /api error:', err);
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: errObj?.message || 'Internal server error.',
+    });
   });
 
   return app;

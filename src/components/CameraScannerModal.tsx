@@ -58,6 +58,7 @@ import {
   sendRealtimeSignal,
   type IceServerConfig,
 } from '../utils/webrtcScanner';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 
 export interface CapturedScanPage {
   id: string;
@@ -237,6 +238,7 @@ export function CameraScannerModal({
   const [qrExpiresAt, setQrExpiresAt] = useState<number | null>(null);
   const [remainingSec, setRemainingSec] = useState(0);
   const [creatingSession, setCreatingSession] = useState(false);
+  const creatingSessionRef = useRef(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [status, setStatus] = useState<MobileConnectionStatus>('waiting');
   const [mobileDeviceLabel, setMobileDeviceLabel] = useState('');
@@ -457,6 +459,14 @@ export function CameraScannerModal({
         // play may auto-resolve via autoPlay attribute on iOS
       }
       setLocalCamReady(true);
+    } else {
+      for (const t of acquired.getTracks()) {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      }
     }
   }, [stopLocalCamera, caps.isSecureContext, facingMode]);
 
@@ -624,7 +634,8 @@ export function CameraScannerModal({
 
   // ---------- DESKTOP QR + WEBRTC + SUPABASE REALTIME SIGNALLING ----------
   const createQrSession = useCallback(async () => {
-    if (creatingSession) return;
+    if (creatingSessionRef.current) return;
+    creatingSessionRef.current = true;
     setCreatingSession(true);
     setSessionError(null);
     cleanupWebRtc();
@@ -641,7 +652,7 @@ export function CameraScannerModal({
           billRef,
         }),
       });
-      const data = (await resp.json()) as {
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         sessionId?: string;
         pairCode?: string;
         scanUrl?: string;
@@ -650,9 +661,28 @@ export function CameraScannerModal({
         status?: MobileConnectionStatus;
         iceServers?: IceServerConfig[];
         error?: string;
-      };
+      }>(resp);
+
+      // If API returned HTML (e.g., static preview or SPA fallback without /api backend),
+      // immediately open the browser's built-in camera scanner instead of failing.
+      if (!isJson) {
+        const fallbackMode: PreferredScanMode = caps.isMobileOrTablet
+          ? 'direct-camera'
+          : 'local-webcam';
+        setSessionError(null);
+        setScanMode(fallbackMode);
+        onToast(
+          'Opened local camera directly (mobile QR pairing endpoint unavailable on this host).',
+          'info'
+        );
+        return;
+      }
+
+      const data = parsedData ?? {};
       if (!resp.ok || !data.sessionId || !data.scanUrl) {
-        throw new Error(data.error || 'Unable to generate mobile pairing QR.');
+        throw new Error(
+          extractSafeApiError(resp, data, rawText, 'Unable to generate mobile pairing QR.')
+        );
       }
 
       if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
@@ -672,17 +702,26 @@ export function CameraScannerModal({
       setSessionError(msg);
       onToast(msg, 'error');
     } finally {
+      creatingSessionRef.current = false;
       setCreatingSession(false);
     }
-  }, [creatingSession, cleanupWebRtc, authedFetch, username, draftSessionId, billRef, onLogAudit, onToast]);
+  }, [cleanupWebRtc, authedFetch, username, draftSessionId, billRef, caps.isMobileOrTablet, onLogAudit, onToast]);
 
-  // Auto-create QR session when opening in QR+WebRTC mode
+  // Clear sessionError when modal closes or scanMode changes
+  useEffect(() => {
+    if (!open || scanMode !== 'qr-webrtc') {
+      setSessionError(null);
+    }
+  }, [open, scanMode]);
+
+  // Auto-create QR session once when opening in QR+WebRTC mode (never retry loop on error)
   useEffect(() => {
     if (!open || scanMode !== 'qr-webrtc') return;
+    if (sessionError) return;
     if (!sessionId || status === 'disconnected' || status === 'expired') {
       void createQrSession();
     }
-  }, [open, scanMode, sessionId, status, createQrSession]);
+  }, [open, scanMode, sessionId, status, sessionError, createQrSession]);
 
   // Render QR image from scanUrl
   useEffect(() => {
@@ -738,9 +777,12 @@ export function CameraScannerModal({
           const doFetch = authedFetch || fetch;
           const r = await doFetch(`/api/mobile-scan/sessions/${encodeURIComponent(sessionId)}/status`);
           if (r.ok) {
-            const d = (await r.json()) as { status?: MobileConnectionStatus; mobileDeviceLabel?: string };
-            if (d.status) setStatus(d.status);
-            if (d.mobileDeviceLabel) setMobileDeviceLabel(d.mobileDeviceLabel);
+            const { data: d } = await safeParseJsonResponse<{
+              status?: MobileConnectionStatus;
+              mobileDeviceLabel?: string;
+            }>(r);
+            if (d?.status) setStatus(d.status);
+            if (d?.mobileDeviceLabel) setMobileDeviceLabel(d.mobileDeviceLabel);
           }
         } catch {
           // ignore
@@ -889,9 +931,12 @@ export function CameraScannerModal({
           return;
         }
         if (r.ok) {
-          const d = (await r.json()) as { status?: MobileConnectionStatus; mobileDeviceLabel?: string };
-          if (d.mobileDeviceLabel) setMobileDeviceLabel(d.mobileDeviceLabel);
-          if (d.status && !pcRef.current) {
+          const { data: d } = await safeParseJsonResponse<{
+            status?: MobileConnectionStatus;
+            mobileDeviceLabel?: string;
+          }>(r);
+          if (d?.mobileDeviceLabel) setMobileDeviceLabel(d.mobileDeviceLabel);
+          if (d?.status && !pcRef.current) {
             setStatus(d.status);
           }
         }
@@ -1599,15 +1644,27 @@ export function CameraScannerModal({
               </div>
 
               {sessionError && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-center justify-between gap-2">
-                  <span>{sessionError}</span>
-                  <button
-                    type="button"
-                    onClick={() => void createQrSession()}
-                    className="px-3 py-1 bg-red-700 text-white rounded-lg font-semibold shrink-0"
-                  >
-                    Retry
-                  </button>
+                <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-center justify-between gap-2 flex-wrap">
+                  <span className="flex-1 min-w-[200px]">{sessionError}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionError(null);
+                        setScanMode('local-webcam');
+                      }}
+                      className="px-3 py-1 bg-white border border-red-300 text-red-800 hover:bg-red-100 rounded-lg font-semibold"
+                    >
+                      Use Desktop Camera
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void createQrSession()}
+                      className="px-3 py-1 bg-red-700 hover:bg-red-800 text-white rounded-lg font-semibold"
+                    >
+                      Retry
+                    </button>
+                  </div>
                 </div>
               )}
 

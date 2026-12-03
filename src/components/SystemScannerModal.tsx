@@ -21,6 +21,7 @@ import {
   detectDocumentQuad,
   warpPerspectiveAndEnhance,
 } from '../utils/documentScanner';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 
 interface SystemScannerDevice {
   id: string;
@@ -110,9 +111,13 @@ export function SystemScannerModal({
     try {
       const doFetch = authedFetch || fetch;
       const resp = await doFetch('/api/system-scanner/devices');
-      const data = (await resp.json()) as DeviceDiscoveryResponse & { error?: string };
-      if (!resp.ok) {
-        setScanError(data.error || 'Authentication required for system scanner.');
+      const { data, rawText, isJson } = await safeParseJsonResponse<
+        DeviceDiscoveryResponse & { error?: string }
+      >(resp);
+      if (!resp.ok || !isJson || !data) {
+        setScanError(
+          extractSafeApiError(resp, data, rawText, 'Authentication required for system scanner.')
+        );
         setDiscovery(null);
         return;
       }
@@ -198,7 +203,7 @@ export function SystemScannerModal({
           colorMode,
         }),
       });
-      const data = (await resp.json()) as {
+      const { data, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         document?: {
           id: string;
@@ -208,9 +213,11 @@ export function SystemScannerModal({
           dataUrl: string;
         };
         error?: string;
-      };
-      if (!resp.ok || !data.document) {
-        setScanError(data.error || 'Scanner did not return an image.');
+      }>(resp);
+      if (!resp.ok || !isJson || !data?.document) {
+        setScanError(
+          extractSafeApiError(resp, data, rawText, 'Scanner did not return an image.')
+        );
         return;
       }
 

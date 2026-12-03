@@ -42,6 +42,7 @@ import {
   sendRealtimeSignal,
   type IceServerConfig,
 } from '../utils/webrtcScanner';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 
 interface MobileScannerPageProps {
   sessionId?: string;
@@ -290,20 +291,26 @@ export function MobileScannerPage({ sessionId = '', token = '' }: MobileScannerP
             deviceLabel: caps.deviceLabel,
           }),
         });
-        const data = (await resp.json()) as {
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
           ok?: boolean;
           sessionInfo?: PairedSessionInfo;
           realtimeTopic?: string;
           iceServers?: IceServerConfig[];
           error?: string;
-        };
+        }>(resp);
+        const data = parsedData ?? {};
 
         if (resp.status === 401) {
           setStage('auth');
           return;
         }
-        if (!resp.ok || !data.sessionInfo) {
-          const msg = data.error || 'Unable to pair with desktop audit session.';
+        if (!resp.ok || !isJson || !data.sessionInfo) {
+          const msg = extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Unable to pair with desktop audit session.'
+          );
           if (params.code) {
             setCodeError(msg);
             setStage('code-entry');
@@ -342,14 +349,15 @@ export function MobileScannerPage({ sessionId = '', token = '' }: MobileScannerP
     const init = async () => {
       try {
         const resp = await fetch('/api/supabase/status');
-        const status = (await resp.json()) as {
+        const { data: parsedStatus, isJson } = await safeParseJsonResponse<{
           enabled?: boolean;
           url?: string;
           anonKey?: string;
-        };
+        }>(resp);
+        const status = parsedStatus ?? {};
         if (!active) return;
 
-        const isSb = Boolean(resp.ok && status.enabled);
+        const isSb = Boolean(resp.ok && isJson && status.enabled);
         setSupabaseEnabled(isSb);
 
         if (isSb) {
@@ -410,14 +418,15 @@ export function MobileScannerPage({ sessionId = '', token = '' }: MobileScannerP
           device: caps.deviceLabel,
         }),
       });
-      const data = (await resp.json()) as {
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         accessToken?: string;
         refreshToken?: string;
         user?: { username?: string; fullName?: string; status?: string };
         error?: string;
-      };
-      if (!resp.ok || !data.accessToken || !data.user) {
-        setLoginError(data.error || 'Invalid credentials.');
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson || !data.accessToken || !data.user) {
+        setLoginError(extractSafeApiError(resp, data, rawText, 'Invalid credentials.'));
         return;
       }
       if (data.user.status && data.user.status !== 'active') {
