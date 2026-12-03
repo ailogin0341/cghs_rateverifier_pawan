@@ -56,6 +56,10 @@ export interface ParsedClaimRow {
   sourceRow: number;
   derivedStatus: DerivedClaimStatus;
   pendingStatus: PendingBillStatus;
+  amountMismatchApproved?: boolean;
+  exceptionApprovedBy?: string;
+  exceptionApprovedAt?: string;
+  exceptionReason?: string;
 }
 
 export type ClaimRejectionCategory =
@@ -75,10 +79,12 @@ export interface RejectedClaimRow {
   patientRelation?: string;
   amountClaimed?: number | string;
   amountPassed?: number | string;
+  excessAmount?: number;
   remarks?: string;
   reason: string;
   rejectionCategory?: ClaimRejectionCategory;
   canSafelyImport?: boolean;
+  canApproveException?: boolean;
   requiresCorrection?: boolean;
   existingClaimKey?: string;
 }
@@ -87,6 +93,8 @@ export interface ParsedClaimExcelResult {
   totalDataRows: number;
   validRows: ParsedClaimRow[];
   conditionalRejectedRows: ParsedClaimRow[];
+  exceptionCandidateRows: ParsedClaimRow[];
+  approvableExceptionCount: number;
   rejectedRows: RejectedClaimRow[];
   duplicateCount: number;
   missingOrInvalidCount: number;
@@ -650,6 +658,13 @@ export function parseMedicalClaimsExcel(
   const startRow = headerRowIdx >= 0 ? headerRowIdx + 1 : range.s.r;
   const validRows: ParsedClaimRow[] = [];
   const conditionalRejectedRows: ParsedClaimRow[] = [];
+  const pendingExceptionCandidates: Array<{
+    baseSignature: string;
+    cleanClaimRef: string;
+    row: Omit<ParsedClaimRow, 'claimKey'>;
+    rejectedRef: RejectedClaimRow;
+  }> = [];
+  const exceptionCandidateRows: ParsedClaimRow[] = [];
   const rejectedRows: RejectedClaimRow[] = [];
   const warnings: string[] = [];
   const seenClaimKeys = new Set<string>();
@@ -770,11 +785,20 @@ export function parseMedicalClaimsExcel(
 
     if (blockingReasons.length > 0 || softReasons.length > 0) {
       const allReasons = [...blockingReasons, ...softReasons];
+      const isSolelyAmountMismatch =
+        blockingReasons.length === 1 &&
+        rowCategory === 'amount_mismatch' &&
+        softReasons.length === 0;
       let canSafelyImport = blockingReasons.length === 0;
       let resolvedCategory: ClaimRejectionCategory = rowCategory;
       let candidateRow: ParsedClaimRow | null = null;
+      let deferredExceptionDraft: {
+        baseSignature: string;
+        cleanClaimRef: string;
+        row: Omit<ParsedClaimRow, 'claimKey'>;
+      } | null = null;
 
-      if (canSafelyImport) {
+      if (canSafelyImport || isSolelyAmountMismatch) {
         const accountHash = hashAccountNo(cisfNorm, accountNorm, explicitServiceRoleKey);
         const baseSignature = buildCanonicalClaimBaseSignature({
           cisfNoNorm: cisfNorm,
@@ -786,51 +810,84 @@ export function parseMedicalClaimsExcel(
           amountClaimed: claimedCell.value,
           claimRef: cleanClaimRef,
         });
-        let claimKey: string;
-        if (cleanClaimRef) {
-          claimKey = `${baseSignature}:REF`;
-        } else {
-          const nextOcc = (sigOccurrenceMap.get(baseSignature) || 0) + 1;
-          sigOccurrenceMap.set(baseSignature, nextOcc);
-          claimKey = `${baseSignature}:${nextOcc}`;
-        }
 
-        if (seenClaimKeys.has(claimKey)) {
-          canSafelyImport = false;
-          resolvedCategory = 'duplicate';
-          duplicateCount += 1;
-          allReasons.push(
-            cleanClaimRef
-              ? `Duplicate Claim ID "${cleanClaimRef}" for CISF No. ${rawCisf} inside uploaded file`
-              : `Duplicate claim record detected at row ${excelRowNum} inside uploaded file`
-          );
-        } else {
-          seenClaimKeys.add(claimKey);
+        if (canSafelyImport) {
+          let claimKey: string;
+          if (cleanClaimRef) {
+            claimKey = `${baseSignature}:REF`;
+          } else {
+            const nextOcc = (sigOccurrenceMap.get(baseSignature) || 0) + 1;
+            sigOccurrenceMap.set(baseSignature, nextOcc);
+            claimKey = `${baseSignature}:${nextOcc}`;
+          }
+
+          if (seenClaimKeys.has(claimKey)) {
+            canSafelyImport = false;
+            resolvedCategory = 'duplicate';
+            duplicateCount += 1;
+            allReasons.push(
+              cleanClaimRef
+                ? `Duplicate Claim ID "${cleanClaimRef}" for CISF No. ${rawCisf} inside uploaded file`
+                : `Duplicate claim record detected at row ${excelRowNum} inside uploaded file`
+            );
+          } else {
+            seenClaimKeys.add(claimKey);
+            const evalResult = evaluateIndividualBillStatusAndAmounts(
+              claimedCell.value,
+              passedCell.value,
+              explicitStatus,
+              remarks
+            );
+            candidateRow = {
+              claimKey,
+              subBillNo: cleanSubBillNo,
+              cisfNo: rawCisf.trim(),
+              cisfNoNorm: cisfNorm,
+              rank: cleanRank,
+              personnelName: cleanName,
+              patientRelation: cleanPatientRelation,
+              amountClaimed: claimedCell.value,
+              amountPassed: passedCell.value,
+              accountHash,
+              maskedAccount: maskAccountNo(accountNorm),
+              claimRef: cleanClaimRef,
+              claimStatusOverride: explicitStatus,
+              remarks: remarks.trim(),
+              hospitalName: hospitalName.trim(),
+              sourceRow: excelRowNum,
+              derivedStatus: evalResult.claimStatus,
+              pendingStatus: evalResult.pendingStatus,
+            };
+          }
+        } else if (isSolelyAmountMismatch) {
           const evalResult = evaluateIndividualBillStatusAndAmounts(
             claimedCell.value,
             passedCell.value,
             explicitStatus,
             remarks
           );
-          candidateRow = {
-            claimKey,
-            subBillNo: cleanSubBillNo,
-            cisfNo: rawCisf.trim(),
-            cisfNoNorm: cisfNorm,
-            rank: cleanRank,
-            personnelName: cleanName,
-            patientRelation: cleanPatientRelation,
-            amountClaimed: claimedCell.value,
-            amountPassed: passedCell.value,
-            accountHash,
-            maskedAccount: maskAccountNo(accountNorm),
-            claimRef: cleanClaimRef,
-            claimStatusOverride: explicitStatus,
-            remarks: remarks.trim(),
-            hospitalName: hospitalName.trim(),
-            sourceRow: excelRowNum,
-            derivedStatus: evalResult.claimStatus,
-            pendingStatus: evalResult.pendingStatus,
+          deferredExceptionDraft = {
+            baseSignature,
+            cleanClaimRef,
+            row: {
+              subBillNo: cleanSubBillNo,
+              cisfNo: rawCisf.trim(),
+              cisfNoNorm: cisfNorm,
+              rank: cleanRank,
+              personnelName: cleanName,
+              patientRelation: cleanPatientRelation,
+              amountClaimed: claimedCell.value,
+              amountPassed: passedCell.value,
+              accountHash,
+              maskedAccount: maskAccountNo(accountNorm),
+              claimRef: cleanClaimRef,
+              claimStatusOverride: explicitStatus,
+              remarks: remarks.trim(),
+              hospitalName: hospitalName.trim(),
+              sourceRow: excelRowNum,
+              derivedStatus: evalResult.claimStatus,
+              pendingStatus: evalResult.pendingStatus,
+            },
           };
         }
       }
@@ -848,14 +905,25 @@ export function parseMedicalClaimsExcel(
         patientRelation: cleanPatientRelation,
         amountClaimed: claimedCell.ok ? claimedCell.value : claimedCell.rawDisplay || '',
         amountPassed: passedCell.ok ? passedCell.value : passedCell.rawDisplay || '',
+        excessAmount: isSolelyAmountMismatch
+          ? roundCurrency(passedCell.value - claimedCell.value)
+          : undefined,
         remarks: remarks.trim(),
         reason: allReasons.join('; '),
         rejectionCategory: resolvedCategory,
         canSafelyImport,
+        canApproveException: Boolean(deferredExceptionDraft),
         requiresCorrection: !canSafelyImport && resolvedCategory !== 'duplicate',
         existingClaimKey: candidateRow?.claimKey,
       };
       rejectedRows.push(rejectedEntry);
+
+      if (deferredExceptionDraft) {
+        pendingExceptionCandidates.push({
+          ...deferredExceptionDraft,
+          rejectedRef: rejectedEntry,
+        });
+      }
 
       if (canSafelyImport && candidateRow) {
         conditionalRejectedRows.push(candidateRow);
@@ -968,10 +1036,45 @@ export function parseMedicalClaimsExcel(
     }
   }
 
+  // Assign canonical claim keys to solely-amount_mismatch exception candidates in a second pass
+  // so existing valid rows never shift keys and intra-file duplicates remain blocked.
+  for (const cand of pendingExceptionCandidates) {
+    let claimKey: string;
+    if (cand.cleanClaimRef) {
+      claimKey = `${cand.baseSignature}:REF`;
+    } else {
+      const nextOcc = (sigOccurrenceMap.get(cand.baseSignature) || 0) + 1;
+      sigOccurrenceMap.set(cand.baseSignature, nextOcc);
+      claimKey = `${cand.baseSignature}:${nextOcc}`;
+    }
+
+    if (seenClaimKeys.has(claimKey)) {
+      cand.rejectedRef.rejectionCategory = 'duplicate';
+      cand.rejectedRef.canApproveException = false;
+      cand.rejectedRef.canSafelyImport = false;
+      cand.rejectedRef.requiresCorrection = false;
+      cand.rejectedRef.reason = cand.cleanClaimRef
+        ? `Duplicate Claim ID "${cand.cleanClaimRef}" for CISF No. ${cand.row.cisfNo} inside uploaded file`
+        : `Duplicate claim record detected at row ${cand.row.sourceRow} inside uploaded file`;
+      duplicateCount += 1;
+      missingOrInvalidCount = Math.max(0, missingOrInvalidCount - 1);
+      continue;
+    }
+
+    seenClaimKeys.add(claimKey);
+    cand.rejectedRef.existingClaimKey = claimKey;
+    exceptionCandidateRows.push({
+      claimKey,
+      ...cand.row,
+    });
+  }
+
   return {
     totalDataRows,
     validRows,
     conditionalRejectedRows,
+    exceptionCandidateRows,
+    approvableExceptionCount: exceptionCandidateRows.length,
     rejectedRows,
     duplicateCount,
     missingOrInvalidCount,
@@ -1024,6 +1127,7 @@ export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
   const claims = rows.map((row, idx) => formatClaimForClient(row, idx + 1));
   let totalClaimed = 0;
   let totalPassed = 0;
+  let totalPending = 0;
   let pendingSectionCount = 0;
   let pendingOnlyCount = 0;
   let notPassedOnlyCount = 0;
@@ -1033,6 +1137,7 @@ export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
   for (const c of claims) {
     totalClaimed = roundCurrency(totalClaimed + c.amountClaimed);
     totalPassed = roundCurrency(totalPassed + c.amountPassed);
+    totalPending = roundCurrency(totalPending + c.amountPending);
     if (c.includeInPendingSection) {
       pendingSectionCount += 1;
       if (c.pendingStatus === 'Not-Passed') {
@@ -1044,8 +1149,6 @@ export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
       }
     }
   }
-
-  const totalPending = roundCurrency(Math.max(0, totalClaimed - totalPassed));
 
   const first = claims[0];
   return {
@@ -1145,7 +1248,11 @@ function isMissingClaimColumnOrTableError(
     msg.includes('owner_scope') ||
     msg.includes('uploaded_by_user_id') ||
     msg.includes('sub_bill_no') ||
-    msg.includes('patient_relation')
+    msg.includes('patient_relation') ||
+    msg.includes('amount_mismatch_approved') ||
+    msg.includes('exception_approved_by') ||
+    msg.includes('exception_approved_at') ||
+    msg.includes('exception_reason')
   );
 }
 
@@ -1209,6 +1316,7 @@ function haveClaimFieldsChanged(
     claim_status_override: string;
     remarks: string;
     hospital_name: string;
+    amount_mismatch_approved?: boolean;
   }
 ): boolean {
   if (String(existing.sub_bill_no || '').trim() !== String(incoming.sub_bill_no || '').trim()) {
@@ -1239,6 +1347,9 @@ function haveClaimFieldsChanged(
   }
   if (String(existing.remarks || '').trim() !== incoming.remarks.trim()) return true;
   if (String(existing.hospital_name || '').trim() !== incoming.hospital_name.trim()) return true;
+  if (Boolean(existing.amount_mismatch_approved) !== Boolean(incoming.amount_mismatch_approved)) {
+    return true;
+  }
   return false;
 }
 
@@ -1737,18 +1848,22 @@ async function fetchLiveClaimPortalStats(admin: SupabaseClient): Promise<{
     const uniquePersonnelSet = new Set<string>();
     let totalClaimed = 0;
     let totalPassed = 0;
+    let totalPending = 0;
     for (const r of primaryAgg.rows) {
       const norm = normalizeCisfNo(String(r.cisf_no_norm || ''));
       if (norm) uniquePersonnelSet.add(norm);
-      totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
-      totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+      const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
+      const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
+      totalClaimed = roundCurrency(totalClaimed + claimed);
+      totalPassed = roundCurrency(totalPassed + passed);
+      totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
     }
     return {
       totalClaims: primaryAgg.rows.length,
       uniquePersonnel: uniquePersonnelSet.size,
       totalClaimed,
       totalPassed,
-      totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
+      totalPending,
     };
   }
 
@@ -1761,6 +1876,7 @@ async function fetchLiveClaimPortalStats(admin: SupabaseClient): Promise<{
   let totalClaims = 0;
   let totalClaimed = 0;
   let totalPassed = 0;
+  let totalPending = 0;
   for (const bucket of [...adminBuckets, ...userBuckets]) {
     const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
     if (claims.length > 0) {
@@ -1774,8 +1890,11 @@ async function fetchLiveClaimPortalStats(admin: SupabaseClient): Promise<{
       if (k && seenClaimKeys.has(k)) continue;
       if (k) seenClaimKeys.add(k);
       totalClaims += 1;
-      totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
-      totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+      const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
+      const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
+      totalClaimed = roundCurrency(totalClaimed + claimed);
+      totalPassed = roundCurrency(totalPassed + passed);
+      totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
     }
   }
   return {
@@ -1783,7 +1902,7 @@ async function fetchLiveClaimPortalStats(admin: SupabaseClient): Promise<{
     uniquePersonnel: uniquePersonnelSet.size,
     totalClaimed,
     totalPassed,
-    totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
+    totalPending,
   };
 }
 
@@ -2114,31 +2233,53 @@ export async function deleteClaimUploadBatch(
           const prevRow = snap.prev_row || {};
           if (!ck || !prevBatch || !remainingIds.has(prevBatch)) continue;
 
-          const { data: restoredRows, error: restoreErr } = await admin
+          const restorePayload = {
+            sub_bill_no: String(prevRow.sub_bill_no ?? ''),
+            cisf_no: String(prevRow.cisf_no ?? ''),
+            cisf_no_norm: String(prevRow.cisf_no_norm ?? ''),
+            rank: String(prevRow.rank || '-'),
+            personnel_name: String(prevRow.personnel_name ?? ''),
+            patient_relation: String(prevRow.patient_relation ?? ''),
+            amount_claimed: Number(prevRow.amount_claimed) || 0,
+            amount_passed: Number(prevRow.amount_passed) || 0,
+            account_hash: String(prevRow.account_hash ?? ''),
+            claim_ref: String(prevRow.claim_ref ?? ''),
+            claim_status_override: String(prevRow.claim_status_override ?? ''),
+            remarks: String(prevRow.remarks ?? ''),
+            hospital_name: String(prevRow.hospital_name ?? ''),
+            source_row: Number(prevRow.source_row) || 0,
+            batch_id: prevBatch,
+            uploaded_by_user_id: (prevRow.uploaded_by_user_id as string | null) ?? null,
+            owner_scope: String(prevRow.owner_scope || 'admin'),
+            amount_mismatch_approved: Boolean(prevRow.amount_mismatch_approved),
+            exception_approved_by: String(prevRow.exception_approved_by ?? ''),
+            exception_approved_at: (prevRow.exception_approved_at as string | null) ?? null,
+            exception_reason: String(prevRow.exception_reason ?? ''),
+            updated_at: new Date().toISOString(),
+          };
+          let { data: restoredRows, error: restoreErr } = await admin
             .from('medical_claims')
-            .update({
-              sub_bill_no: String(prevRow.sub_bill_no ?? ''),
-              cisf_no: String(prevRow.cisf_no ?? ''),
-              cisf_no_norm: String(prevRow.cisf_no_norm ?? ''),
-              rank: String(prevRow.rank || '-'),
-              personnel_name: String(prevRow.personnel_name ?? ''),
-              patient_relation: String(prevRow.patient_relation ?? ''),
-              amount_claimed: Number(prevRow.amount_claimed) || 0,
-              amount_passed: Number(prevRow.amount_passed) || 0,
-              account_hash: String(prevRow.account_hash ?? ''),
-              claim_ref: String(prevRow.claim_ref ?? ''),
-              claim_status_override: String(prevRow.claim_status_override ?? ''),
-              remarks: String(prevRow.remarks ?? ''),
-              hospital_name: String(prevRow.hospital_name ?? ''),
-              source_row: Number(prevRow.source_row) || 0,
-              batch_id: prevBatch,
-              uploaded_by_user_id: (prevRow.uploaded_by_user_id as string | null) ?? null,
-              owner_scope: String(prevRow.owner_scope || 'admin'),
-              updated_at: new Date().toISOString(),
-            })
+            .update(restorePayload)
             .eq('claim_key', ck)
             .eq('batch_id', batchId)
             .select('id');
+          if (restoreErr && isMissingClaimColumnOrTableError(restoreErr)) {
+            const {
+              amount_mismatch_approved: _ama,
+              exception_approved_by: _eab,
+              exception_approved_at: _eaa,
+              exception_reason: _er,
+              ...legacyRestore
+            } = restorePayload;
+            const retryRes = await admin
+              .from('medical_claims')
+              .update(legacyRestore)
+              .eq('claim_key', ck)
+              .eq('batch_id', batchId)
+              .select('id');
+            restoredRows = retryRes.data;
+            restoreErr = retryRes.error;
+          }
           if (restoreErr) throw restoreErr;
           if ((restoredRows || []).length > 0) {
             restoredClaimsCount += restoredRows!.length;
@@ -2371,10 +2512,57 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         );
       }
 
-      const combinedRejected = [...parsed.rejectedRows, ...duplicateRejectedPreview].sort(
+      const exceptionByRow = new Map<number, ParsedClaimRow>();
+      for (const er of parsed.exceptionCandidateRows) {
+        exceptionByRow.set(er.sourceRow, er);
+      }
+
+      let duplicateExceptionCount = 0;
+      const evaluatedParserRejected = parsed.rejectedRows.map((rej) => {
+        if (!rej.canApproveException) return rej;
+        const cand = exceptionByRow.get(rej.rowNumber);
+        if (!cand) return rej;
+        const scopedKey = scopeClaimKeyForOwner(cand.claimKey, scope);
+        const existingRow = existingMap.get(scopedKey);
+        if (!existingRow) return rej;
+
+        const changed = haveClaimFieldsChanged(existingRow, {
+          sub_bill_no: cand.subBillNo,
+          cisf_no: cand.cisfNo,
+          cisf_no_norm: cand.cisfNoNorm,
+          rank: cand.rank,
+          personnel_name: cand.personnelName,
+          patient_relation: cand.patientRelation,
+          amount_claimed: cand.amountClaimed,
+          amount_passed: cand.amountPassed,
+          account_hash: cand.accountHash,
+          claim_ref: cand.claimRef,
+          claim_status_override: cand.claimStatusOverride,
+          remarks: cand.remarks,
+          hospital_name: cand.hospitalName,
+          amount_mismatch_approved: true,
+        });
+        if (!changed) {
+          duplicateExceptionCount += 1;
+          return {
+            ...rej,
+            reason:
+              'Duplicate record — already exists unchanged as an approved exception in shared Claim Register (will be skipped)',
+            rejectionCategory: 'duplicate' as const,
+            canSafelyImport: false,
+            canApproveException: false,
+            requiresCorrection: false,
+            existingClaimKey: scopedKey,
+          };
+        }
+        return rej;
+      });
+
+      const combinedRejected = [...evaluatedParserRejected, ...duplicateRejectedPreview].sort(
         (a, b) => a.rowNumber - b.rowNumber
       );
       const safelyImportableRejectedCount = parsed.conditionalRejectedRows.length;
+      const approvableExceptionCount = combinedRejected.filter((r) => r.canApproveException).length;
 
       res.json({
         ok: true,
@@ -2383,10 +2571,11 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         totalRows: parsed.totalDataRows,
         validCount: scopedRows.length,
         rejectedCount: parsed.rejectedRows.length + willSkipDuplicateCount,
-        duplicateCount: parsed.duplicateCount + willSkipDuplicateCount,
-        missingOrInvalidCount: parsed.missingOrInvalidCount,
+        duplicateCount: parsed.duplicateCount + willSkipDuplicateCount + duplicateExceptionCount,
+        missingOrInvalidCount: Math.max(0, parsed.missingOrInvalidCount - duplicateExceptionCount),
         conflictCount: parsed.conflictCount,
         safelyImportableRejectedCount,
+        approvableExceptionCount,
         willInsertCount,
         willUpdateCount,
         willSkipDuplicateCount,
@@ -2427,6 +2616,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         rejectedDecision,
         approvedRejectedRows,
         confirmRejectedImport,
+        approvedExceptionRows,
+        confirmExceptionImport,
       } = req.body as {
         fileName?: string;
         fileBase64?: string;
@@ -2434,6 +2625,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         rejectedDecision?: ClaimRejectedDecision;
         approvedRejectedRows?: number[] | 'all';
         confirmRejectedImport?: boolean;
+        approvedExceptionRows?: number[] | 'all';
+        confirmExceptionImport?: boolean;
       };
 
       const decision: ClaimRejectedDecision =
@@ -2459,6 +2652,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           remainingUnprocessedCount: 0,
           rejectedAttemptedCount: 0,
           rejectedImportedCount: 0,
+          approvableExceptionCount: 0,
           storageSaved: false,
           rejectedRows: [],
         });
@@ -2466,12 +2660,23 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       }
 
       if (decision === 'include_rejected') {
-        if (!confirmRejectedImport) {
+        if (!confirmRejectedImport && !confirmExceptionImport) {
           res.status(400).json({
             error: 'Explicit confirmation is required before importing rejected records.',
           });
           return;
         }
+      }
+
+      const hasExceptionSelection =
+        approvedExceptionRows === 'all' ||
+        (Array.isArray(approvedExceptionRows) && approvedExceptionRows.length > 0);
+      if (hasExceptionSelection && !confirmExceptionImport) {
+        res.status(400).json({
+          error:
+            'Explicit confirmation is required before importing Amount Passed > Amount Claimed exception records.',
+        });
+        return;
       }
 
       const cleanName = String(fileName || '').trim();
@@ -2514,23 +2719,59 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         conditionalByRowNum.set(cr.sourceRow, cr);
       }
 
+      const approvedExceptionRowSet =
+        hasExceptionSelection && Array.isArray(approvedExceptionRows)
+          ? new Set(approvedExceptionRows.map((n) => Number(n)).filter((n) => Number.isFinite(n)))
+          : null;
+      const exceptionByRowNum = new Map<number, ParsedClaimRow>();
+      for (const er of parsed.exceptionCandidateRows) {
+        exceptionByRowNum.set(er.sourceRow, er);
+      }
+
       const approvedSafeRows: ParsedClaimRow[] = [];
       const approvedSafeRowNums = new Set<number>();
+      const approvedExceptionRowNums = new Set<number>();
       let rejectedAttemptedCount = 0;
+      const nowExceptionIso = new Date().toISOString();
 
-      if (decision === 'include_rejected') {
+      if (decision === 'include_rejected' || hasExceptionSelection) {
         for (const rej of parsed.rejectedRows) {
-          const selected =
-            approvedRejectedRows === 'all' ||
-            approvedRejectedRows === undefined ||
-            (approvedRowFilterSet !== null && approvedRowFilterSet.has(rej.rowNumber));
-          if (!selected) continue;
+          const selectedInGeneral =
+            decision === 'include_rejected' &&
+            (approvedRejectedRows === 'all' ||
+              approvedRejectedRows === undefined ||
+              (approvedRowFilterSet !== null && approvedRowFilterSet.has(rej.rowNumber)));
+          const selectedInExceptions =
+            hasExceptionSelection &&
+            Boolean(confirmExceptionImport) &&
+            Boolean(rej.canApproveException) &&
+            (approvedExceptionRows === 'all' ||
+              (approvedExceptionRowSet !== null && approvedExceptionRowSet.has(rej.rowNumber)));
+
+          if (!selectedInGeneral && !selectedInExceptions) continue;
 
           rejectedAttemptedCount += 1;
           const candidate = conditionalByRowNum.get(rej.rowNumber);
           if (candidate && rej.canSafelyImport) {
             approvedSafeRows.push(candidate);
             approvedSafeRowNums.add(rej.rowNumber);
+            continue;
+          }
+
+          if (selectedInExceptions) {
+            const excCandidate = exceptionByRowNum.get(rej.rowNumber);
+            if (excCandidate) {
+              approvedSafeRows.push({
+                ...excCandidate,
+                amountMismatchApproved: true,
+                exceptionApprovedBy: scope.username,
+                exceptionApprovedAt: nowExceptionIso,
+                exceptionReason:
+                  'Amount Passed (Column M) exceeded Amount Claimed (Column H) — explicitly approved',
+              });
+              approvedSafeRowNums.add(rej.rowNumber);
+              approvedExceptionRowNums.add(rej.rowNumber);
+            }
           }
         }
       }
@@ -2550,6 +2791,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           remainingUnprocessedCount: parsed.rejectedRows.length,
           rejectedAttemptedCount,
           rejectedImportedCount: 0,
+          approvableExceptionCount: parsed.approvableExceptionCount,
           rejectedRows: parsed.rejectedRows.slice(0, 5000),
         });
         return;
@@ -2594,6 +2836,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         remarks: r.remarks,
         hospital_name: r.hospitalName,
         source_row: r.sourceRow,
+        amount_mismatch_approved: Boolean(r.amountMismatchApproved),
+        exception_approved_by: r.exceptionApprovedBy || '',
+        exception_approved_at: r.exceptionApprovedAt || null,
+        exception_reason: r.exceptionReason || '',
       });
 
       const allNormalizedRows = combinedRowsToProcess.map(mapParsedToDbRow);
@@ -2612,6 +2858,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             return {
               ...rej,
               reason: `${rej.reason} — Duplicate claims cannot be inserted twice; use Update mode with modified fields or Replace All Records mode.`,
+            };
+          }
+          if (rej.canApproveException) {
+            return {
+              ...rej,
+              reason: `${rej.reason} — Requires explicit exception approval confirmation via "Approve & Import Rejected Records".`,
             };
           }
           return {
@@ -2652,11 +2904,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               amountPassed: r.amount_passed,
               remarks: r.remarks,
               reason:
-                decision === 'include_rejected'
+                decision === 'include_rejected' || approvedExceptionRowNums.has(r.source_row)
                   ? 'Duplicate record — already exists unchanged in shared Claim Register (use Update with modified fields or Replace All Records mode)'
                   : 'Duplicate record — already exists unchanged in shared Claim Register (skipped)',
               rejectionCategory: 'duplicate',
               canSafelyImport: false,
+              canApproveException: false,
               requiresCorrection: false,
               existingClaimKey: r.claim_key,
             });
@@ -2949,6 +3202,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                     owner_scope: _o,
                     sub_bill_no: _sb,
                     patient_relation: _pr,
+                    amount_mismatch_approved: _ama,
+                    exception_approved_by: _eab,
+                    exception_approved_at: _eaa,
+                    exception_reason: _er,
                     ...rest
                   }) => rest
                 );
@@ -2970,6 +3227,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                     owner_scope: _o,
                     sub_bill_no: _sb,
                     patient_relation: _pr,
+                    amount_mismatch_approved: _ama,
+                    exception_approved_by: _eab,
+                    exception_approved_at: _eaa,
+                    exception_reason: _er,
                     ...legacySingle
                   } = single;
                   const retryRow = await admin
@@ -3102,6 +3363,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                       source_row: prev.source_row ?? 0,
                       uploaded_by_user_id: prev.uploaded_by_user_id ?? null,
                       owner_scope: prev.owner_scope ?? 'admin',
+                      amount_mismatch_approved: Boolean(prev.amount_mismatch_approved),
+                      exception_approved_by: prev.exception_approved_by ?? '',
+                      exception_approved_at: prev.exception_approved_at ?? null,
+                      exception_reason: prev.exception_reason ?? '',
                     },
                   });
                 }
@@ -3173,6 +3438,15 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           throw rpcErr;
         }
 
+        const failedConflictRowSet = new Set(dbConstraintConflicts.map((c) => c.rowNumber));
+        const skippedDupRowSet = new Set(skippedDuplicates.map((d) => d.rowNumber));
+        const committedExceptionRows = [...rowsToInsert, ...rowsToUpdate].filter(
+          (r) =>
+            approvedExceptionRowNums.has(r.source_row) &&
+            !failedConflictRowSet.has(r.source_row) &&
+            !skippedDupRowSet.has(r.source_row)
+        );
+
         const rejectedNotImportedCount = combinedRejectedRows.length;
         const requiresCorrectionCount = combinedRejectedRows.filter((r) => r.requiresCorrection).length;
         const remainingUnprocessedCount =
@@ -3189,6 +3463,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           rejectedAttemptedCount,
           rejectedImportedCount,
           combinedRejectedRows,
+          committedExceptionRows,
         };
       });
 
@@ -3199,6 +3474,43 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         );
       }
 
+      if (importResult.committedExceptionRows.length > 0) {
+        const excLogs = importResult.committedExceptionRows.map((r) => ({
+          batch_id: batchId,
+          claim_key: r.claim_key,
+          source_row: r.source_row,
+          cisf_no: r.cisf_no,
+          sub_bill_no: r.sub_bill_no,
+          personnel_name: r.personnel_name,
+          amount_claimed: r.amount_claimed,
+          amount_passed: r.amount_passed,
+          difference_amount: roundCurrency(r.amount_passed - r.amount_claimed),
+          rejection_reason: 'Amount Passed (Column M) cannot exceed Amount Claimed (Column H)',
+          approved_by: scope.username,
+          approved_by_user_id: scope.uid,
+          approved_at: nowExceptionIso,
+        }));
+        const { error: excErr } = await admin.from('claim_exception_approvals').insert(excLogs);
+        if (excErr && isMissingClaimColumnOrTableError(excErr)) {
+          await admin.from('user_work').upsert(
+            {
+              id: `__claim_portal__::exceptions::${batchId}_${Date.now()}`,
+              user_id: scope.uid,
+              title: '__CLAIM_PORTAL_EXCEPTION_LOG__',
+              content: { batchId, entries: excLogs, approvedAt: nowExceptionIso },
+            },
+            { onConflict: 'id' }
+          );
+        }
+        await admin.from('audit_logs').insert({
+          user_id: scope.uid,
+          username: scope.username,
+          action: 'CLAIM_EXCEPTION_APPROVED',
+          details: `[${scope.mode.toUpperCase()}] Approved & imported ${excLogs.length} Amount Passed > Amount Claimed exception record(s) from ${cleanName} (batch=${batchId}, rows=${excLogs.map((e) => e.source_row).join(',')})`,
+          device: 'Web Browser',
+        });
+      }
+
       await admin.from('audit_logs').insert({
         user_id: scope.uid,
         username: scope.username,
@@ -3206,6 +3518,11 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         details: `[${scope.mode.toUpperCase()}] Imported ${cleanName} (${importMode}, decision=${decision}): ${importResult.importedCount} inserted, ${importResult.updatedCount} updated, ${importResult.rejectedCount} rejected (${importResult.duplicateCount} duplicates skipped)`,
         device: 'Web Browser',
       });
+
+      const liveStats = await fetchLiveClaimPortalStats(admin);
+      const approvableExceptionCount = importResult.combinedRejectedRows.filter(
+        (r) => r.canApproveException
+      ).length;
 
       res.json({
         ok: true,
@@ -3222,9 +3539,11 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         remainingUnprocessedCount: importResult.remainingUnprocessedCount,
         rejectedAttemptedCount: importResult.rejectedAttemptedCount,
         rejectedImportedCount: importResult.rejectedImportedCount,
+        approvableExceptionCount,
         storageSaved: Boolean(storagePath),
         warnings,
         rejectedRows: importResult.combinedRejectedRows.slice(0, 5000),
+        stats: liveStats,
         historyEntry: {
           id: batchId,
           fileName: cleanName,
@@ -3244,6 +3563,667 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       console.error('Claim Excel import error:', err);
       res.status(500).json({
         error: 'Failed to import medical claims. Existing records were preserved.',
+      });
+    }
+  };
+
+  // ---------- SHARED APPROVE-EXCEPTIONS HANDLER (ADMIN & USER SCOPED) ----------
+  const handleApproveExceptionsRequest = async (
+    req: ClaimPortalAuthedRequest,
+    res: Response,
+    forceUserScope: boolean
+  ) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required to approve and import exception records.',
+      });
+      return;
+    }
+
+    try {
+      const {
+        batchId,
+        fileName,
+        fileBase64,
+        mode,
+        approvedRowNumbers,
+        confirmExceptionImport,
+      } = req.body as {
+        batchId?: string;
+        fileName?: string;
+        fileBase64?: string;
+        mode?: ClaimImportMode;
+        approvedRowNumbers?: number[] | 'all';
+        confirmExceptionImport?: boolean;
+      };
+
+      if (!confirmExceptionImport) {
+        res.status(400).json({
+          error:
+            'Explicit confirmation is required before approving and importing Amount Passed > Amount Claimed exception records.',
+        });
+        return;
+      }
+
+      const scope = buildClaimUploadScope(req.sbAuth!, forceUserScope);
+      const requestedBatchId = String(batchId || '').trim();
+      let cleanName = String(fileName || '').trim();
+      const b64 = String(fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+      let buffer: Buffer | null = null;
+
+      if (b64) {
+        buffer = Buffer.from(b64, 'base64');
+      } else if (requestedBatchId) {
+        let storagePath: string | null = null;
+        const { data: histRow, error: histErr } = await admin
+          .from('claim_import_history')
+          .select('file_name, storage_path')
+          .eq('id', requestedBatchId)
+          .maybeSingle();
+        if (!histErr && histRow) {
+          storagePath = String(histRow.storage_path || '').trim() || null;
+          if (!cleanName) cleanName = String(histRow.file_name || '').trim();
+        } else {
+          const { data: workRows } = await admin
+            .from('user_work')
+            .select('content')
+            .in('id', [
+              `${WORK_HISTORY_PREFIX}${requestedBatchId}`,
+              `${WORK_USER_ROOT_PREFIX}${scope.uid}::history::${requestedBatchId}`,
+            ]);
+          const firstContent = (workRows?.[0]?.content || null) as
+            | { file_name?: string; storage_path?: string }
+            | null;
+          if (firstContent) {
+            storagePath = String(firstContent.storage_path || '').trim() || null;
+            if (!cleanName) cleanName = String(firstContent.file_name || '').trim();
+          }
+        }
+        if (storagePath) {
+          const { data: downloaded, error: dlErr } = await admin.storage
+            .from('claim-excels')
+            .download(storagePath);
+          if (!dlErr && downloaded) {
+            const ab = await downloaded.arrayBuffer();
+            buffer = Buffer.from(ab);
+          }
+        }
+      }
+
+      if (!cleanName || !buffer || buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+        res.status(400).json({
+          error:
+            'Original Excel file payload is required to verify and import rejected exception records.',
+        });
+        return;
+      }
+
+      let parsed: ParsedClaimExcelResult;
+      try {
+        parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
+      } catch (parseErr) {
+        res.status(400).json({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : 'Unable to parse Excel file for exception approval.',
+        });
+        return;
+      }
+
+      const selectedRowSet =
+        Array.isArray(approvedRowNumbers)
+          ? new Set(approvedRowNumbers.map((n) => Number(n)).filter((n) => Number.isFinite(n)))
+          : null;
+
+      const selectedExceptions = parsed.exceptionCandidateRows.filter((row) =>
+        approvedRowNumbers === 'all' || approvedRowNumbers === undefined
+          ? true
+          : selectedRowSet !== null && selectedRowSet.has(row.sourceRow)
+      );
+
+      if (selectedExceptions.length === 0) {
+        res.status(400).json({
+          error:
+            'No eligible records rejected solely for Amount Passed exceeding Amount Claimed were selected.',
+        });
+        return;
+      }
+
+      const importMode: ClaimImportMode = mode === 'replace' ? 'replace' : 'update';
+      const nowIso = new Date().toISOString();
+
+      const result = await withClaimWriteLock(async () => {
+        await ensureSharedRegisterDeduplicated(admin);
+        const existingStore = await loadAllExistingClaimsMap(admin);
+
+        // Determine whether requestedBatchId exists in history so we link & update its counters cleanly
+        let targetBatchId = requestedBatchId;
+        let existingPrimaryHist: Record<string, unknown> | null = null;
+        let existingFallbackHist: { id: string; user_id: string; content: Record<string, unknown> } | null =
+          null;
+
+        if (existingStore.mode === 'primary' && requestedBatchId) {
+          const { data: hData, error: hErr } = await admin
+            .from('claim_import_history')
+            .select('*')
+            .eq('id', requestedBatchId)
+            .maybeSingle();
+          if (!hErr && hData) {
+            existingPrimaryHist = hData as Record<string, unknown>;
+          }
+        } else if (existingStore.mode === 'fallback' && requestedBatchId) {
+          const { data: wRows } = await admin
+            .from('user_work')
+            .select('id, user_id, content')
+            .or(
+              `id.eq.${WORK_HISTORY_PREFIX}${requestedBatchId},id.like.${WORK_USER_ROOT_PREFIX}%::history::${requestedBatchId}`
+            )
+            .limit(1);
+          if (wRows && wRows[0]) {
+            existingFallbackHist = {
+              id: String(wRows[0].id),
+              user_id: String(wRows[0].user_id),
+              content: (wRows[0].content || {}) as Record<string, unknown>,
+            };
+          }
+        }
+
+        const isNewBatch = !existingPrimaryHist && !existingFallbackHist;
+        if (isNewBatch) {
+          targetBatchId = `claim_exc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        }
+
+        const dbRows = selectedExceptions.map((r) => ({
+          claim_key: scopeClaimKeyForOwner(r.claimKey, scope),
+          sub_bill_no: r.subBillNo,
+          cisf_no: r.cisfNo,
+          cisf_no_norm: r.cisfNoNorm,
+          rank: r.rank,
+          personnel_name: r.personnelName,
+          patient_relation: r.patientRelation,
+          amount_claimed: r.amountClaimed,
+          amount_passed: r.amountPassed,
+          account_hash: r.accountHash,
+          claim_ref: r.claimRef,
+          claim_status_override: r.claimStatusOverride,
+          remarks: r.remarks,
+          hospital_name: r.hospitalName,
+          source_row: r.sourceRow,
+          batch_id: targetBatchId,
+          uploaded_by_user_id: scope.uploadedByUserId,
+          owner_scope: scope.ownerScope,
+          amount_mismatch_approved: true,
+          exception_approved_by: scope.username,
+          exception_approved_at: nowIso,
+          exception_reason:
+            'Amount Passed (Column M) exceeded Amount Claimed (Column H) — explicitly approved',
+        }));
+
+        const rowsToInsert: typeof dbRows = [];
+        const rowsToUpdate: typeof dbRows = [];
+        const skippedDuplicates: RejectedClaimRow[] = [];
+        const dbConstraintConflicts: RejectedClaimRow[] = [];
+
+        for (const r of dbRows) {
+          const prev = existingStore.byKey.get(r.claim_key);
+          if (!prev) {
+            rowsToInsert.push(r);
+          } else if (haveClaimFieldsChanged(prev, r)) {
+            rowsToUpdate.push(r);
+          } else {
+            skippedDuplicates.push({
+              rowNumber: r.source_row,
+              subBillNo: r.sub_bill_no,
+              cisfNo: r.cisf_no,
+              rank: r.rank,
+              name: r.personnel_name,
+              patientRelation: r.patient_relation,
+              amountClaimed: r.amount_claimed,
+              amountPassed: r.amount_passed,
+              excessAmount: roundCurrency(r.amount_passed - r.amount_claimed),
+              remarks: r.remarks,
+              reason:
+                'Duplicate record — already exists unchanged in shared Claim Register (skipped)',
+              rejectionCategory: 'duplicate',
+              canSafelyImport: false,
+              canApproveException: false,
+              requiresCorrection: false,
+              existingClaimKey: r.claim_key,
+            });
+          }
+        }
+
+        const committedRows: typeof dbRows = [];
+        const insertKeySet = new Set(rowsToInsert.map((r) => r.claim_key));
+        let importedCount = 0;
+        let updatedCount = 0;
+
+        if (existingStore.mode === 'fallback') {
+          const bucketMap = new Map<string, Array<Record<string, unknown>>>();
+          for (const b of existingStore.fallbackBuckets) {
+            const norm = normalizeCisfNo(
+              String(b.content?.cisfNoNorm || b.id.split('::cisf::').pop() || '')
+            );
+            const arr = bucketMap.get(norm) || [];
+            bucketMap.set(
+              norm,
+              [...arr, ...(Array.isArray(b.content?.claims) ? b.content.claims : [])]
+            );
+          }
+
+          const snapshotEntries: Array<{
+            claim_key: string;
+            prev_batch_id: string;
+            prev_row: Record<string, unknown>;
+          }> = [];
+          for (const r of rowsToUpdate) {
+            const prev = existingStore.byKey.get(r.claim_key);
+            const prevBatchId = String(prev?.batch_id || '').trim();
+            if (prev && prevBatchId && prevBatchId !== targetBatchId) {
+              snapshotEntries.push({
+                claim_key: r.claim_key,
+                prev_batch_id: prevBatchId,
+                prev_row: { ...prev },
+              });
+            }
+          }
+
+          const changedOrNew = [...rowsToInsert, ...rowsToUpdate];
+          const groupedChanged = new Map<string, Array<Record<string, unknown>>>();
+          for (const r of changedOrNew) {
+            const arr = groupedChanged.get(r.cisf_no_norm) || [];
+            arr.push({
+              id: deterministicFallbackUuid(r.claim_key),
+              ...r,
+              created_at: nowIso,
+              updated_at: nowIso,
+            });
+            groupedChanged.set(r.cisf_no_norm, arr);
+            committedRows.push(r);
+          }
+
+          const upsertRows: Array<Record<string, unknown>> = [];
+          for (const [cisfNorm, deltaClaims] of groupedChanged.entries()) {
+            const existingClaims = bucketMap.get(cisfNorm) || [];
+            const byKey = new Map<string, Record<string, unknown>>();
+            for (const ec of existingClaims) {
+              if (ec.claim_key) byKey.set(String(ec.claim_key), ec);
+            }
+            for (const nc of deltaClaims) {
+              const k = String(nc.claim_key);
+              const prev = byKey.get(k);
+              byKey.set(
+                k,
+                prev
+                  ? {
+                      ...prev,
+                      ...nc,
+                      id: prev.id || nc.id,
+                      created_at: prev.created_at || nowIso,
+                      updated_at: nowIso,
+                    }
+                  : nc
+              );
+            }
+            upsertRows.push({
+              id: `${scope.workClaimPrefix}${cisfNorm}`,
+              user_id: scope.uid,
+              title: '__CLAIM_PORTAL_CLAIMS__',
+              content: {
+                cisfNoNorm: cisfNorm,
+                ownerScope: scope.ownerScope,
+                claims: Array.from(byKey.values()),
+              },
+            });
+          }
+
+          for (let i = 0; i < upsertRows.length; i += 100) {
+            const { error: upErr } = await admin
+              .from('user_work')
+              .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
+            if (upErr) throw upErr;
+          }
+
+          if (snapshotEntries.length > 0) {
+            await admin.from('user_work').upsert(
+              {
+                id: `${WORK_SNAPSHOT_PREFIX}${targetBatchId}_exc_${Date.now()}`,
+                user_id: scope.uid,
+                title: '__CLAIM_PORTAL_SNAPSHOT__',
+                content: { batchId: targetBatchId, entries: snapshotEntries, created_at: nowIso },
+              },
+              { onConflict: 'id' }
+            );
+          }
+
+          importedCount = rowsToInsert.length;
+          updatedCount = rowsToUpdate.length;
+        } else {
+          // Primary PostgreSQL medical_claims upsert with snapshot preservation
+          const snapshotRows: Array<Record<string, unknown>> = [];
+          for (const r of rowsToUpdate) {
+            const prev = existingStore.byKey.get(r.claim_key);
+            const prevBatchId = String(prev?.batch_id || '').trim();
+            if (prev && prevBatchId && prevBatchId !== targetBatchId) {
+              snapshotRows.push({
+                batch_id: targetBatchId,
+                claim_key: r.claim_key,
+                prev_batch_id: prevBatchId,
+                prev_row: {
+                  sub_bill_no: prev.sub_bill_no ?? '',
+                  cisf_no: prev.cisf_no ?? '',
+                  cisf_no_norm: prev.cisf_no_norm ?? '',
+                  rank: prev.rank ?? '-',
+                  personnel_name: prev.personnel_name ?? '',
+                  patient_relation: prev.patient_relation ?? '',
+                  amount_claimed: prev.amount_claimed ?? 0,
+                  amount_passed: prev.amount_passed ?? 0,
+                  account_hash: prev.account_hash ?? '',
+                  claim_ref: prev.claim_ref ?? '',
+                  claim_status_override: prev.claim_status_override ?? '',
+                  remarks: prev.remarks ?? '',
+                  hospital_name: prev.hospital_name ?? '',
+                  source_row: prev.source_row ?? 0,
+                  uploaded_by_user_id: prev.uploaded_by_user_id ?? null,
+                  owner_scope: prev.owner_scope ?? 'admin',
+                  amount_mismatch_approved: Boolean(prev.amount_mismatch_approved),
+                  exception_approved_by: prev.exception_approved_by ?? '',
+                  exception_approved_at: prev.exception_approved_at ?? null,
+                  exception_reason: prev.exception_reason ?? '',
+                },
+              });
+            }
+          }
+          if (snapshotRows.length > 0) {
+            for (let i = 0; i < snapshotRows.length; i += 200) {
+              const { error: snapErr } = await admin
+                .from('claim_batch_snapshots')
+                .upsert(snapshotRows.slice(i, i + 200), { onConflict: 'batch_id,claim_key' });
+              if (snapErr && !isMissingClaimTableError(snapErr)) {
+                console.warn('Exception snapshot write skipped:', snapErr.message);
+              }
+            }
+          }
+
+          const deltaRows = [...rowsToInsert, ...rowsToUpdate];
+          for (const single of deltaRows) {
+            const { error: rowErr } = await admin
+              .from('medical_claims')
+              .upsert([single], { onConflict: 'claim_key' });
+            if (rowErr) {
+              dbConstraintConflicts.push({
+                rowNumber: single.source_row,
+                subBillNo: single.sub_bill_no,
+                cisfNo: single.cisf_no,
+                rank: single.rank,
+                name: single.personnel_name,
+                patientRelation: single.patient_relation,
+                amountClaimed: single.amount_claimed,
+                amountPassed: single.amount_passed,
+                excessAmount: roundCurrency(single.amount_passed - single.amount_claimed),
+                remarks: single.remarks,
+                reason: isMissingClaimColumnOrTableError(rowErr)
+                  ? 'Supabase schema migration required: run the updated supabase_schema.sql in Supabase SQL Editor to enable approved exception columns.'
+                  : `Database constraint conflict: ${rowErr.message || 'Constraint violation'}`,
+                rejectionCategory: 'conflict',
+                canSafelyImport: false,
+                canApproveException: false,
+                requiresCorrection: true,
+                existingClaimKey: single.claim_key,
+              });
+            } else {
+              committedRows.push(single);
+              if (insertKeySet.has(single.claim_key)) importedCount += 1;
+              else updatedCount += 1;
+            }
+          }
+        }
+
+        const committedRowNumSet = new Set(committedRows.map((r) => r.source_row));
+        let historyEntry: Record<string, unknown> | null = null;
+
+        if (committedRows.length > 0) {
+          if (existingStore.mode === 'fallback') {
+            if (existingFallbackHist) {
+              const prevContent = existingFallbackHist.content;
+              const prevImported = Number(prevContent.imported_count) || 0;
+              const prevUpdated = Number(prevContent.updated_count) || 0;
+              const prevRejected = Number(prevContent.rejected_count) || 0;
+              const nextImported = prevImported + importedCount;
+              const nextUpdated = prevUpdated + updatedCount;
+              const nextRejected = Math.max(0, prevRejected - committedRows.length);
+              const prevSummary = Array.isArray(prevContent.error_summary)
+                ? (prevContent.error_summary as Array<Record<string, unknown>>).filter(
+                    (e) => !committedRowNumSet.has(Number(e.rowNumber))
+                  )
+                : [];
+              const updatedContent: Record<string, unknown> = {
+                ...prevContent,
+                imported_count: nextImported,
+                updated_count: nextUpdated,
+                rejected_count: nextRejected,
+                status: nextRejected > 0 ? 'Partial' : 'Success',
+                error_summary: prevSummary,
+              };
+              await admin
+                .from('user_work')
+                .update({ content: updatedContent })
+                .eq('id', existingFallbackHist.id);
+              historyEntry = {
+                id: targetBatchId,
+                fileName: String(updatedContent.file_name || cleanName),
+                importMode: updatedContent.import_mode === 'replace' ? 'replace' : 'update',
+                storageSaved: Boolean(updatedContent.storage_path),
+                totalRows: Number(updatedContent.total_rows) || parsed.totalDataRows,
+                importedCount: nextImported,
+                updatedCount: nextUpdated,
+                rejectedCount: nextRejected,
+                duplicateCount: Number(updatedContent.duplicate_count) || 0,
+                importedBy: String(updatedContent.imported_by || scope.username),
+                status: updatedContent.status,
+                createdAt: String(updatedContent.created_at || nowIso),
+              };
+            } else {
+              const newContent = {
+                id: targetBatchId,
+                file_name: cleanName,
+                import_mode: importMode,
+                storage_path: null,
+                total_rows: selectedExceptions.length,
+                imported_count: importedCount,
+                updated_count: updatedCount,
+                rejected_count: dbConstraintConflicts.length,
+                duplicate_count: skippedDuplicates.length,
+                imported_by: scope.username,
+                owner_scope: scope.ownerScope,
+                uploaded_by_user_id: scope.uploadedByUserId,
+                status: dbConstraintConflicts.length > 0 ? 'Partial' : 'Success',
+                error_summary: dbConstraintConflicts.slice(0, 50),
+                created_at: nowIso,
+              };
+              await admin.from('user_work').upsert(
+                {
+                  id: `${scope.workHistoryPrefix}${targetBatchId}`,
+                  user_id: scope.uid,
+                  title: '__CLAIM_PORTAL_HISTORY__',
+                  content: newContent,
+                },
+                { onConflict: 'id' }
+              );
+              historyEntry = {
+                id: targetBatchId,
+                fileName: cleanName,
+                importMode,
+                storageSaved: false,
+                totalRows: selectedExceptions.length,
+                importedCount,
+                updatedCount,
+                rejectedCount: dbConstraintConflicts.length,
+                duplicateCount: skippedDuplicates.length,
+                importedBy: scope.username,
+                status: newContent.status,
+                createdAt: nowIso,
+              };
+            }
+          } else if (existingPrimaryHist) {
+            const nextImported = (Number(existingPrimaryHist.imported_count) || 0) + importedCount;
+            const nextUpdated = (Number(existingPrimaryHist.updated_count) || 0) + updatedCount;
+            const nextRejected = Math.max(
+              0,
+              (Number(existingPrimaryHist.rejected_count) || 0) - committedRows.length
+            );
+            const prevSummary = Array.isArray(existingPrimaryHist.error_summary)
+              ? (existingPrimaryHist.error_summary as Array<Record<string, unknown>>).filter(
+                  (e) => !committedRowNumSet.has(Number(e.rowNumber))
+                )
+              : [];
+            const nextStatus = nextRejected > 0 ? 'Partial' : 'Success';
+            await admin
+              .from('claim_import_history')
+              .update({
+                imported_count: nextImported,
+                updated_count: nextUpdated,
+                rejected_count: nextRejected,
+                status: nextStatus,
+                error_summary: prevSummary,
+              })
+              .eq('id', targetBatchId);
+            historyEntry = {
+              id: targetBatchId,
+              fileName: String(existingPrimaryHist.file_name || cleanName),
+              importMode: existingPrimaryHist.import_mode === 'replace' ? 'replace' : 'update',
+              storageSaved: Boolean(existingPrimaryHist.storage_path),
+              totalRows: Number(existingPrimaryHist.total_rows) || parsed.totalDataRows,
+              importedCount: nextImported,
+              updatedCount: nextUpdated,
+              rejectedCount: nextRejected,
+              duplicateCount: Number(existingPrimaryHist.duplicate_count) || 0,
+              importedBy: String(existingPrimaryHist.imported_by || scope.username),
+              status: nextStatus,
+              createdAt: String(existingPrimaryHist.created_at || nowIso),
+            };
+          } else {
+            const nextStatus = dbConstraintConflicts.length > 0 ? 'Partial' : 'Success';
+            await admin.from('claim_import_history').insert({
+              id: targetBatchId,
+              file_name: cleanName,
+              import_mode: importMode,
+              storage_path: null,
+              total_rows: selectedExceptions.length,
+              imported_count: importedCount,
+              updated_count: updatedCount,
+              rejected_count: dbConstraintConflicts.length,
+              duplicate_count: skippedDuplicates.length,
+              imported_by: scope.username,
+              status: nextStatus,
+              error_summary: dbConstraintConflicts.slice(0, 50),
+              uploaded_by_user_id: scope.uploadedByUserId,
+              owner_scope: scope.ownerScope,
+            });
+            historyEntry = {
+              id: targetBatchId,
+              fileName: cleanName,
+              importMode,
+              storageSaved: false,
+              totalRows: selectedExceptions.length,
+              importedCount,
+              updatedCount,
+              rejectedCount: dbConstraintConflicts.length,
+              duplicateCount: skippedDuplicates.length,
+              importedBy: scope.username,
+              status: nextStatus,
+              createdAt: nowIso,
+            };
+          }
+
+          // Maintain audit log of exception approvals (primary table + fallback store + audit_logs)
+          const excLogs = committedRows.map((r) => ({
+            batch_id: targetBatchId,
+            claim_key: r.claim_key,
+            source_row: r.source_row,
+            cisf_no: r.cisf_no,
+            sub_bill_no: r.sub_bill_no,
+            personnel_name: r.personnel_name,
+            amount_claimed: r.amount_claimed,
+            amount_passed: r.amount_passed,
+            difference_amount: roundCurrency(r.amount_passed - r.amount_claimed),
+            rejection_reason: 'Amount Passed (Column M) cannot exceed Amount Claimed (Column H)',
+            approved_by: scope.username,
+            approved_by_user_id: scope.uid,
+            approved_at: nowIso,
+          }));
+
+          const { error: excErr } = await admin.from('claim_exception_approvals').insert(excLogs);
+          if (excErr && isMissingClaimColumnOrTableError(excErr)) {
+            await admin.from('user_work').upsert(
+              {
+                id: `__claim_portal__::exceptions::${targetBatchId}_${Date.now()}`,
+                user_id: scope.uid,
+                title: '__CLAIM_PORTAL_EXCEPTION_LOG__',
+                content: { batchId: targetBatchId, entries: excLogs, approvedAt: nowIso },
+              },
+              { onConflict: 'id' }
+            );
+          }
+
+          await admin.from('audit_logs').insert({
+            user_id: scope.uid,
+            username: scope.username,
+            action: 'CLAIM_EXCEPTION_APPROVED',
+            details: `[${scope.mode.toUpperCase()}] Approved & imported ${excLogs.length} Amount Passed > Amount Claimed exception record(s) from ${cleanName} (batch=${targetBatchId}, rows=${excLogs.map((e) => e.source_row).join(',')})`,
+            device: 'Web Browser',
+          });
+        }
+
+        const stats = await fetchLiveClaimPortalStats(admin);
+
+        return {
+          batchId: targetBatchId,
+          importedCount,
+          updatedCount,
+          rejectedImportedCount: committedRows.length,
+          skippedDuplicateCount: skippedDuplicates.length,
+          committedRowNumbers: Array.from(committedRowNumSet),
+          skippedDuplicates,
+          dbConstraintConflicts,
+          historyEntry,
+          stats,
+        };
+      });
+
+      if (result.rejectedImportedCount === 0 && result.dbConstraintConflicts.length > 0) {
+        res.status(409).json({
+          error: result.dbConstraintConflicts[0].reason,
+          rejectedRows: result.dbConstraintConflicts,
+          stats: result.stats,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        batchId: result.batchId,
+        fileName: cleanName,
+        mode: importMode,
+        importedCount: result.importedCount,
+        updatedCount: result.updatedCount,
+        duplicateCount: result.skippedDuplicateCount,
+        rejectedAttemptedCount: selectedExceptions.length,
+        rejectedImportedCount: result.rejectedImportedCount,
+        committedRowNumbers: result.committedRowNumbers,
+        skippedDuplicates: result.skippedDuplicates,
+        dbConstraintConflicts: result.dbConstraintConflicts,
+        historyEntry: result.historyEntry,
+        stats: result.stats,
+        approvedAt: nowIso,
+      });
+    } catch (err) {
+      console.error('Approve claim exceptions error:', err);
+      res.status(500).json({
+        error: 'Failed to approve and import rejected exception records.',
       });
     }
   };
@@ -3315,6 +4295,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         let totalClaims = 0;
         let totalClaimed = 0;
         let totalPassed = 0;
+        let totalPending = 0;
         for (const bucket of claimBuckets) {
           const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
           if (claims.length > 0) {
@@ -3329,8 +4310,11 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             if (k && seenClaimKeys.has(k)) continue;
             if (k) seenClaimKeys.add(k);
             totalClaims += 1;
-            totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
-            totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+            const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
+            const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
+            totalClaimed = roundCurrency(totalClaimed + claimed);
+            totalPassed = roundCurrency(totalPassed + passed);
+            totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
           }
         }
 
@@ -3360,7 +4344,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             uniquePersonnel: uniquePersonnelSet.size,
             totalClaimed,
             totalPassed,
-            totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
+            totalPending,
           },
         });
         return;
@@ -3371,10 +4355,14 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       const uniquePersonnelSet = new Set<string>();
       let totalClaimed = 0;
       let totalPassed = 0;
+      let totalPending = 0;
       for (const r of primaryAgg.rows) {
         uniquePersonnelSet.add(normalizeCisfNo(String(r.cisf_no_norm || '')));
-        totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
-        totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+        const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
+        const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
+        totalClaimed = roundCurrency(totalClaimed + claimed);
+        totalPassed = roundCurrency(totalPassed + passed);
+        totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
       }
 
       res.json({
@@ -3400,7 +4388,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           uniquePersonnel: uniquePersonnelSet.size,
           totalClaimed,
           totalPassed,
-          totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
+          totalPending,
         },
       });
     } catch (err) {
@@ -3429,6 +4417,16 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     requireAdminRole,
     async (req: ClaimPortalAuthedRequest, res: Response) => {
       await handleImportRequest(req, res, false);
+    }
+  );
+
+  app.post(
+    '/api/admin/claims/approve-exceptions',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handleApproveExceptionsRequest(req, res, false);
     }
   );
 
@@ -3534,6 +4532,15 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     requireSupabaseAuth,
     async (req: ClaimPortalAuthedRequest, res: Response) => {
       await handleImportRequest(req, res, req.sbAuth!.profile.role !== 'admin');
+    }
+  );
+
+  app.post(
+    '/api/claims/register/approve-exceptions',
+    setNoStore,
+    requireSupabaseAuth,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      await handleApproveExceptionsRequest(req, res, req.sbAuth!.profile.role !== 'admin');
     }
   );
 
@@ -4161,6 +5168,7 @@ export function computeClaimRegisterAnalytics(
 
   let totalClaimed = 0;
   let totalPassed = 0;
+  let totalPending = 0;
 
   for (const row of filteredRows) {
     const claimed = roundCurrency(Math.max(0, Number(row.amountClaimed) || 0));
@@ -4175,6 +5183,7 @@ export function computeClaimRegisterAnalytics(
 
     totalClaimed = roundCurrency(totalClaimed + claimed);
     totalPassed = roundCurrency(totalPassed + passed);
+    totalPending = roundCurrency(totalPending + pending);
 
     const bucket = bucketMap.get(classified.key) || {
       key: classified.key,
@@ -4192,7 +5201,6 @@ export function computeClaimRegisterAnalytics(
   }
 
   const totalClaims = filteredRows.length;
-  const totalPending = roundCurrency(Math.max(0, totalClaimed - totalPassed));
 
   const STATUS_ORDER: ClaimAnalyticsStatusKey[] = ['pending', 'passed', 'returned', 'paid'];
   const breakdown: ClaimAnalyticsBreakdownItem[] = [];

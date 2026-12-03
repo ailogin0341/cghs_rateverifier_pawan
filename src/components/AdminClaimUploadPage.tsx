@@ -54,6 +54,16 @@ async function readFileAsBase64(file: File): Promise<string> {
   return btoa(binary);
 }
 
+function isApprovableAmountMismatchRow(r: ClaimRejectedRow): boolean {
+  if (r.canApproveException) return true;
+  return (
+    r.rejectionCategory === 'amount_mismatch' &&
+    typeof r.amountClaimed === 'number' &&
+    typeof r.amountPassed === 'number' &&
+    r.amountPassed > r.amountClaimed
+  );
+}
+
 export function AdminClaimUploadPage({
   portalRole = 'admin',
   supabaseEnabled,
@@ -67,12 +77,19 @@ export function AdminClaimUploadPage({
   const [importMode, setImportMode] = useState<ClaimImportMode>('update');
   const [selectedFileName, setSelectedFileName] = useState('');
   const [stagedBase64, setStagedBase64] = useState('');
+  const [stagedExceptionContext, setStagedExceptionContext] = useState<{
+    batchId?: string;
+    fileName: string;
+    fileBase64: string;
+    mode: ClaimImportMode;
+  } | null>(null);
 
   const [previewLoading, setPreviewLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [preview, setPreview] = useState<ClaimPreviewResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastImportResult, setLastImportResult] = useState<{
+    batchId?: string;
     fileName: string;
     mode: ClaimImportMode;
     totalRows: number;
@@ -95,6 +112,14 @@ export function AdminClaimUploadPage({
   const [selectedRejectedRowNums, setSelectedRejectedRowNums] = useState<number[]>([]);
   const [confirmRejectedCheckbox, setConfirmRejectedCheckbox] = useState(false);
 
+  // Dedicated Exception Approval Confirmation Dialog State (Amount Passed > Amount Claimed)
+  const [exceptionModalSource, setExceptionModalSource] = useState<'preview' | 'summary' | null>(
+    null
+  );
+  const [selectedExceptionRowNums, setSelectedExceptionRowNums] = useState<number[]>([]);
+  const [confirmExceptionCheckbox, setConfirmExceptionCheckbox] = useState(false);
+  const [exceptionApproving, setExceptionApproving] = useState(false);
+
   const [historyLoading, setHistoryLoading] = useState(false);
   const [history, setHistory] = useState<ClaimImportHistoryItem[]>([]);
   const [stats, setStats] = useState<ClaimPortalStats>({
@@ -112,6 +137,7 @@ export function AdminClaimUploadPage({
   useEffect(() => {
     return () => {
       setStagedBase64('');
+      setStagedExceptionContext(null);
     };
   }, []);
 
@@ -182,6 +208,8 @@ export function AdminClaimUploadPage({
   const handleFileSelected = async (file: File) => {
     setErrorMsg(null);
     setLastImportResult(null);
+    setStagedExceptionContext(null);
+    setExceptionModalSource(null);
     const lower = file.name.toLowerCase();
     if (!lower.endsWith('.xlsx') && !lower.endsWith('.xls')) {
       setErrorMsg('Only .xlsx and .xls Excel files are supported.');
@@ -298,7 +326,11 @@ export function AdminClaimUploadPage({
         return;
       }
 
+      const nextRejectedRows = Array.isArray(data.rejectedRows) ? data.rejectedRows : [];
+      const hasApprovableExceptions = nextRejectedRows.some(isApprovableAmountMismatchRow);
+
       setLastImportResult({
+        batchId: data.batchId,
         fileName: data.fileName || selectedFileName,
         mode: data.mode || importMode,
         totalRows: data.totalRows ?? preview.totalRows,
@@ -306,21 +338,31 @@ export function AdminClaimUploadPage({
         updatedCount: data.updatedCount ?? 0,
         rejectedCount: data.rejectedCount ?? 0,
         duplicateCount: data.duplicateCount ?? 0,
-        rejectedNotImportedCount:
-          data.rejectedNotImportedCount ?? (Array.isArray(data.rejectedRows) ? data.rejectedRows.length : 0),
+        rejectedNotImportedCount: data.rejectedNotImportedCount ?? nextRejectedRows.length,
         requiresCorrectionCount:
           data.requiresCorrectionCount ??
-          (Array.isArray(data.rejectedRows)
-            ? data.rejectedRows.filter((r) => r.requiresCorrection).length
-            : 0),
-        remainingUnprocessedCount:
-          data.remainingUnprocessedCount ??
-          (Array.isArray(data.rejectedRows) ? data.rejectedRows.length : 0),
+          nextRejectedRows.filter((r) => r.requiresCorrection).length,
+        remainingUnprocessedCount: data.remainingUnprocessedCount ?? nextRejectedRows.length,
         rejectedAttemptedCount: data.rejectedAttemptedCount ?? 0,
         rejectedImportedCount: data.rejectedImportedCount ?? 0,
         storageSaved: Boolean(data.storageSaved),
-        rejectedRows: Array.isArray(data.rejectedRows) ? data.rejectedRows : [],
+        rejectedRows: nextRejectedRows,
       });
+
+      if (hasApprovableExceptions && stagedBase64) {
+        setStagedExceptionContext({
+          batchId: data.batchId,
+          fileName: data.fileName || selectedFileName,
+          fileBase64: stagedBase64,
+          mode: data.mode || importMode,
+        });
+      } else {
+        setStagedExceptionContext(null);
+      }
+
+      if (data.stats) {
+        setStats(data.stats);
+      }
 
       setApprovalModalOpen(false);
       setConfirmRejectedCheckbox(false);
@@ -353,6 +395,214 @@ export function AdminClaimUploadPage({
     }
   };
 
+  const openExceptionApprovalDialog = (source: 'preview' | 'summary') => {
+    const sourceRows =
+      source === 'preview' ? preview?.rejectedRows || [] : lastImportResult?.rejectedRows || [];
+    const eligible = sourceRows.filter(isApprovableAmountMismatchRow);
+    if (eligible.length === 0) return;
+    setSelectedExceptionRowNums(eligible.map((r) => r.rowNumber));
+    setConfirmExceptionCheckbox(false);
+    setExceptionModalSource(source);
+  };
+
+  const handleConfirmApproveExceptions = async () => {
+    if (!exceptionModalSource || !confirmExceptionCheckbox || selectedExceptionRowNums.length === 0) {
+      return;
+    }
+
+    setExceptionApproving(true);
+    setErrorMsg(null);
+    try {
+      if (exceptionModalSource === 'preview') {
+        if (!selectedFileName || !stagedBase64 || !preview) return;
+        const resp = await sbFetch(`${apiBase}/import`, {
+          method: 'POST',
+          body: JSON.stringify({
+            fileName: selectedFileName,
+            fileBase64: stagedBase64,
+            mode: importMode,
+            rejectedDecision: 'valid_only',
+            approvedExceptionRows: selectedExceptionRowNums,
+            confirmExceptionImport: true,
+          }),
+        });
+        const { data: parsedData, rawText, isJson } =
+          await safeParseJsonResponse<ClaimImportResponse>(resp);
+        const data = parsedData ?? ({} as ClaimImportResponse);
+        if (!resp.ok || !isJson || !data.ok) {
+          const msg = extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Failed to import approved exception records.'
+          );
+          setErrorMsg(msg);
+          onToast(msg, 'error');
+          return;
+        }
+
+        const nextRejectedRows = Array.isArray(data.rejectedRows) ? data.rejectedRows : [];
+        const hasRemainingExceptions = nextRejectedRows.some(isApprovableAmountMismatchRow);
+        setLastImportResult({
+          batchId: data.batchId,
+          fileName: data.fileName || selectedFileName,
+          mode: data.mode || importMode,
+          totalRows: data.totalRows ?? preview.totalRows,
+          importedCount: data.importedCount ?? 0,
+          updatedCount: data.updatedCount ?? 0,
+          rejectedCount: data.rejectedCount ?? 0,
+          duplicateCount: data.duplicateCount ?? 0,
+          rejectedNotImportedCount: data.rejectedNotImportedCount ?? nextRejectedRows.length,
+          requiresCorrectionCount:
+            data.requiresCorrectionCount ??
+            nextRejectedRows.filter((r) => r.requiresCorrection).length,
+          remainingUnprocessedCount: data.remainingUnprocessedCount ?? nextRejectedRows.length,
+          rejectedAttemptedCount: data.rejectedAttemptedCount ?? 0,
+          rejectedImportedCount: data.rejectedImportedCount ?? 0,
+          storageSaved: Boolean(data.storageSaved),
+          rejectedRows: nextRejectedRows,
+        });
+
+        if (hasRemainingExceptions && stagedBase64) {
+          setStagedExceptionContext({
+            batchId: data.batchId,
+            fileName: data.fileName || selectedFileName,
+            fileBase64: stagedBase64,
+            mode: data.mode || importMode,
+          });
+        } else {
+          setStagedExceptionContext(null);
+        }
+
+        if (data.stats) setStats(data.stats);
+        setExceptionModalSource(null);
+        setSelectedExceptionRowNums([]);
+        setConfirmExceptionCheckbox(false);
+        setSelectedFileName('');
+        setStagedBase64('');
+        setPreview(null);
+
+        onLogAudit(
+          'CLAIM_EXCEPTION_APPROVED',
+          `Approved & imported ${data.rejectedImportedCount ?? selectedExceptionRowNums.length} Amount Passed > Amount Claimed exception record(s) with valid records from ${data.fileName || selectedFileName}`
+        );
+        onToast(
+          `Claim register imported with ${data.rejectedImportedCount ?? 0} approved exception record(s) (${data.importedCount ?? 0} inserted, ${data.updatedCount ?? 0} updated).`,
+          'success'
+        );
+        await fetchHistoryAndStats();
+        notifyClaimsRegisterUpdated();
+        return;
+      }
+
+      if (!lastImportResult) return;
+      const resp = await sbFetch(`${apiBase}/approve-exceptions`, {
+        method: 'POST',
+        body: JSON.stringify({
+          batchId: stagedExceptionContext?.batchId || lastImportResult.batchId,
+          fileName: stagedExceptionContext?.fileName || lastImportResult.fileName,
+          fileBase64: stagedExceptionContext?.fileBase64 || undefined,
+          mode: stagedExceptionContext?.mode || lastImportResult.mode,
+          approvedRowNumbers: selectedExceptionRowNums,
+          confirmExceptionImport: true,
+        }),
+      });
+      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        error?: string;
+        batchId?: string;
+        importedCount?: number;
+        updatedCount?: number;
+        duplicateCount?: number;
+        rejectedAttemptedCount?: number;
+        rejectedImportedCount?: number;
+        committedRowNumbers?: number[];
+        skippedDuplicates?: ClaimRejectedRow[];
+        dbConstraintConflicts?: ClaimRejectedRow[];
+        stats?: ClaimPortalStats;
+      }>(resp);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson || !data.ok) {
+        const msg = extractSafeApiError(
+          resp,
+          data,
+          rawText,
+          'Unable to approve and import rejected exception records.'
+        );
+        setErrorMsg(msg);
+        onToast(msg, 'error');
+        return;
+      }
+
+      const committedSet = new Set(data.committedRowNumbers || []);
+      const dupMap = new Map<number, ClaimRejectedRow>();
+      for (const d of data.skippedDuplicates || []) dupMap.set(d.rowNumber, d);
+      const conflictMap = new Map<number, ClaimRejectedRow>();
+      for (const c of data.dbConstraintConflicts || []) conflictMap.set(c.rowNumber, c);
+
+      const nextRejectedRows = lastImportResult.rejectedRows
+        .filter((r) => !committedSet.has(r.rowNumber))
+        .map((r) => conflictMap.get(r.rowNumber) || dupMap.get(r.rowNumber) || r);
+
+      const importedDelta = data.importedCount ?? 0;
+      const updatedDelta = data.updatedCount ?? 0;
+      const rescuedDelta = data.rejectedImportedCount ?? committedSet.size;
+      const dupDelta = data.duplicateCount ?? 0;
+      const nextRejectedCount = Math.max(0, lastImportResult.rejectedCount - rescuedDelta);
+
+      setLastImportResult({
+        ...lastImportResult,
+        batchId: data.batchId || lastImportResult.batchId,
+        importedCount: lastImportResult.importedCount + importedDelta,
+        updatedCount: lastImportResult.updatedCount + updatedDelta,
+        rejectedCount: nextRejectedCount,
+        duplicateCount: lastImportResult.duplicateCount + dupDelta,
+        rejectedNotImportedCount: nextRejectedRows.length,
+        requiresCorrectionCount: nextRejectedRows.filter((r) => r.requiresCorrection).length,
+        remainingUnprocessedCount: nextRejectedRows.filter(
+          (r) => r.rejectionCategory !== 'duplicate'
+        ).length,
+        rejectedAttemptedCount:
+          lastImportResult.rejectedAttemptedCount + (data.rejectedAttemptedCount ?? selectedExceptionRowNums.length),
+        rejectedImportedCount: lastImportResult.rejectedImportedCount + rescuedDelta,
+        rejectedRows: nextRejectedRows,
+      });
+
+      if (!nextRejectedRows.some(isApprovableAmountMismatchRow)) {
+        setStagedExceptionContext(null);
+      }
+
+      if (data.stats) {
+        setStats(data.stats);
+      }
+
+      setExceptionModalSource(null);
+      setSelectedExceptionRowNums([]);
+      setConfirmExceptionCheckbox(false);
+
+      onLogAudit(
+        'CLAIM_EXCEPTION_APPROVED',
+        `Approved & imported ${rescuedDelta} Amount Passed > Amount Claimed exception record(s) for ${lastImportResult.fileName} (rows: ${Array.from(committedSet).join(', ')})`
+      );
+      onToast(
+        rescuedDelta > 0
+          ? `Approved & imported ${rescuedDelta} exception record(s) (${importedDelta} inserted, ${updatedDelta} updated).`
+          : `No new exception records imported (${dupDelta} duplicate(s) skipped).`,
+        rescuedDelta > 0 ? 'success' : 'info'
+      );
+
+      await fetchHistoryAndStats();
+      notifyClaimsRegisterUpdated();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to approve and import exception records.';
+      setErrorMsg(msg);
+      onToast(msg, 'error');
+    } finally {
+      setExceptionApproving(false);
+    }
+  };
+
   const handleConfirmImport = async () => {
     if (!selectedFileName || !stagedBase64 || !preview) return;
     if (preview.rejectedCount > 0 || preview.rejectedRows.length > 0) {
@@ -369,11 +619,15 @@ export function AdminClaimUploadPage({
   const resetSelection = () => {
     setSelectedFileName('');
     setStagedBase64('');
+    setStagedExceptionContext(null);
     setPreview(null);
     setApprovalModalOpen(false);
     setApprovalStep('choose');
     setSelectedRejectedRowNums([]);
     setConfirmRejectedCheckbox(false);
+    setExceptionModalSource(null);
+    setSelectedExceptionRowNums([]);
+    setConfirmExceptionCheckbox(false);
     setErrorMsg(null);
   };
 
@@ -408,6 +662,10 @@ export function AdminClaimUploadPage({
       }
       if (data.registerCleared || data.remainingHistoryCount === 0) {
         setLastImportResult(null);
+        setStagedExceptionContext(null);
+      } else if (lastImportResult?.batchId === item.id || stagedExceptionContext?.batchId === item.id) {
+        setLastImportResult(null);
+        setStagedExceptionContext(null);
       }
       onLogAudit(
         'CLAIM_BATCH_DELETED',
@@ -422,6 +680,20 @@ export function AdminClaimUploadPage({
       setDeletingBatchId(null);
     }
   };
+
+  const eligiblePreviewExceptions = (preview?.rejectedRows || []).filter(
+    isApprovableAmountMismatchRow
+  );
+  const eligibleFinalExceptions = (lastImportResult?.rejectedRows || []).filter(
+    isApprovableAmountMismatchRow
+  );
+  const canApproveFromSummary =
+    eligibleFinalExceptions.length > 0 &&
+    (Boolean(stagedExceptionContext) ||
+      Boolean(lastImportResult?.batchId && lastImportResult?.storageSaved));
+
+  const exceptionDialogRows =
+    exceptionModalSource === 'preview' ? eligiblePreviewExceptions : eligibleFinalExceptions;
 
   if (!supabaseEnabled) {
     return (
@@ -556,18 +828,31 @@ export function AdminClaimUploadPage({
                     Final Import Summary: {lastImportResult.fileName} ({lastImportResult.mode.toUpperCase()})
                   </span>
                 </div>
-                {lastImportResult.rejectedRows.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadRejectedExcel(lastImportResult.rejectedRows, lastImportResult.fileName)
-                    }
-                    className="inline-flex items-center gap-1.5 bg-white hover:bg-red-50 text-red-800 border border-red-300 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download Rejected Records (.xlsx)</span>
-                  </button>
-                )}
+                <div className="flex items-center gap-2 flex-wrap">
+                  {canApproveFromSummary && (
+                    <button
+                      type="button"
+                      disabled={exceptionApproving}
+                      onClick={() => openExceptionApprovalDialog('summary')}
+                      className="inline-flex items-center gap-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shadow-sm"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      <span>Approve &amp; Import Rejected Records</span>
+                    </button>
+                  )}
+                  {lastImportResult.rejectedRows.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadRejectedExcel(lastImportResult.rejectedRows, lastImportResult.fileName)
+                      }
+                      className="inline-flex items-center gap-1.5 bg-white hover:bg-red-50 text-red-800 border border-red-300 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download Rejected Records (.xlsx)</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-emerald-950 tabular-nums">
@@ -763,6 +1048,17 @@ export function AdminClaimUploadPage({
             </div>
 
             <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              {eligiblePreviewExceptions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openExceptionApprovalDialog('preview')}
+                  disabled={importing || exceptionApproving}
+                  className="bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                  <span>Approve &amp; Import Rejected Records</span>
+                </button>
+              )}
               {preview.rejectedRows.length > 0 && (
                 <button
                   type="button"
@@ -1225,6 +1521,244 @@ export function AdminClaimUploadPage({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Exception Approval Confirmation Dialog (Amount Passed > Amount Claimed) */}
+      {exceptionModalSource && exceptionDialogRows.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!exceptionApproving) setExceptionModalSource(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-5xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0" />
+                <div>
+                  <h3 className="font-display font-bold text-base">
+                    Confirm Exception Approval &amp; Import
+                  </h3>
+                  <p className="text-xs text-slate-300">
+                    {exceptionModalSource === 'preview'
+                      ? preview?.fileName
+                      : lastImportResult?.fileName}{' '}
+                    &middot; {exceptionDialogRows.length} record(s) rejected solely for Amount Passed &gt; Amount Claimed
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={exceptionApproving}
+                onClick={() => setExceptionModalSource(null)}
+                aria-label="Close exception confirmation dialog"
+                className="p-1 text-slate-300 hover:text-white rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 flex-1 overflow-hidden flex flex-col">
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5 text-xs text-amber-950 space-y-1">
+                <div className="font-semibold text-amber-900">
+                  Explicit Authorization Required for Amount Passed &gt; Amount Claimed Records
+                </div>
+                <p className="leading-relaxed">
+                  Only records whose sole rejection reason is that Amount Passed (Column M) exceeds
+                  Amount Claimed (Column H) are eligible. Exact Excel values are preserved without
+                  rounding or truncation, Pending Amount is calculated as{' '}
+                  <strong>MAX(Amount Claimed - Amount Passed, 0)</strong> (₹0.00), duplicate records
+                  are blocked, and an audit trail entry is logged.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-between flex-wrap gap-2 text-xs">
+                <div className="text-slate-700">
+                  Selected <strong>{selectedExceptionRowNums.length}</strong> of{' '}
+                  <strong>{exceptionDialogRows.length}</strong> eligible exception record(s)
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={exceptionApproving}
+                    onClick={() =>
+                      setSelectedExceptionRowNums(exceptionDialogRows.map((r) => r.rowNumber))
+                    }
+                    className="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-50 font-medium text-slate-700"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exceptionApproving}
+                    onClick={() => setSelectedExceptionRowNums([])}
+                    className="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-50 font-medium text-slate-700"
+                  >
+                    Clear Selection
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-auto border border-slate-200 rounded-lg flex-1 min-h-[180px]">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-700 sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2.5 w-10">Sel</th>
+                      <th className="px-3 py-2.5">Row</th>
+                      <th className="px-3 py-2.5">CISF No.</th>
+                      <th className="px-3 py-2.5">Sub-Bill</th>
+                      <th className="px-3 py-2.5">Name</th>
+                      <th className="px-3 py-2.5 text-right">Amount Claimed</th>
+                      <th className="px-3 py-2.5 text-right">Amount Passed</th>
+                      <th className="px-3 py-2.5 text-right">Difference</th>
+                      <th className="px-3 py-2.5 text-right">Pending</th>
+                      <th className="px-3 py-2.5">Rejection Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {exceptionDialogRows.map((rej, idx) => {
+                      const checked = selectedExceptionRowNums.includes(rej.rowNumber);
+                      const claimed = Number(rej.amountClaimed) || 0;
+                      const passed = Number(rej.amountPassed) || 0;
+                      const diff =
+                        typeof rej.excessAmount === 'number'
+                          ? rej.excessAmount
+                          : Number((passed - claimed).toFixed(2));
+                      return (
+                        <tr
+                          key={`exc-dlg-${rej.rowNumber}-${idx}`}
+                          className={checked ? 'bg-amber-50/40' : 'hover:bg-slate-50'}
+                        >
+                          <td className="px-3 py-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={exceptionApproving}
+                              onChange={() =>
+                                setSelectedExceptionRowNums((prev) =>
+                                  prev.includes(rej.rowNumber)
+                                    ? prev.filter((n) => n !== rej.rowNumber)
+                                    : [...prev, rej.rowNumber]
+                                )
+                              }
+                              aria-label={`Select exception Excel row ${rej.rowNumber}`}
+                            />
+                          </td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-700">
+                            {rej.rowNumber}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-slate-900">{rej.cisfNo}</td>
+                          <td className="px-3 py-2 font-mono text-slate-700">
+                            {rej.subBillNo || '-'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-800">{rej.name}</td>
+                          <td className="px-3 py-2 text-right tabular-nums text-slate-900">
+                            {formatInr(claimed)}
+                          </td>
+                          <td className="px-3 py-2 text-right tabular-nums font-semibold text-emerald-700">
+                            {formatInr(passed)}
+                          </td>
+                          <td className="px-3 py-2 text-right tabular-nums font-semibold text-amber-700">
+                            +{formatInr(diff)}
+                          </td>
+                          <td className="px-3 py-2 text-right tabular-nums text-slate-700">
+                            {formatInr(Math.max(claimed - passed, 0))}
+                          </td>
+                          <td className="px-3 py-2 text-red-800">{rej.reason}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {(() => {
+                const selectedRows = exceptionDialogRows.filter((r) =>
+                  selectedExceptionRowNums.includes(r.rowNumber)
+                );
+                const sumClaimed = selectedRows.reduce(
+                  (acc, r) => acc + (Number(r.amountClaimed) || 0),
+                  0
+                );
+                const sumPassed = selectedRows.reduce(
+                  (acc, r) => acc + (Number(r.amountPassed) || 0),
+                  0
+                );
+                const sumDiff = sumPassed - sumClaimed;
+                return (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums bg-slate-50 border border-slate-200 rounded-lg p-3">
+                    <div>
+                      <div className="text-[11px] text-slate-500">Selected Claimed</div>
+                      <div className="font-bold text-slate-900">{formatInr(sumClaimed)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500">Selected Passed</div>
+                      <div className="font-bold text-emerald-700">{formatInr(sumPassed)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500">Total Excess Difference</div>
+                      <div className="font-bold text-amber-700">+{formatInr(sumDiff)}</div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-slate-500">Pending Amount</div>
+                      <div className="font-bold text-slate-800">{formatInr(0)}</div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <label className="flex items-start gap-2.5 bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-950 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmExceptionCheckbox}
+                  disabled={exceptionApproving}
+                  onChange={(e) => setConfirmExceptionCheckbox(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong>Explicit Exception Confirmation:</strong> I have verified the claimed
+                  amounts, passed amounts, and differences above, and confirm importing these
+                  selected rejected records as approved exceptions with an audit log entry.
+                </span>
+              </label>
+
+              <div className="flex items-center justify-between flex-wrap gap-2 pt-2 border-t border-slate-200 shrink-0">
+                <button
+                  type="button"
+                  disabled={exceptionApproving}
+                  onClick={() => setExceptionModalSource(null)}
+                  className="border border-slate-300 hover:bg-slate-50 text-slate-700 px-3.5 py-2 rounded-lg text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    exceptionApproving ||
+                    !confirmExceptionCheckbox ||
+                    selectedExceptionRowNums.length === 0
+                  }
+                  onClick={() => void handleConfirmApproveExceptions()}
+                  className="bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {exceptionApproving
+                      ? 'Approving & Importing...'
+                      : exceptionModalSource === 'preview'
+                        ? `Import Valid + Approved Exceptions (${selectedExceptionRowNums.length})`
+                        : `Confirm & Import (${selectedExceptionRowNums.length} Record${
+                            selectedExceptionRowNums.length === 1 ? '' : 's'
+                          })`}
+                  </span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

@@ -372,10 +372,12 @@ export interface ClaimRejectedRow {
   patientRelation?: string;
   amountClaimed?: number | string;
   amountPassed?: number | string;
+  excessAmount?: number;
   remarks?: string;
   reason: string;
   rejectionCategory?: ClaimRejectionCategory;
   canSafelyImport?: boolean;
+  canApproveException?: boolean;
   requiresCorrection?: boolean;
   existingClaimKey?: string;
 }
@@ -391,6 +393,7 @@ export interface ClaimPreviewResponse {
   missingOrInvalidCount?: number;
   conflictCount?: number;
   safelyImportableRejectedCount?: number;
+  approvableExceptionCount?: number;
   willInsertCount: number;
   willUpdateCount: number;
   willSkipDuplicateCount?: number;
@@ -419,9 +422,12 @@ export interface ClaimImportResponse {
   remainingUnprocessedCount?: number;
   rejectedAttemptedCount?: number;
   rejectedImportedCount?: number;
+  approvableExceptionCount?: number;
   storageSaved: boolean;
   warnings?: string[];
   rejectedRows: ClaimRejectedRow[];
+  stats?: ClaimPortalStats;
+  historyEntry?: ClaimImportHistoryItem;
 }
 
 export interface ClaimImportHistoryItem {

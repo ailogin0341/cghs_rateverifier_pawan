@@ -114,6 +114,7 @@ export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClai
 export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalClaimSummary {
   let totalClaimed = 0;
   let totalPassed = 0;
+  let totalPending = 0;
   let pendingSectionCount = 0;
   let pendingOnlyCount = 0;
   let notPassedOnlyCount = 0;
@@ -123,6 +124,7 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
   for (const c of claims) {
     totalClaimed = roundClaimCurrency(totalClaimed + c.amountClaimed);
     totalPassed = roundClaimCurrency(totalPassed + c.amountPassed);
+    totalPending = roundClaimCurrency(totalPending + c.amountPending);
     if (c.includeInPendingSection) {
       pendingSectionCount += 1;
       if (c.pendingStatus === 'Not-Passed') {
@@ -139,7 +141,7 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
     totalClaims: claims.length,
     totalClaimed,
     totalPassed,
-    totalPending: roundClaimCurrency(Math.max(0, totalClaimed - totalPassed)),
+    totalPending,
     pendingSectionCount,
     pendingOnlyCount,
     notPassedOnlyCount,

@@ -598,6 +598,10 @@ CREATE TABLE IF NOT EXISTS public.medical_claims (
   batch_id TEXT NOT NULL DEFAULT '',
   uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
   owner_scope TEXT NOT NULL DEFAULT 'admin',
+  amount_mismatch_approved BOOLEAN NOT NULL DEFAULT FALSE,
+  exception_approved_by TEXT NOT NULL DEFAULT '',
+  exception_approved_at TIMESTAMPTZ,
+  exception_reason TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -606,6 +610,52 @@ ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS sub_bill_no TEXT NOT 
 ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS patient_relation TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL;
 ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS owner_scope TEXT NOT NULL DEFAULT 'admin';
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS amount_mismatch_approved BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS exception_approved_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS exception_approved_at TIMESTAMPTZ;
+ALTER TABLE public.medical_claims ADD COLUMN IF NOT EXISTS exception_reason TEXT NOT NULL DEFAULT '';
+
+-- Safe migration: enforce Amount Passed <= Amount Claimed globally unless explicitly approved as an exception
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.medical_claims'::regclass
+      AND conname = 'medical_claims_amount_passed_integrity_check'
+  ) THEN
+    ALTER TABLE public.medical_claims DROP CONSTRAINT medical_claims_amount_passed_integrity_check;
+  END IF;
+
+  ALTER TABLE public.medical_claims
+    ADD CONSTRAINT medical_claims_amount_passed_integrity_check
+    CHECK (amount_passed <= amount_claimed OR amount_mismatch_approved = TRUE) NOT VALID;
+
+  BEGIN
+    ALTER TABLE public.medical_claims VALIDATE CONSTRAINT medical_claims_amount_passed_integrity_check;
+  EXCEPTION WHEN check_violation THEN
+    NULL;
+  END;
+END $$;
+
+CREATE TABLE IF NOT EXISTS public.claim_exception_approvals (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  batch_id TEXT NOT NULL DEFAULT '',
+  claim_key TEXT NOT NULL,
+  source_row INTEGER NOT NULL DEFAULT 0,
+  cisf_no TEXT NOT NULL DEFAULT '',
+  sub_bill_no TEXT NOT NULL DEFAULT '',
+  personnel_name TEXT NOT NULL DEFAULT '',
+  amount_claimed NUMERIC(14,2) NOT NULL DEFAULT 0,
+  amount_passed NUMERIC(14,2) NOT NULL DEFAULT 0,
+  difference_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  rejection_reason TEXT NOT NULL DEFAULT '',
+  approved_by TEXT NOT NULL,
+  approved_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_claim_exception_approvals_batch ON public.claim_exception_approvals (batch_id);
+CREATE INDEX IF NOT EXISTS idx_claim_exception_approvals_approved_at ON public.claim_exception_approvals (approved_at DESC);
 
 CREATE TABLE IF NOT EXISTS public.claim_import_history (
   id TEXT PRIMARY KEY,
@@ -733,7 +783,11 @@ BEGIN
         source_row,
         batch_id,
         uploaded_by_user_id,
-        owner_scope
+        owner_scope,
+        amount_mismatch_approved,
+        exception_approved_by,
+        exception_approved_at,
+        exception_reason
       )
       VALUES (
         v_elem->>'claim_key',
@@ -753,7 +807,11 @@ BEGIN
         COALESCE((v_elem->>'source_row')::INTEGER, 0),
         p_batch_id,
         p_owner_user_id,
-        v_scope
+        v_scope,
+        COALESCE((v_elem->>'amount_mismatch_approved')::BOOLEAN, FALSE),
+        COALESCE(v_elem->>'exception_approved_by', ''),
+        NULLIF(TRIM(COALESCE(v_elem->>'exception_approved_at', '')), '')::TIMESTAMPTZ,
+        COALESCE(v_elem->>'exception_reason', '')
       )
       ON CONFLICT (claim_key) DO NOTHING;
 
@@ -773,6 +831,7 @@ BEGIN
         OR COALESCE(TRIM(v_existing.claim_status_override), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'claim_status_override'), '')
         OR COALESCE(TRIM(v_existing.remarks), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'remarks'), '')
         OR COALESCE(TRIM(v_existing.hospital_name), '') IS DISTINCT FROM COALESCE(TRIM(v_elem->>'hospital_name'), '')
+        OR COALESCE(v_existing.amount_mismatch_approved, FALSE) IS DISTINCT FROM COALESCE((v_elem->>'amount_mismatch_approved')::BOOLEAN, FALSE)
       );
 
       IF v_changed THEN
@@ -802,7 +861,11 @@ BEGIN
               'hospital_name', v_existing.hospital_name,
               'source_row', v_existing.source_row,
               'uploaded_by_user_id', v_existing.uploaded_by_user_id,
-              'owner_scope', v_existing.owner_scope
+              'owner_scope', v_existing.owner_scope,
+              'amount_mismatch_approved', v_existing.amount_mismatch_approved,
+              'exception_approved_by', v_existing.exception_approved_by,
+              'exception_approved_at', v_existing.exception_approved_at,
+              'exception_reason', v_existing.exception_reason
             )
           )
           ON CONFLICT (batch_id, claim_key) DO UPDATE SET
@@ -828,6 +891,10 @@ BEGIN
           batch_id = p_batch_id,
           uploaded_by_user_id = COALESCE(p_owner_user_id, public.medical_claims.uploaded_by_user_id),
           owner_scope = v_scope,
+          amount_mismatch_approved = COALESCE((v_elem->>'amount_mismatch_approved')::BOOLEAN, FALSE),
+          exception_approved_by = COALESCE(v_elem->>'exception_approved_by', ''),
+          exception_approved_at = NULLIF(TRIM(COALESCE(v_elem->>'exception_approved_at', '')), '')::TIMESTAMPTZ,
+          exception_reason = COALESCE(v_elem->>'exception_reason', ''),
           updated_at = NOW()
         WHERE id = v_existing.id;
 
@@ -1096,6 +1163,10 @@ BEGIN
       batch_id = v_snap.prev_batch_id,
       uploaded_by_user_id = COALESCE(NULLIF(v_snap.prev_row->>'uploaded_by_user_id', '')::UUID, uploaded_by_user_id),
       owner_scope = COALESCE(NULLIF(v_snap.prev_row->>'owner_scope', ''), 'admin'),
+      amount_mismatch_approved = COALESCE((v_snap.prev_row->>'amount_mismatch_approved')::BOOLEAN, FALSE),
+      exception_approved_by = COALESCE(v_snap.prev_row->>'exception_approved_by', ''),
+      exception_approved_at = NULLIF(TRIM(COALESCE(v_snap.prev_row->>'exception_approved_at', '')), '')::TIMESTAMPTZ,
+      exception_reason = COALESCE(v_snap.prev_row->>'exception_reason', ''),
       updated_at = NOW()
     WHERE claim_key = v_snap.claim_key
       AND batch_id = p_batch_id;
@@ -1158,6 +1229,7 @@ END $$;
 ALTER TABLE public.medical_claims ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.claim_import_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.claim_batch_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.claim_exception_approvals ENABLE ROW LEVEL SECURITY;
 
 DO $$
 BEGIN
@@ -1170,18 +1242,27 @@ BEGIN
   CREATE POLICY claim_import_history_admin_only ON public.claim_import_history
     FOR SELECT TO authenticated
     USING (TRUE);
+
+  DROP POLICY IF EXISTS claim_exception_approvals_admin_only ON public.claim_exception_approvals;
+  CREATE POLICY claim_exception_approvals_admin_only ON public.claim_exception_approvals
+    FOR SELECT TO authenticated
+    USING (public.is_admin());
 END $$;
 
 REVOKE ALL ON public.medical_claims FROM anon;
 REVOKE ALL ON public.claim_import_history FROM anon;
 REVOKE ALL ON public.claim_batch_snapshots FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.claim_exception_approvals FROM anon;
 REVOKE INSERT, UPDATE, DELETE ON public.medical_claims FROM authenticated;
 REVOKE INSERT, UPDATE, DELETE ON public.claim_import_history FROM authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.claim_exception_approvals FROM authenticated;
 GRANT SELECT ON public.medical_claims TO authenticated;
 GRANT SELECT ON public.claim_import_history TO authenticated;
+GRANT SELECT ON public.claim_exception_approvals TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.medical_claims TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_import_history TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_batch_snapshots TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_exception_approvals TO service_role;
 
 -- Private Storage bucket for uploaded claim Excel archives (server-managed via service_role; admin read/manage only)
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -286,46 +286,90 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
     }
   };
 
-  const handleRefreshClaims = async () => {
-    if (!sessionToken) return;
-    setRefreshing(true);
-    setErrorMsg(null);
-    try {
-      const resp = await fetch('/api/claims/me', {
-        headers: { Authorization: `Bearer ${sessionToken}` },
-      });
-      const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
-        ok?: boolean;
-        error?: string;
-        expiresAt?: number;
-        personnel?: ClaimPersonnelInfo;
-        summary?: MedicalClaimSummary;
-        claims?: MedicalClaimItem[];
-      }>(resp);
-      const data = parsedData ?? {};
-      if (resp.status === 401) {
-        clearSession(data.error || 'Session expired. Please verify again.');
-        return;
+  const handleRefreshClaims = useCallback(
+    async (silent = false) => {
+      if (!sessionToken) return;
+      if (!silent) {
+        setRefreshing(true);
+        setErrorMsg(null);
       }
-      if (!resp.ok || !isJson || !data.ok) {
-        setErrorMsg(
-          extractSafeApiError(resp, data, rawText, 'Unable to refresh claim status.')
+      try {
+        const resp = await fetch('/api/claims/me', {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+          cache: 'no-store',
+        });
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          error?: string;
+          expiresAt?: number;
+          personnel?: ClaimPersonnelInfo;
+          summary?: MedicalClaimSummary;
+          claims?: MedicalClaimItem[];
+        }>(resp);
+        const data = parsedData ?? {};
+        if (resp.status === 401) {
+          clearSession(data.error || 'Session expired. Please verify again.');
+          return;
+        }
+        if (!resp.ok || !isJson || !data.ok) {
+          if (!silent) {
+            setErrorMsg(
+              extractSafeApiError(resp, data, rawText, 'Unable to refresh claim status.')
+            );
+          }
+          return;
+        }
+        if (data.expiresAt) setExpiresAt(data.expiresAt);
+        const normalizedClaims = (Array.isArray(data.claims) ? data.claims : []).map(
+          normalizeClaimItemForClient
         );
-        return;
+        setPersonnel(data.personnel || null);
+        setSummary(summarizeNormalizedClaims(normalizedClaims));
+        setClaims(normalizedClaims);
+        setSelectedClaim((prev) => {
+          if (!prev) return null;
+          const updated = normalizedClaims.find((c) => c.id && c.id === prev.id);
+          return updated || prev;
+        });
+      } catch {
+        if (!silent) {
+          setErrorMsg('Unable to refresh claim status.');
+        }
+      } finally {
+        if (!silent) {
+          setRefreshing(false);
+        }
       }
-      if (data.expiresAt) setExpiresAt(data.expiresAt);
-      const normalizedClaims = (Array.isArray(data.claims) ? data.claims : []).map(
-        normalizeClaimItemForClient
-      );
-      setPersonnel(data.personnel || null);
-      setSummary(summarizeNormalizedClaims(normalizedClaims));
-      setClaims(normalizedClaims);
-    } catch {
-      setErrorMsg('Unable to refresh claim status.');
-    } finally {
-      setRefreshing(false);
+    },
+    [sessionToken]
+  );
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    const onRegisterUpdated = () => {
+      void handleRefreshClaims(true);
+    };
+    window.addEventListener('cisf-claims-register-updated', onRegisterUpdated);
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('cisf-claims-analytics-sync');
+        channel.onmessage = onRegisterUpdated;
+      } catch {
+        channel = null;
+      }
     }
-  };
+    return () => {
+      window.removeEventListener('cisf-claims-register-updated', onRegisterUpdated);
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // ignore close error
+        }
+      }
+    };
+  }, [sessionToken, handleRefreshClaims]);
 
   const handleSelectClaim = async (claim: MedicalClaimItem) => {
     setSelectedClaim(normalizeClaimItemForClient(claim));
@@ -534,7 +578,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   </div>
                   <button
                     type="button"
-                    onClick={handleRefreshClaims}
+                    onClick={() => void handleRefreshClaims(false)}
                     disabled={refreshing}
                     className="border border-slate-300 hover:bg-slate-50 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                   >
