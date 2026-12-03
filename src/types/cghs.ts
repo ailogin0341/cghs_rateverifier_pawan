@@ -448,3 +448,37 @@ export interface ClaimPortalStats {
   totalPending: number;
 }
 
+export type ClaimAnalyticsStatusKey = 'passed' | 'pending' | 'returned' | 'paid';
+
+export interface ClaimAnalyticsBreakdownItem {
+  key: ClaimAnalyticsStatusKey;
+  status: string;
+  count: number;
+  amountClaimed: number;
+  amountPassed: number;
+  amountPending: number;
+  claimSharePct: number;
+  amountSharePct: number;
+}
+
+export interface PublicClaimAnalyticsSummary {
+  totalClaims: number;
+  totalClaimed: number;
+  totalPassed: number;
+  totalPending: number;
+}
+
+export interface PublicClaimAnalyticsResponse {
+  ok: boolean;
+  filters: {
+    year: number | 'all';
+    month: number | 'all';
+  };
+  availableYears: number[];
+  summary: PublicClaimAnalyticsSummary;
+  breakdown: ClaimAnalyticsBreakdownItem[];
+  lastUpdated: string | null;
+  source: string;
+}
+
+

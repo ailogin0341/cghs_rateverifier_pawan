@@ -25,6 +25,7 @@ import {
 import guardApronImg from '../assets/images/cisf_guard_apron_1795940332419.jpg';
 import medicalHeroImg from '../assets/images/cisf_medical_healthcare_1795940332405.jpg';
 import cisfLogoPng from '../../image/logo-cisf.png';
+import { MedicalClaimAnalytics } from './MedicalClaimAnalytics';
 
 interface LoginScreenProps {
   needsInitialAdmin?: boolean;
@@ -586,6 +587,9 @@ export function LoginScreen({
             </div>
           </div>
         </section>
+
+        {/* SECTION C2: LIVE MEDICAL CLAIM ANALYTICS (AGGREGATE REGISTER STATS) */}
+        <MedicalClaimAnalytics />
 
         {/* SECTION D: DEVELOPER INFORMATION & TECHNICAL SUPPORT */}
         <section aria-label="Developer Information and Technical Support">

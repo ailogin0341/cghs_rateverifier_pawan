@@ -25,6 +25,7 @@ import {
   ToastType,
 } from '../types/cghs';
 import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
+import { notifyClaimsRegisterUpdated } from './MedicalClaimAnalytics';
 
 interface AdminClaimUploadPageProps {
   portalRole?: 'admin' | 'user';
@@ -340,6 +341,7 @@ export function AdminClaimUploadPage({
       );
 
       await fetchHistoryAndStats();
+      notifyClaimsRegisterUpdated();
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Unable to import medical claim register.'
@@ -400,6 +402,7 @@ export function AdminClaimUploadPage({
       );
       onToast(`Removed upload batch: ${item.fileName}`, 'success');
       await fetchHistoryAndStats();
+      notifyClaimsRegisterUpdated();
     } catch {
       onToast('Unable to delete claim upload batch.', 'error');
     } finally {
