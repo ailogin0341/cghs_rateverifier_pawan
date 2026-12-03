@@ -579,6 +579,9 @@ export function parseMedicalClaimsExcel(
   let remarksCol = -1;
   let fallbackRemarksCol = -1;
   let hospitalCol = -1;
+  let detectedOtherAccountCol = -1;
+  let detectedOtherAccountHeader = '';
+  let detectedColNHeader = '';
 
   const maxHeaderScan = Math.min(range.e.r, range.s.r + 15);
   for (let r = range.s.r; r <= maxHeaderScan; r++) {
@@ -608,10 +611,12 @@ export function parseMedicalClaimsExcel(
 
     if (matchesHeader || matchesGenericHeader) {
       headerRowIdx = r;
+      detectedColNHeader = readWorksheetCellText(ws, r, 13).trim();
       const reservedCols = new Set([1, 2, 3, 4, 6, 7, 12, 13]);
       for (let c = range.s.c; c <= range.e.c; c++) {
         if (reservedCols.has(c)) continue;
-        const label = readWorksheetCellText(ws, r, c).toLowerCase();
+        const rawLabel = readWorksheetCellText(ws, r, c).trim();
+        const label = rawLabel.toLowerCase();
         if (!label) continue;
         if (remarksCol === -1 && /remark/i.test(label)) {
           remarksCol = c;
@@ -626,6 +631,13 @@ export function parseMedicalClaimsExcel(
           statusCol = c;
         } else if (hospitalCol === -1 && /(hospital|clinic|centre)/i.test(label)) {
           hospitalCol = c;
+        } else if (
+          detectedOtherAccountCol === -1 &&
+          /(account|a\/c|acct)/i.test(label) &&
+          !/(ifsc|branch|holder|type|date)/i.test(label)
+        ) {
+          detectedOtherAccountCol = c;
+          detectedOtherAccountHeader = rawLabel;
         }
       }
       if (remarksCol === -1 && fallbackRemarksCol !== -1) {
@@ -935,6 +947,18 @@ export function parseMedicalClaimsExcel(
       'No Remarks column header was detected in the Excel sheet; claim status will be derived from Amount Claimed and Amount Passed.'
     );
   }
+  if (
+    headerRowIdx >= 0 &&
+    !/(account|a\/c|acct|bank)/i.test(detectedColNHeader)
+  ) {
+    const otherHint =
+      detectedOtherAccountCol >= 0
+        ? ` Found "${detectedOtherAccountHeader}" in Column ${XLSX.utils.encode_col(detectedOtherAccountCol)}.`
+        : '';
+    warnings.push(
+      `Column N header ("${detectedColNHeader || 'blank'}") does not match "Account No." — verify that Column N contains personnel Bank Account Numbers.${otherHint}`
+    );
+  }
 
   for (const [cisfNorm, hashes] of cisfAccountConsistencyMap.entries()) {
     if (hashes.size > 1) {
@@ -1051,11 +1075,13 @@ function isRpcMissingError(err: { code?: string; message?: string } | null | und
   if (!err) return false;
   const code = String(err.code || '');
   const msg = String(err.message || '');
+  const lower = msg.toLowerCase();
   return (
     code === 'PGRST202' ||
     code === '42883' ||
-    msg.includes('import_medical_claims_batch') ||
-    msg.includes('Could not find the function')
+    msg.includes('Could not find the function') ||
+    lower.includes('function public.import_medical_claims_batch') && lower.includes('does not exist') ||
+    lower.includes('function public.delete_claim_import_batch') && lower.includes('does not exist')
   );
 }
 
@@ -1074,6 +1100,7 @@ function isMissingClaimTableError(err: { code?: string; message?: string } | nul
 
 const WORK_CLAIM_PREFIX = '__claim_portal__::cisf::';
 const WORK_HISTORY_PREFIX = '__claim_portal__::history::';
+const WORK_SNAPSHOT_PREFIX = '__claim_portal__::snapshot::';
 const WORK_USER_ROOT_PREFIX = '__claim_portal__::user::';
 
 interface ClaimUploadScope {
@@ -1675,6 +1702,515 @@ async function fallbackQueryClaimsByCisf(
   });
 }
 
+async function clearAllFallbackClaimStores(admin: SupabaseClient): Promise<void> {
+  const prefixes = [
+    `${WORK_CLAIM_PREFIX}%`,
+    `${WORK_HISTORY_PREFIX}%`,
+    `${WORK_SNAPSHOT_PREFIX}%`,
+    `${WORK_USER_ROOT_PREFIX}%::cisf::%`,
+    `${WORK_USER_ROOT_PREFIX}%::history::%`,
+  ];
+  for (const pattern of prefixes) {
+    const { error } = await admin.from('user_work').delete().like('id', pattern);
+    if (error && !isMissingClaimTableError(error)) {
+      throw error;
+    }
+  }
+}
+
+async function fetchLiveClaimPortalStats(admin: SupabaseClient): Promise<{
+  totalClaims: number;
+  uniquePersonnel: number;
+  totalClaimed: number;
+  totalPassed: number;
+  totalPending: number;
+}> {
+  const primaryAgg = await fetchAllPrimaryMedicalClaims(
+    admin,
+    'cisf_no_norm, amount_claimed, amount_passed'
+  ).catch((err) => ({
+    rows: [] as Array<Record<string, unknown>>,
+    tableMissing: isMissingClaimColumnOrTableError(err),
+  }));
+
+  if (!primaryAgg.tableMissing) {
+    const uniquePersonnelSet = new Set<string>();
+    let totalClaimed = 0;
+    let totalPassed = 0;
+    for (const r of primaryAgg.rows) {
+      const norm = normalizeCisfNo(String(r.cisf_no_norm || ''));
+      if (norm) uniquePersonnelSet.add(norm);
+      totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
+      totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+    }
+    return {
+      totalClaims: primaryAgg.rows.length,
+      uniquePersonnel: uniquePersonnelSet.size,
+      totalClaimed,
+      totalPassed,
+      totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
+    };
+  }
+
+  const [adminBuckets, userBuckets] = await Promise.all([
+    fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+    fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+  ]);
+  const uniquePersonnelSet = new Set<string>();
+  const seenClaimKeys = new Set<string>();
+  let totalClaims = 0;
+  let totalClaimed = 0;
+  let totalPassed = 0;
+  for (const bucket of [...adminBuckets, ...userBuckets]) {
+    const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+    if (claims.length > 0) {
+      const norm = normalizeCisfNo(
+        String(bucket.content?.cisfNoNorm || bucket.id.split('::cisf::').pop() || '')
+      );
+      if (norm) uniquePersonnelSet.add(norm);
+    }
+    for (const r of claims) {
+      const k = String(r.claim_key || r.id || '');
+      if (k && seenClaimKeys.has(k)) continue;
+      if (k) seenClaimKeys.add(k);
+      totalClaims += 1;
+      totalClaimed = roundCurrency(totalClaimed + (Number(r.amount_claimed) || 0));
+      totalPassed = roundCurrency(totalPassed + (Number(r.amount_passed) || 0));
+    }
+  }
+  return {
+    totalClaims,
+    uniquePersonnel: uniquePersonnelSet.size,
+    totalClaimed,
+    totalPassed,
+    totalPending: roundCurrency(Math.max(0, totalClaimed - totalPassed)),
+  };
+}
+
+export interface DeleteClaimBatchResult {
+  batchId: string;
+  deletedHistoryCount: number;
+  deletedClaimsCount: number;
+  restoredClaimsCount: number;
+  orphanClaimsCleaned: number;
+  remainingHistoryCount: number;
+  registerCleared: boolean;
+  stats: {
+    totalClaims: number;
+    uniquePersonnel: number;
+    totalClaimed: number;
+    totalPassed: number;
+    totalPending: number;
+  };
+}
+
+async function cleanupFallbackUserWorkForBatch(
+  admin: SupabaseClient,
+  batchId: string,
+  knownRemainingIds: Set<string> | null
+): Promise<{
+  deletedHistoryCount: number;
+  deletedClaimsCount: number;
+  restoredClaimsCount: number;
+  orphanClaimsCleaned: number;
+  remainingHistoryCount: number;
+  registerCleared: boolean;
+}> {
+  if (knownRemainingIds !== null && knownRemainingIds.size === 0) {
+    await clearAllFallbackClaimStores(admin);
+    return {
+      deletedHistoryCount: 0,
+      deletedClaimsCount: 0,
+      restoredClaimsCount: 0,
+      orphanClaimsCleaned: 0,
+      remainingHistoryCount: 0,
+      registerCleared: true,
+    };
+  }
+
+  const [histAdminRes, histUserRes, snapRes, allClaimBuckets] = await Promise.all([
+    admin
+      .from('user_work')
+      .select('id, content')
+      .like('id', `${WORK_HISTORY_PREFIX}%`),
+    admin
+      .from('user_work')
+      .select('id, content')
+      .like('id', `${WORK_USER_ROOT_PREFIX}%::history::%`),
+    admin
+      .from('user_work')
+      .select('id, content')
+      .like('id', `${WORK_SNAPSHOT_PREFIX}%`),
+    Promise.all([
+      fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+      fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+    ]).then(([a, b]) => [...a, ...b]),
+  ]);
+
+  if (histAdminRes.error && !isMissingClaimTableError(histAdminRes.error)) throw histAdminRes.error;
+  if (histUserRes.error && !isMissingClaimTableError(histUserRes.error)) throw histUserRes.error;
+
+  const allHistRows = [...(histAdminRes.data || []), ...(histUserRes.data || [])] as Array<{
+    id: string;
+    content?: { id?: string; storage_path?: string };
+  }>;
+
+  const matchingHistIds: string[] = [];
+  const derivedRemainingIds = new Set<string>();
+  for (const hr of allHistRows) {
+    const hBatchId = String(hr.content?.id || hr.id.split('::history::').pop() || '').trim();
+    if (hBatchId === batchId || hr.id === `${WORK_HISTORY_PREFIX}${batchId}`) {
+      matchingHistIds.push(hr.id);
+    } else if (hBatchId) {
+      derivedRemainingIds.add(hBatchId);
+    }
+  }
+
+  if (matchingHistIds.length > 0) {
+    const { error: delHistWorkErr } = await admin.from('user_work').delete().in('id', matchingHistIds);
+    if (delHistWorkErr) throw delHistWorkErr;
+  }
+
+  const validIds = knownRemainingIds ?? derivedRemainingIds;
+  if (validIds.size === 0) {
+    let totalWiped = 0;
+    for (const b of allClaimBuckets) {
+      totalWiped += Array.isArray(b.content?.claims) ? b.content.claims.length : 0;
+    }
+    await clearAllFallbackClaimStores(admin);
+    return {
+      deletedHistoryCount: matchingHistIds.length,
+      deletedClaimsCount: totalWiped,
+      restoredClaimsCount: 0,
+      orphanClaimsCleaned: totalWiped,
+      remainingHistoryCount: 0,
+      registerCleared: true,
+    };
+  }
+
+  // Restore snapshot entries from this batch whose prev_batch_id is still valid
+  const snapMap = new Map<string, { prev_batch_id: string; prev_row: Record<string, unknown> }>();
+  const snapRows = (snapRes.data || []) as Array<{
+    id: string;
+    content?: {
+      batchId?: string;
+      entries?: Array<{
+        claim_key?: string;
+        prev_batch_id?: string;
+        prev_row?: Record<string, unknown>;
+      }>;
+    };
+  }>;
+
+  const targetSnapId = `${WORK_SNAPSHOT_PREFIX}${batchId}`;
+  for (const sr of snapRows) {
+    if (sr.id === targetSnapId || sr.content?.batchId === batchId) {
+      for (const entry of sr.content?.entries || []) {
+        const ck = String(entry.claim_key || '');
+        const pbid = String(entry.prev_batch_id || '').trim();
+        if (ck && pbid && validIds.has(pbid) && entry.prev_row) {
+          snapMap.set(ck, { prev_batch_id: pbid, prev_row: entry.prev_row });
+        }
+      }
+      await admin.from('user_work').delete().eq('id', sr.id);
+    }
+  }
+
+  let deletedClaimsCount = 0;
+  let restoredClaimsCount = 0;
+  let orphanClaimsCleaned = 0;
+
+  for (const bucket of allClaimBuckets) {
+    const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+    const nextClaims: Array<Record<string, unknown>> = [];
+    let modified = false;
+
+    for (const c of claims) {
+      const cBatchId = String(c.batch_id || '').trim();
+      const cKey = String(c.claim_key || '');
+      if (cBatchId === batchId) {
+        const snap = cKey ? snapMap.get(cKey) : undefined;
+        if (snap) {
+          nextClaims.push({
+            ...snap.prev_row,
+            claim_key: cKey,
+            batch_id: snap.prev_batch_id,
+            updated_at: new Date().toISOString(),
+          });
+          restoredClaimsCount += 1;
+        } else {
+          deletedClaimsCount += 1;
+        }
+        modified = true;
+      } else if (!cBatchId || !validIds.has(cBatchId)) {
+        orphanClaimsCleaned += 1;
+        modified = true;
+      } else {
+        nextClaims.push(c);
+      }
+    }
+
+    if (modified) {
+      if (nextClaims.length === 0) {
+        const { error: delBucketErr } = await admin.from('user_work').delete().eq('id', bucket.id);
+        if (delBucketErr) throw delBucketErr;
+      } else {
+        const { error: updBucketErr } = await admin
+          .from('user_work')
+          .update({ content: { ...bucket.content, claims: nextClaims } })
+          .eq('id', bucket.id);
+        if (updBucketErr) throw updBucketErr;
+      }
+    }
+  }
+
+  return {
+    deletedHistoryCount: matchingHistIds.length,
+    deletedClaimsCount,
+    restoredClaimsCount,
+    orphanClaimsCleaned,
+    remainingHistoryCount: validIds.size,
+    registerCleared: false,
+  };
+}
+
+export async function deleteClaimUploadBatch(
+  admin: SupabaseClient,
+  batchId: string
+): Promise<DeleteClaimBatchResult> {
+  let storagePath: string | null = null;
+  try {
+    const histLookup = await admin
+      .from('claim_import_history')
+      .select('storage_path')
+      .eq('id', batchId)
+      .maybeSingle();
+    if (!histLookup.error && histLookup.data && typeof histLookup.data.storage_path === 'string') {
+      storagePath = histLookup.data.storage_path.trim() || null;
+    }
+  } catch {
+    // Best-effort storage path lookup
+  }
+
+  let deletedHistoryCount = 0;
+  let deletedClaimsCount = 0;
+  let restoredClaimsCount = 0;
+  let orphanClaimsCleaned = 0;
+  let remainingHistoryCount = 0;
+  let registerCleared = false;
+
+  const { data: rpcData, error: rpcErr } = await admin.rpc('delete_claim_import_batch', {
+    p_batch_id: batchId,
+  });
+
+  if (!rpcErr && rpcData) {
+    const r = rpcData as {
+      ok?: boolean;
+      deleted_history_count?: number;
+      deleted_claims_count?: number;
+      restored_claims_count?: number;
+      orphan_claims_cleaned?: number;
+      remaining_history_count?: number;
+      register_cleared?: boolean;
+    };
+    if (r.ok === false) {
+      throw new Error('Atomic database batch deletion reported failure.');
+    }
+    deletedHistoryCount = Number(r.deleted_history_count) || 0;
+    deletedClaimsCount = Number(r.deleted_claims_count) || 0;
+    restoredClaimsCount = Number(r.restored_claims_count) || 0;
+    orphanClaimsCleaned = Number(r.orphan_claims_cleaned) || 0;
+    remainingHistoryCount = Number(r.remaining_history_count) || 0;
+    registerCleared = Boolean(r.register_cleared) || remainingHistoryCount === 0;
+
+    if (remainingHistoryCount === 0) {
+      await clearAllFallbackClaimStores(admin);
+    } else {
+      const { data: remHist } = await admin.from('claim_import_history').select('id');
+      const remSet = new Set(
+        ((remHist || []) as Array<{ id?: string }>).map((h) => String(h.id || '').trim()).filter(Boolean)
+      );
+      await cleanupFallbackUserWorkForBatch(admin, batchId, remSet);
+    }
+  } else if (isRpcMissingError(rpcErr)) {
+    // Fallback when delete_claim_import_batch SQL RPC is not yet installed
+    const { data: delHistRows, error: delHistErr } = await admin
+      .from('claim_import_history')
+      .delete()
+      .eq('id', batchId)
+      .select('id');
+
+    if (isMissingClaimTableError(delHistErr)) {
+      const fbRes = await cleanupFallbackUserWorkForBatch(admin, batchId, null);
+      deletedHistoryCount = fbRes.deletedHistoryCount;
+      deletedClaimsCount = fbRes.deletedClaimsCount;
+      restoredClaimsCount = fbRes.restoredClaimsCount;
+      orphanClaimsCleaned = fbRes.orphanClaimsCleaned;
+      remainingHistoryCount = fbRes.remainingHistoryCount;
+      registerCleared = fbRes.registerCleared;
+    } else {
+      if (delHistErr) throw delHistErr;
+      deletedHistoryCount = (delHistRows || []).length;
+
+      const { data: remHistRows, error: remHistErr } = await admin
+        .from('claim_import_history')
+        .select('id');
+      if (remHistErr) throw remHistErr;
+
+      const remainingIds = new Set(
+        ((remHistRows || []) as Array<{ id?: string }>)
+          .map((r) => String(r.id || '').trim())
+          .filter(Boolean)
+      );
+      remainingHistoryCount = remainingIds.size;
+
+      // Remove prior snapshots pointing back to this deleted batch
+      const { error: delPrevSnapErr } = await admin
+        .from('claim_batch_snapshots')
+        .delete()
+        .eq('prev_batch_id', batchId);
+      if (delPrevSnapErr && !isMissingClaimTableError(delPrevSnapErr)) {
+        console.warn('Snapshot prev_batch_id cleanup warning:', delPrevSnapErr.message);
+      }
+
+      if (remainingIds.size === 0) {
+        const { error: wipeErr, count: wipedCount } = await admin
+          .from('medical_claims')
+          .delete({ count: 'exact' })
+          .not('id', 'is', null);
+        if (wipeErr) throw wipeErr;
+
+        deletedClaimsCount = wipedCount ?? 0;
+        orphanClaimsCleaned = wipedCount ?? 0;
+        registerCleared = true;
+
+        const { error: clearSnapErr } = await admin
+          .from('claim_batch_snapshots')
+          .delete()
+          .not('batch_id', 'is', null);
+        if (clearSnapErr && !isMissingClaimTableError(clearSnapErr)) {
+          console.warn('Snapshot table clear warning:', clearSnapErr.message);
+        }
+
+        await clearAllFallbackClaimStores(admin);
+      } else {
+        // Restore Update & Merge snapshots for claims that belonged to remaining valid batches
+        const { data: snapRows, error: snapFetchErr } = await admin
+          .from('claim_batch_snapshots')
+          .select('claim_key, prev_batch_id, prev_row')
+          .eq('batch_id', batchId);
+
+        if (snapFetchErr && !isMissingClaimTableError(snapFetchErr)) {
+          console.warn('Snapshot lookup warning:', snapFetchErr.message);
+        }
+
+        for (const snap of (snapRows || []) as Array<{
+          claim_key?: string;
+          prev_batch_id?: string;
+          prev_row?: Record<string, unknown>;
+        }>) {
+          const ck = String(snap.claim_key || '').trim();
+          const prevBatch = String(snap.prev_batch_id || '').trim();
+          const prevRow = snap.prev_row || {};
+          if (!ck || !prevBatch || !remainingIds.has(prevBatch)) continue;
+
+          const { data: restoredRows, error: restoreErr } = await admin
+            .from('medical_claims')
+            .update({
+              sub_bill_no: String(prevRow.sub_bill_no ?? ''),
+              cisf_no: String(prevRow.cisf_no ?? ''),
+              cisf_no_norm: String(prevRow.cisf_no_norm ?? ''),
+              rank: String(prevRow.rank || '-'),
+              personnel_name: String(prevRow.personnel_name ?? ''),
+              patient_relation: String(prevRow.patient_relation ?? ''),
+              amount_claimed: Number(prevRow.amount_claimed) || 0,
+              amount_passed: Number(prevRow.amount_passed) || 0,
+              account_hash: String(prevRow.account_hash ?? ''),
+              claim_ref: String(prevRow.claim_ref ?? ''),
+              claim_status_override: String(prevRow.claim_status_override ?? ''),
+              remarks: String(prevRow.remarks ?? ''),
+              hospital_name: String(prevRow.hospital_name ?? ''),
+              source_row: Number(prevRow.source_row) || 0,
+              batch_id: prevBatch,
+              uploaded_by_user_id: (prevRow.uploaded_by_user_id as string | null) ?? null,
+              owner_scope: String(prevRow.owner_scope || 'admin'),
+              updated_at: new Date().toISOString(),
+            })
+            .eq('claim_key', ck)
+            .eq('batch_id', batchId)
+            .select('id');
+          if (restoreErr) throw restoreErr;
+          if ((restoredRows || []).length > 0) {
+            restoredClaimsCount += restoredRows!.length;
+          }
+        }
+
+        try {
+          await admin.from('claim_batch_snapshots').delete().eq('batch_id', batchId);
+        } catch {
+          // Snapshot table may not exist yet on legacy DBs
+        }
+
+        const { error: delBatchClaimsErr, count: batchDeletedCount } = await admin
+          .from('medical_claims')
+          .delete({ count: 'exact' })
+          .eq('batch_id', batchId);
+        if (delBatchClaimsErr) throw delBatchClaimsErr;
+        deletedClaimsCount = batchDeletedCount ?? 0;
+
+        // Clean up any orphaned records with missing or non-existent batch_id references
+        const { rows: remainingClaimRows, tableMissing } = await fetchAllPrimaryMedicalClaims(
+          admin,
+          'id, batch_id'
+        );
+        if (!tableMissing) {
+          const orphanIds = remainingClaimRows
+            .filter((r) => {
+              const b = String(r.batch_id || '').trim();
+              return !b || !remainingIds.has(b);
+            })
+            .map((r) => String(r.id || '').trim())
+            .filter(Boolean);
+
+          for (let i = 0; i < orphanIds.length; i += 200) {
+            const { error: orphanErr, count: orphanDelCount } = await admin
+              .from('medical_claims')
+              .delete({ count: 'exact' })
+              .in('id', orphanIds.slice(i, i + 200));
+            if (orphanErr) throw orphanErr;
+            orphanClaimsCleaned += orphanDelCount ?? 0;
+          }
+        }
+
+        await cleanupFallbackUserWorkForBatch(admin, batchId, remainingIds);
+      }
+    }
+  } else if (rpcErr) {
+    throw rpcErr;
+  }
+
+  if (storagePath) {
+    try {
+      await admin.storage.from('claim-excels').remove([storagePath]);
+    } catch {
+      // Non-fatal: Excel archive may already have been deleted or not stored
+    }
+  }
+
+  const stats = await fetchLiveClaimPortalStats(admin);
+
+  return {
+    batchId,
+    deletedHistoryCount,
+    deletedClaimsCount,
+    restoredClaimsCount,
+    orphanClaimsCleaned,
+    remainingHistoryCount,
+    registerCleared,
+    stats,
+  };
+}
+
 export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
   const { getSupabaseEnv, createAdminClient, requireSupabaseAuth, requireAdminRole } = deps;
 
@@ -2235,7 +2771,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                     ? {
                         ...prev,
                         cisf_no_norm: r.cisf_no_norm,
+                        batch_id: batchId,
                         owner_scope: scope.ownerScope,
+                        uploaded_by_user_id: scope.uploadedByUserId,
+                        updated_at: nowIso,
                       }
                     : {
                         id: (prev?.id as string) || deterministicFallbackUuid(r.claim_key),
@@ -2274,7 +2813,25 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               for (let i = 0; i < toDelete.length; i += 100) {
                 await admin.from('user_work').delete().in('id', toDelete.slice(i, i + 100));
               }
+              await admin.from('user_work').delete().like('id', `${WORK_SNAPSHOT_PREFIX}%`);
             } else {
+              const snapshotEntries: Array<{
+                claim_key: string;
+                prev_batch_id: string;
+                prev_row: Record<string, unknown>;
+              }> = [];
+              for (const r of rowsToUpdate) {
+                const prev = existingStore.byKey.get(r.claim_key);
+                const prevBatchId = String(prev?.batch_id || '').trim();
+                if (prev && prevBatchId && prevBatchId !== batchId) {
+                  snapshotEntries.push({
+                    claim_key: r.claim_key,
+                    prev_batch_id: prevBatchId,
+                    prev_row: { ...prev },
+                  });
+                }
+              }
+
               const changedOrNew = [...rowsToInsert, ...rowsToUpdate];
               const groupedChanged = new Map<string, Array<Record<string, unknown>>>();
               for (const r of changedOrNew) {
@@ -2331,6 +2888,18 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                   .from('user_work')
                   .upsert(upsertRows.slice(i, i + 100), { onConflict: 'id' });
                 if (upErr) throw upErr;
+              }
+
+              if (snapshotEntries.length > 0) {
+                await admin.from('user_work').upsert(
+                  {
+                    id: `${WORK_SNAPSHOT_PREFIX}${batchId}`,
+                    user_id: scope.uid,
+                    title: '__CLAIM_PORTAL_SNAPSHOT__',
+                    content: { batchId, entries: snapshotEntries, created_at: nowIso },
+                  },
+                  { onConflict: 'id' }
+                );
               }
             }
 
@@ -2440,15 +3009,52 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             if (importMode === 'replace') {
               const incomingKeySet = new Set(allNormalizedRows.map((r) => r.claim_key));
               const staleIdsToDelete: string[] = [];
+              const survivingUnchangedKeys: string[] = [];
+              const deltaKeySet = new Set(deltaRows.map((d) => d.claim_key));
+
               for (const [exKey, exRow] of existingStore.byKey.entries()) {
                 if (!incomingKeySet.has(exKey) && exRow.id) {
                   staleIdsToDelete.push(String(exRow.id));
+                } else if (
+                  incomingKeySet.has(exKey) &&
+                  !deltaKeySet.has(exKey) &&
+                  String(exRow.batch_id || '') !== batchId
+                ) {
+                  survivingUnchangedKeys.push(exKey);
                 }
               }
 
               try {
+                try {
+                  await admin.from('claim_batch_snapshots').delete().neq('batch_id', '');
+                } catch {
+                  // Snapshot table may not exist yet on legacy DBs
+                }
+
                 for (let i = 0; i < deltaRows.length; i += 250) {
                   await upsertChunkSafe(deltaRows.slice(i, i + 250));
+                }
+
+                // Stamp active batch_id onto surviving unchanged rows so Replace owns the full active register
+                for (let i = 0; i < survivingUnchangedKeys.length; i += 250) {
+                  const { error: stampErr } = await admin
+                    .from('medical_claims')
+                    .update({
+                      batch_id: batchId,
+                      owner_scope: scope.ownerScope,
+                      uploaded_by_user_id: scope.uploadedByUserId,
+                      updated_at: new Date().toISOString(),
+                    })
+                    .in('claim_key', survivingUnchangedKeys.slice(i, i + 250));
+                  if (stampErr && isMissingClaimColumnOrTableError(stampErr)) {
+                    const { error: legacyStampErr } = await admin
+                      .from('medical_claims')
+                      .update({ batch_id: batchId, updated_at: new Date().toISOString() })
+                      .in('claim_key', survivingUnchangedKeys.slice(i, i + 250));
+                    if (legacyStampErr) throw legacyStampErr;
+                  } else if (stampErr) {
+                    throw stampErr;
+                  }
                 }
 
                 for (let i = 0; i < staleIdsToDelete.length; i += 250) {
@@ -2469,6 +3075,48 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                 throw stageErr;
               }
             } else {
+              // Save best-effort snapshots for Update & Merge rows so prior batch records can be restored on delete
+              const snapshotRows: Array<Record<string, unknown>> = [];
+              for (const r of rowsToUpdate) {
+                const prev = existingStore.byKey.get(r.claim_key);
+                const prevBatchId = String(prev?.batch_id || '').trim();
+                if (prev && prevBatchId && prevBatchId !== batchId) {
+                  snapshotRows.push({
+                    batch_id: batchId,
+                    claim_key: r.claim_key,
+                    prev_batch_id: prevBatchId,
+                    prev_row: {
+                      sub_bill_no: prev.sub_bill_no ?? '',
+                      cisf_no: prev.cisf_no ?? '',
+                      cisf_no_norm: prev.cisf_no_norm ?? '',
+                      rank: prev.rank ?? '-',
+                      personnel_name: prev.personnel_name ?? '',
+                      patient_relation: prev.patient_relation ?? '',
+                      amount_claimed: prev.amount_claimed ?? 0,
+                      amount_passed: prev.amount_passed ?? 0,
+                      account_hash: prev.account_hash ?? '',
+                      claim_ref: prev.claim_ref ?? '',
+                      claim_status_override: prev.claim_status_override ?? '',
+                      remarks: prev.remarks ?? '',
+                      hospital_name: prev.hospital_name ?? '',
+                      source_row: prev.source_row ?? 0,
+                      uploaded_by_user_id: prev.uploaded_by_user_id ?? null,
+                      owner_scope: prev.owner_scope ?? 'admin',
+                    },
+                  });
+                }
+              }
+              if (snapshotRows.length > 0) {
+                for (let i = 0; i < snapshotRows.length; i += 200) {
+                  const { error: snapErr } = await admin
+                    .from('claim_batch_snapshots')
+                    .upsert(snapshotRows.slice(i, i + 200), { onConflict: 'batch_id,claim_key' });
+                  if (snapErr && !isMissingClaimTableError(snapErr)) {
+                    console.warn('Best-effort snapshot write skipped:', snapErr.message);
+                  }
+                }
+              }
+
               for (let i = 0; i < deltaRows.length; i += 250) {
                 await upsertChunkSafe(deltaRows.slice(i, i + 250));
               }
@@ -2502,7 +3150,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               .from('claim_import_history')
               .insert(histInsertPayload);
             if (histInsErr && isMissingClaimColumnOrTableError(histInsErr)) {
-              await admin.from('claim_import_history').insert({
+              const { error: legacyHistErr } = await admin.from('claim_import_history').insert({
                 id: batchId,
                 file_name: cleanName,
                 import_mode: importMode,
@@ -2516,6 +3164,9 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                 status: finalRejectedCount > 0 ? 'Partial' : 'Success',
                 error_summary: finalHistErrorSlice,
               });
+              if (legacyHistErr) throw legacyHistErr;
+            } else if (histInsErr) {
+              throw histInsErr;
             }
           }
         } else if (rpcErr) {
@@ -2824,7 +3475,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
   );
 
-  // Admin: delete/manage any upload batch & its imported claim records
+  // Admin: delete/manage any upload batch & its imported claim records atomically + orphan cleanup
   app.delete(
     '/api/admin/claims/history/:batchId',
     setNoStore,
@@ -2847,66 +3498,22 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       }
 
       try {
-        await withClaimWriteLock(async () => {
-          const { error: delClaimsErr } = await admin
-            .from('medical_claims')
-            .delete()
-            .eq('batch_id', batchId);
-          const { error: delHistErr } = await admin
-            .from('claim_import_history')
-            .delete()
-            .eq('id', batchId);
-
-          if (isMissingClaimTableError(delClaimsErr) || isMissingClaimTableError(delHistErr)) {
-            // Remove batch from fallback user_work store cleanly
-            const [histRowsRes, allClaimBuckets] = await Promise.all([
-              admin
-                .from('user_work')
-                .select('id, content')
-                .or(`id.eq.${WORK_HISTORY_PREFIX}${batchId},id.like.${WORK_USER_ROOT_PREFIX}%::history::${batchId}`),
-              Promise.all([
-                fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
-                fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
-              ]).then(([a, b]) => [...a, ...b]),
-            ]);
-
-            const histIds = (histRowsRes.data || []).map((r: { id: string }) => r.id);
-            if (histIds.length > 0) {
-              await admin.from('user_work').delete().in('id', histIds);
-            }
-
-            for (const bucket of allClaimBuckets) {
-              const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
-              const remaining = claims.filter((c) => String(c.batch_id || '') !== batchId);
-              if (remaining.length !== claims.length) {
-                if (remaining.length === 0) {
-                  await admin.from('user_work').delete().eq('id', bucket.id);
-                } else {
-                  await admin
-                    .from('user_work')
-                    .update({ content: { ...bucket.content, claims: remaining } })
-                    .eq('id', bucket.id);
-                }
-              }
-            }
-          } else {
-            if (delClaimsErr) throw delClaimsErr;
-            if (delHistErr) throw delHistErr;
-          }
-        });
+        const result = await withClaimWriteLock(() => deleteClaimUploadBatch(admin, batchId));
 
         await admin.from('audit_logs').insert({
           user_id: req.sbAuth!.uid,
           username: req.sbAuth!.profile.username,
           action: 'CLAIM_BATCH_DELETED',
-          details: `Admin deleted claim upload batch ${batchId}`,
+          details: `Admin deleted claim upload batch ${batchId} (deletedClaims=${result.deletedClaimsCount}, restoredClaims=${result.restoredClaimsCount}, orphanCleaned=${result.orphanClaimsCleaned}, remainingHistory=${result.remainingHistoryCount})`,
           device: 'Web Browser',
         });
 
-        res.json({ ok: true, batchId });
+        res.json({ ok: true, ...result });
       } catch (err) {
         console.error('Delete claim batch error:', err);
-        res.status(500).json({ error: 'Unable to delete claim upload batch.' });
+        res.status(500).json({
+          error: 'Unable to delete claim upload batch cleanly. Existing database state was not marked deleted.',
+        });
       }
     }
   );
@@ -3067,13 +3674,26 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
       if (matchedRows.length === 0 && scopedRows.length > 0) {
         const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
-        const candidateAccounts = [normAccount];
+        const candidateAccountsSet = new Set<string>([normAccount]);
         if (/^0+[A-Z0-9]{6,}$/.test(normAccount)) {
           const strippedAcct = normAccount.replace(/^0+/, '');
-          if (strippedAcct.length >= 6 && !candidateAccounts.includes(strippedAcct)) {
-            candidateAccounts.push(strippedAcct);
+          if (strippedAcct.length >= 6) {
+            candidateAccountsSet.add(strippedAcct);
           }
         }
+        // Support Excel zero-padded fixed-width account formats (e.g. 12-18 digit zero-padded cells)
+        if (/^[0-9]{6,17}$/.test(normAccount)) {
+          for (let padLen = normAccount.length + 1; padLen <= 18; padLen++) {
+            candidateAccountsSet.add(normAccount.padStart(padLen, '0'));
+          }
+          candidateAccountsSet.add(`${normAccount}.0`);
+          candidateAccountsSet.add(`${normAccount}.00`);
+        }
+        const alnumOnlyAccount = normAccount.replace(/[^A-Z0-9]/g, '');
+        if (alnumOnlyAccount.length >= 4) {
+          candidateAccountsSet.add(alnumOnlyAccount);
+        }
+        const candidateAccounts = Array.from(candidateAccountsSet);
         const candidateCisfs = Array.from(
           new Set(
             [

@@ -106,6 +106,7 @@ export function AdminClaimUploadPage({
   });
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [confirmDeleteBatchId, setConfirmDeleteBatchId] = useState<string | null>(null);
+  const [lastFileDeleteTarget, setLastFileDeleteTarget] = useState<ClaimImportHistoryItem | null>(null);
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -119,7 +120,7 @@ export function AdminClaimUploadPage({
     setHistoryLoading(true);
     setHistoryError(null);
     try {
-      const resp = await sbFetch(`${apiBase}/history`);
+      const resp = await sbFetch(`${apiBase}/history`, { cache: 'no-store' });
       const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         error?: string;
@@ -382,10 +383,14 @@ export function AdminClaimUploadPage({
     try {
       const resp = await sbFetch(`/api/admin/claims/history/${encodeURIComponent(item.id)}`, {
         method: 'DELETE',
+        cache: 'no-store',
       });
       const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         error?: string;
+        remainingHistoryCount?: number;
+        registerCleared?: boolean;
+        stats?: ClaimPortalStats;
       }>(resp);
       const data = parsedData ?? {};
       if (!resp.ok || !isJson || !data.ok) {
@@ -396,6 +401,14 @@ export function AdminClaimUploadPage({
         return;
       }
       setConfirmDeleteBatchId(null);
+      setLastFileDeleteTarget(null);
+      setHistory((prev) => prev.filter((h) => h.id !== item.id));
+      if (data.stats) {
+        setStats(data.stats);
+      }
+      if (data.registerCleared || data.remainingHistoryCount === 0) {
+        setLastImportResult(null);
+      }
       onLogAudit(
         'CLAIM_BATCH_DELETED',
         `Deleted upload batch ${item.fileName} (${item.id}) uploaded by ${item.importedBy || 'unknown'}`
@@ -1294,7 +1307,14 @@ export function AdminClaimUploadPage({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteBatchId(item.id)}
+                            onClick={() => {
+                              if (history.length === 1) {
+                                setConfirmDeleteBatchId(null);
+                                setLastFileDeleteTarget(item);
+                              } else {
+                                setConfirmDeleteBatchId(item.id);
+                              }
+                            }}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-200 text-red-700 hover:bg-red-50 font-medium text-[11px]"
                             title="Delete upload batch"
                           >
@@ -1321,6 +1341,63 @@ export function AdminClaimUploadPage({
           </div>
         )}
       </div>
+
+      {/* Last Uploaded File Deletion Confirmation Modal */}
+      {lastFileDeleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 bg-red-50 border-b border-red-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-red-900">
+                <ShieldAlert className="w-5 h-5 text-red-700 shrink-0" />
+                <h4 className="font-display font-bold text-sm">
+                  Confirm Last Excel Upload Deletion
+                </h4>
+              </div>
+              <button
+                type="button"
+                disabled={deletingBatchId === lastFileDeleteTarget.id}
+                onClick={() => setLastFileDeleteTarget(null)}
+                className="p-1 text-slate-500 hover:text-slate-800 rounded"
+                aria-label="Close confirmation dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="text-xs text-slate-600">
+                Selected file:{' '}
+                <strong className="text-slate-900">{lastFileDeleteTarget.fileName}</strong>
+              </div>
+              <p className="text-sm text-slate-800 leading-relaxed">
+                Deleting the last uploaded Excel file will permanently clear all imported claim register records and reset portal claim totals. Do you want to continue?
+              </p>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={deletingBatchId === lastFileDeleteTarget.id}
+                  onClick={() => setLastFileDeleteTarget(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingBatchId === lastFileDeleteTarget.id}
+                  onClick={() => void handleDeleteBatch(lastFileDeleteTarget)}
+                  className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>
+                    {deletingBatchId === lastFileDeleteTarget.id
+                      ? 'Deleting...'
+                      : 'Yes, Delete & Reset'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

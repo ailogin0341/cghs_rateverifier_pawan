@@ -635,6 +635,16 @@ CREATE INDEX IF NOT EXISTS idx_medical_claims_owner_uid ON public.medical_claims
 CREATE INDEX IF NOT EXISTS idx_claim_import_history_created ON public.claim_import_history (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_claim_import_history_owner_uid ON public.claim_import_history (uploaded_by_user_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS public.claim_batch_snapshots (
+  batch_id TEXT NOT NULL,
+  claim_key TEXT NOT NULL,
+  prev_batch_id TEXT NOT NULL DEFAULT '',
+  prev_row JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (batch_id, claim_key)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_batch_snapshots_prev_batch ON public.claim_batch_snapshots (prev_batch_id);
+
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_medical_claims_updated_at') THEN
@@ -689,6 +699,7 @@ BEGIN
   PERFORM pg_advisory_xact_lock(hashtext('cisf_medical_claims_import_lock'));
 
   IF p_mode = 'replace' THEN
+    DELETE FROM public.claim_batch_snapshots;
     DELETE FROM public.medical_claims
     WHERE claim_key NOT IN (
       SELECT COALESCE(r->>'claim_key', '') FROM jsonb_array_elements(p_rows) AS r
@@ -765,6 +776,40 @@ BEGIN
       );
 
       IF v_changed THEN
+        IF p_mode = 'update'
+          AND NULLIF(TRIM(COALESCE(v_existing.batch_id, '')), '') IS NOT NULL
+          AND v_existing.batch_id IS DISTINCT FROM p_batch_id
+          AND EXISTS (SELECT 1 FROM public.claim_import_history h WHERE h.id = v_existing.batch_id)
+        THEN
+          INSERT INTO public.claim_batch_snapshots (batch_id, claim_key, prev_batch_id, prev_row)
+          VALUES (
+            p_batch_id,
+            v_existing.claim_key,
+            v_existing.batch_id,
+            jsonb_build_object(
+              'sub_bill_no', v_existing.sub_bill_no,
+              'cisf_no', v_existing.cisf_no,
+              'cisf_no_norm', v_existing.cisf_no_norm,
+              'rank', v_existing.rank,
+              'personnel_name', v_existing.personnel_name,
+              'patient_relation', v_existing.patient_relation,
+              'amount_claimed', v_existing.amount_claimed,
+              'amount_passed', v_existing.amount_passed,
+              'account_hash', v_existing.account_hash,
+              'claim_ref', v_existing.claim_ref,
+              'claim_status_override', v_existing.claim_status_override,
+              'remarks', v_existing.remarks,
+              'hospital_name', v_existing.hospital_name,
+              'source_row', v_existing.source_row,
+              'uploaded_by_user_id', v_existing.uploaded_by_user_id,
+              'owner_scope', v_existing.owner_scope
+            )
+          )
+          ON CONFLICT (batch_id, claim_key) DO UPDATE SET
+            prev_batch_id = EXCLUDED.prev_batch_id,
+            prev_row = EXCLUDED.prev_row;
+        END IF;
+
         UPDATE public.medical_claims SET
           sub_bill_no = COALESCE(v_elem->>'sub_bill_no', ''),
           cisf_no = v_elem->>'cisf_no',
@@ -788,6 +833,19 @@ BEGIN
 
         v_updated_count := v_updated_count + 1;
       ELSE
+        IF p_mode = 'replace' THEN
+          UPDATE public.medical_claims SET
+            batch_id = p_batch_id,
+            uploaded_by_user_id = COALESCE(p_owner_user_id, public.medical_claims.uploaded_by_user_id),
+            owner_scope = v_scope,
+            updated_at = NOW()
+          WHERE id = v_existing.id
+            AND (
+              batch_id IS DISTINCT FROM p_batch_id
+              OR owner_scope IS DISTINCT FROM v_scope
+            );
+        END IF;
+
         v_skipped_dup_count := v_skipped_dup_count + 1;
         IF jsonb_array_length(COALESCE(p_error_summary, '[]'::jsonb) || v_extra_errors) < 50 THEN
           v_extra_errors := v_extra_errors || jsonb_build_array(jsonb_build_object(
@@ -961,10 +1019,145 @@ GRANT EXECUTE ON FUNCTION public.import_medical_claims_batch(
   TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, INTEGER, INTEGER, JSONB, JSONB, UUID, TEXT
 ) TO service_role;
 
+-- Atomic transactional upload batch deletion, snapshot restoration, and orphan cleanup
+CREATE OR REPLACE FUNCTION public.delete_claim_import_batch(p_batch_id TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_deleted_history_count INTEGER := 0;
+  v_deleted_claims_count INTEGER := 0;
+  v_restored_claims_count INTEGER := 0;
+  v_orphan_claims_cleaned INTEGER := 0;
+  v_remaining_history_count INTEGER := 0;
+  v_snap RECORD;
+BEGIN
+  IF NULLIF(TRIM(COALESCE(p_batch_id, '')), '') IS NULL THEN
+    RAISE EXCEPTION 'Upload batch ID is required.';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('cisf_medical_claims_import_lock'));
+
+  DELETE FROM public.claim_import_history
+  WHERE id = p_batch_id;
+  GET DIAGNOSTICS v_deleted_history_count = ROW_COUNT;
+
+  SELECT COUNT(*) INTO v_remaining_history_count
+  FROM public.claim_import_history;
+
+  -- Remove prior snapshots whose source batch was this deleted batch
+  DELETE FROM public.claim_batch_snapshots
+  WHERE prev_batch_id = p_batch_id;
+
+  IF v_remaining_history_count = 0 THEN
+    -- Last uploaded Excel file deleted (no active upload history remains): clear all residual claim records
+    DELETE FROM public.medical_claims;
+    GET DIAGNOSTICS v_orphan_claims_cleaned = ROW_COUNT;
+
+    DELETE FROM public.claim_batch_snapshots;
+
+    RETURN jsonb_build_object(
+      'ok', TRUE,
+      'batch_id', p_batch_id,
+      'deleted_history_count', v_deleted_history_count,
+      'deleted_claims_count', v_orphan_claims_cleaned,
+      'restored_claims_count', 0,
+      'orphan_claims_cleaned', v_orphan_claims_cleaned,
+      'remaining_history_count', 0,
+      'register_cleared', TRUE
+    );
+  END IF;
+
+  -- Preserve / restore rows modified by this Update & Merge batch back to their previous valid batch state
+  FOR v_snap IN
+    SELECT s.*
+    FROM public.claim_batch_snapshots s
+    INNER JOIN public.claim_import_history h ON h.id = s.prev_batch_id
+    WHERE s.batch_id = p_batch_id
+  LOOP
+    UPDATE public.medical_claims
+    SET
+      sub_bill_no = COALESCE(v_snap.prev_row->>'sub_bill_no', ''),
+      cisf_no = COALESCE(v_snap.prev_row->>'cisf_no', cisf_no),
+      cisf_no_norm = COALESCE(v_snap.prev_row->>'cisf_no_norm', cisf_no_norm),
+      rank = COALESCE(NULLIF(v_snap.prev_row->>'rank', ''), '-'),
+      personnel_name = COALESCE(v_snap.prev_row->>'personnel_name', personnel_name),
+      patient_relation = COALESCE(v_snap.prev_row->>'patient_relation', ''),
+      amount_claimed = COALESCE((v_snap.prev_row->>'amount_claimed')::NUMERIC(14,2), amount_claimed),
+      amount_passed = COALESCE((v_snap.prev_row->>'amount_passed')::NUMERIC(14,2), amount_passed),
+      account_hash = COALESCE(v_snap.prev_row->>'account_hash', account_hash),
+      claim_ref = COALESCE(v_snap.prev_row->>'claim_ref', ''),
+      claim_status_override = COALESCE(v_snap.prev_row->>'claim_status_override', ''),
+      remarks = COALESCE(v_snap.prev_row->>'remarks', ''),
+      hospital_name = COALESCE(v_snap.prev_row->>'hospital_name', ''),
+      source_row = COALESCE((v_snap.prev_row->>'source_row')::INTEGER, source_row),
+      batch_id = v_snap.prev_batch_id,
+      uploaded_by_user_id = COALESCE(NULLIF(v_snap.prev_row->>'uploaded_by_user_id', '')::UUID, uploaded_by_user_id),
+      owner_scope = COALESCE(NULLIF(v_snap.prev_row->>'owner_scope', ''), 'admin'),
+      updated_at = NOW()
+    WHERE claim_key = v_snap.claim_key
+      AND batch_id = p_batch_id;
+
+    IF FOUND THEN
+      v_restored_claims_count := v_restored_claims_count + 1;
+    END IF;
+  END LOOP;
+
+  DELETE FROM public.claim_batch_snapshots
+  WHERE batch_id = p_batch_id;
+
+  -- Delete all claims still owned by the deleted batch
+  DELETE FROM public.medical_claims
+  WHERE batch_id = p_batch_id;
+  GET DIAGNOSTICS v_deleted_claims_count = ROW_COUNT;
+
+  -- Remove any orphaned claims with empty batch_id or referencing deleted/non-existent upload batches
+  DELETE FROM public.medical_claims m
+  WHERE COALESCE(TRIM(m.batch_id), '') = ''
+     OR NOT EXISTS (
+       SELECT 1 FROM public.claim_import_history h WHERE h.id = m.batch_id
+     );
+  GET DIAGNOSTICS v_orphan_claims_cleaned = ROW_COUNT;
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'batch_id', p_batch_id,
+    'deleted_history_count', v_deleted_history_count,
+    'deleted_claims_count', v_deleted_claims_count,
+    'restored_claims_count', v_restored_claims_count,
+    'orphan_claims_cleaned', v_orphan_claims_cleaned,
+    'remaining_history_count', v_remaining_history_count,
+    'register_cleared', FALSE
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.delete_claim_import_batch(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.delete_claim_import_batch(TEXT) TO service_role;
+
+-- One-time idempotent cleanup of any pre-existing orphaned Excel-imported claim records
+-- whose batch_id is missing or no longer exists in public.claim_import_history
+DO $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('cisf_medical_claims_import_lock'));
+  DELETE FROM public.medical_claims m
+  WHERE COALESCE(TRIM(m.batch_id), '') = ''
+     OR NOT EXISTS (
+       SELECT 1 FROM public.claim_import_history h WHERE h.id = m.batch_id
+     );
+  DELETE FROM public.claim_batch_snapshots s
+  WHERE NOT EXISTS (
+    SELECT 1 FROM public.claim_import_history h WHERE h.id = s.batch_id
+  );
+END $$;
+
 -- Strict RLS: Personnel NEVER read or mutate medical_claims directly via anon/client SDK.
 -- All claim imports, deduplication, and status verification run through authorized backend routes using service_role.
 ALTER TABLE public.medical_claims ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.claim_import_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.claim_batch_snapshots ENABLE ROW LEVEL SECURITY;
 
 DO $$
 BEGIN
@@ -981,12 +1174,14 @@ END $$;
 
 REVOKE ALL ON public.medical_claims FROM anon;
 REVOKE ALL ON public.claim_import_history FROM anon;
+REVOKE ALL ON public.claim_batch_snapshots FROM PUBLIC, anon, authenticated;
 REVOKE INSERT, UPDATE, DELETE ON public.medical_claims FROM authenticated;
 REVOKE INSERT, UPDATE, DELETE ON public.claim_import_history FROM authenticated;
 GRANT SELECT ON public.medical_claims TO authenticated;
 GRANT SELECT ON public.claim_import_history TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.medical_claims TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_import_history TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_batch_snapshots TO service_role;
 
 -- Private Storage bucket for uploaded claim Excel archives (server-managed via service_role; admin read/manage only)
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
