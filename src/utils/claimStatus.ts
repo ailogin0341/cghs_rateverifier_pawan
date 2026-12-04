@@ -11,12 +11,18 @@ export interface BillPendingEvaluation {
   claimStatus: MedicalClaimStatus;
   pendingStatus: PendingBillStatus;
   pendingOrNotPassedAmount: number;
-  amountClassification: 'Pending' | 'Not-Passed' | 'None';
+  amountClassification: 'Pending' | 'Not-Passed' | 'Returned' | 'None';
   includeInPendingSection: boolean;
 }
 
 export function roundClaimCurrency(val: number): number {
   return Math.round((Number(val) || 0) * 100) / 100;
+}
+
+export function isReturnedClaimRemark(remarks?: string): boolean {
+  const text = String(remarks || '').trim();
+  if (!text) return false;
+  return /return(?:ed)?/i.test(text);
 }
 
 /**
@@ -77,6 +83,34 @@ export function evaluateIndividualBillStatusAndAmounts(
   };
 }
 
+export function evaluatePortalClaimStatusAndAmounts(
+  amountClaimed: number,
+  amountPassed: number,
+  explicitOverride?: string,
+  remarks?: string
+): BillPendingEvaluation {
+  const baseEval = evaluateIndividualBillStatusAndAmounts(
+    amountClaimed,
+    amountPassed,
+    explicitOverride,
+    remarks
+  );
+
+  const passed = roundClaimCurrency(Math.max(0, Number(amountPassed) || 0));
+  if (passed <= 0 && isReturnedClaimRemark(remarks)) {
+    const claimed = roundClaimCurrency(Math.max(0, Number(amountClaimed) || 0));
+    return {
+      claimStatus: 'Returned',
+      pendingStatus: 'Returned',
+      pendingOrNotPassedAmount: claimed,
+      amountClassification: claimed > 0 ? 'Returned' : 'None',
+      includeInPendingSection: false,
+    };
+  }
+
+  return baseEval;
+}
+
 export function computeClaimStatus(
   amountClaimed: number,
   amountPassed: number,
@@ -96,7 +130,12 @@ export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClai
   const amountClaimed = roundClaimCurrency(Math.max(0, Number(safeItem.amountClaimed) || 0));
   const amountPassed = roundClaimCurrency(Math.max(0, Number(safeItem.amountPassed) || 0));
   const amountPending = roundClaimCurrency(Math.max(0, amountClaimed - amountPassed));
-  const evalResult = evaluateIndividualBillStatusAndAmounts(amountClaimed, amountPassed);
+  const evalResult = evaluatePortalClaimStatusAndAmounts(
+    amountClaimed,
+    amountPassed,
+    undefined,
+    safeItem.remarks
+  );
 
   return {
     ...safeItem,
@@ -122,10 +161,17 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
   let notPassedOnlyAmount = 0;
 
   for (const c of claims) {
-    totalClaimed = roundClaimCurrency(totalClaimed + c.amountClaimed);
+    const isReturned =
+      c.claimStatus === 'Returned' ||
+      (c.amountPassed <= 0 && isReturnedClaimRemark(c.remarks));
+
+    if (!isReturned) {
+      totalClaimed = roundClaimCurrency(totalClaimed + c.amountClaimed);
+      totalPending = roundClaimCurrency(totalPending + c.amountPending);
+    }
     totalPassed = roundClaimCurrency(totalPassed + c.amountPassed);
-    totalPending = roundClaimCurrency(totalPending + c.amountPending);
-    if (c.includeInPendingSection) {
+
+    if (!isReturned && c.includeInPendingSection) {
       pendingSectionCount += 1;
       if (c.pendingStatus === 'Not-Passed') {
         notPassedOnlyCount += 1;

@@ -285,14 +285,16 @@ export type MedicalClaimStatus =
   | 'Partially Passed'
   | 'Passed'
   | 'Rejected'
-  | 'Under Process';
+  | 'Under Process'
+  | 'Returned';
 
 export type PendingBillStatus =
   | 'Pending'
   | 'Not-Passed'
   | 'Passed'
   | 'Rejected'
-  | 'Under Process';
+  | 'Under Process'
+  | 'Returned';
 
 export interface ClaimPersonnelInfo {
   cisfNo: string;
@@ -326,7 +328,7 @@ export interface MedicalClaimItem {
   claimStatus: MedicalClaimStatus;
   pendingStatus: PendingBillStatus;
   pendingOrNotPassedAmount: number;
-  amountClassification: 'Pending' | 'Not-Passed' | 'None';
+  amountClassification: 'Pending' | 'Not-Passed' | 'Returned' | 'None';
   includeInPendingSection: boolean;
   claimRef: string;
   remarks: string;
@@ -488,4 +490,36 @@ export interface PublicClaimAnalyticsResponse {
   source: string;
 }
 
+export type ClaimLockoutUnit = 'minutes' | 'hours';
 
+export interface PublicClaimSecuritySettings {
+  enabled: boolean;
+  maxAttempts: number;
+  lockoutDuration: number;
+  lockoutUnit: ClaimLockoutUnit;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface BlockedClaimVerificationEntry {
+  lockId: string;
+  kind: 'cisf' | 'ip';
+  cisfNo?: string;
+  ipLabel?: string;
+  failCount: number;
+  maxAttempts: number;
+  lastFailedAt: string;
+  lockedUntil: string;
+  remainingSeconds: number;
+}
+
+export interface ClaimUnlockAuditEntry {
+  id?: number | string;
+  username: string;
+  action: string;
+  activityType: string;
+  maskedCisfNo: string;
+  recordsCleared: number;
+  details: string;
+  createdAt: string;
+}

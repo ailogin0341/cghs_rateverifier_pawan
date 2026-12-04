@@ -42,6 +42,31 @@ function formatInr(amount: number): string {
   })}`;
 }
 
+function formatClientLockoutDuration(retryAfterSeconds: number): string {
+  const secs = Math.max(1, Math.ceil(Number(retryAfterSeconds) || 0));
+  if (secs < 60) {
+    return `${secs} second${secs === 1 ? '' : 's'}`;
+  }
+  const totalMinutes = Math.ceil(secs / 60);
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const remMinutes = totalMinutes % 60;
+    if (remMinutes === 0) {
+      return `${hours} hour${hours === 1 ? '' : 's'}`;
+    }
+    return `${hours} hour${hours === 1 ? '' : 's'} ${remMinutes} minute${
+      remMinutes === 1 ? '' : 's'
+    }`;
+  }
+  return `${totalMinutes} minute${totalMinutes === 1 ? '' : 's'}`;
+}
+
+function buildClientLockoutMsg(retryAfterSeconds: number): string {
+  return `Too many unsuccessful attempts. Your claim status verification has been temporarily blocked. Please try again after ${formatClientLockoutDuration(
+    retryAfterSeconds
+  )}.`;
+}
+
 function ClaimStatusIndicator({ status }: { status: MedicalClaimStatus }) {
   if (status === 'Passed') {
     return (
@@ -72,6 +97,14 @@ function ClaimStatusIndicator({ status }: { status: MedicalClaimStatus }) {
       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-red-50 text-red-800 border border-red-200 whitespace-nowrap">
         <XCircle className="w-3.5 h-3.5 text-red-700 shrink-0" />
         <span>Rejected</span>
+      </span>
+    );
+  }
+  if (status === 'Returned') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-red-50 text-red-800 border border-red-200 whitespace-nowrap">
+        <XCircle className="w-3.5 h-3.5 text-red-700 shrink-0" />
+        <span>Returned</span>
       </span>
     );
   }
@@ -113,6 +146,14 @@ function PendingStatusBadge({ status }: { status: PendingBillStatus }) {
       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-red-50 text-red-800 border border-red-200 whitespace-nowrap">
         <XCircle className="w-3.5 h-3.5 text-red-700 shrink-0" />
         <span>Rejected</span>
+      </span>
+    );
+  }
+  if (status === 'Returned') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-red-50 text-red-800 border border-red-200 whitespace-nowrap">
+        <XCircle className="w-3.5 h-3.5 text-red-700 shrink-0" />
+        <span>Returned</span>
       </span>
     );
   }
@@ -168,6 +209,15 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
   const [verifying, setVerifying] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [cisfValidationErr, setCisfValidationErr] = useState<string | null>(null);
+  const [accountValidationErr, setAccountValidationErr] = useState<string | null>(null);
+  const [lockedCisfNo, setLockedCisfNo] = useState('');
+  const [lockoutRemainingSec, setLockoutRemainingSec] = useState(0);
+  const [lockoutPrefix, setLockoutPrefix] = useState('');
+
+  const isCurrentCisfLocked = Boolean(
+    lockedCisfNo && lockedCisfNo === cisfNo && lockoutRemainingSec > 0
+  );
 
   // Verification session is kept strictly in React memory (never localStorage or URL)
   const [sessionToken, setSessionToken] = useState('');
@@ -192,8 +242,63 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
     setSelectedClaim(null);
     setShowPendingSection(false);
     setAccountNo('');
+    setCisfValidationErr(null);
+    setAccountValidationErr(null);
     if (reason) setErrorMsg(reason);
   };
+
+  useEffect(() => {
+    if (sessionToken || !/^\d{9}$/.test(cisfNo)) return;
+    let cancelled = false;
+    const syncLockoutStatus = async () => {
+      try {
+        const resp = await fetch(
+          `/api/claims/verify-status?cisfNo=${encodeURIComponent(cisfNo)}`,
+          { cache: 'no-store' }
+        );
+        const { data, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          locked?: boolean;
+          retryAfterSeconds?: number;
+          error?: string;
+        }>(resp);
+        if (cancelled || !resp.ok || !isJson || !data) return;
+        const retrySec = Math.max(0, Number(data.retryAfterSeconds) || 0);
+        if (data.locked && retrySec > 0) {
+          setLockedCisfNo(cisfNo);
+          setLockoutPrefix('');
+          setLockoutRemainingSec(retrySec);
+          setErrorMsg(data.error || buildClientLockoutMsg(retrySec));
+        } else {
+          setLockedCisfNo('');
+          setLockoutPrefix('');
+          setLockoutRemainingSec(0);
+        }
+      } catch {
+        // Ignore transient status precheck errors
+      }
+    };
+    void syncLockoutStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionToken, cisfNo]);
+
+  useEffect(() => {
+    if (sessionToken || lockoutRemainingSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setLockoutRemainingSec((prev) => {
+        if (prev <= 1) {
+          setLockedCisfNo('');
+          setLockoutPrefix('');
+          setErrorMsg(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sessionToken, lockoutRemainingSec]);
 
   useEffect(() => {
     if (!sessionToken || !expiresAt) {
@@ -214,22 +319,47 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
     return () => window.clearInterval(timer);
   }, [sessionToken, expiresAt]);
 
+  const handleCisfChange = (rawValue: string) => {
+    const digitsOnly = rawValue.replace(/\D/g, '').slice(0, 9);
+    if (digitsOnly !== cisfNo) {
+      if (lockedCisfNo && digitsOnly !== lockedCisfNo) {
+        setLockedCisfNo('');
+        setLockoutRemainingSec(0);
+        setLockoutPrefix('');
+      }
+      setErrorMsg(null);
+    }
+    setCisfNo(digitsOnly);
+    if (digitsOnly.length === 9) {
+      setCisfValidationErr(null);
+    }
+  };
+
+  const handleAccountChange = (rawValue: string) => {
+    const digitsOnly = rawValue.replace(/\D/g, '').slice(0, 11);
+    setAccountNo(digitsOnly);
+    if (digitsOnly.length === 11) {
+      setAccountValidationErr(null);
+    }
+  };
+
   const handleVerifySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMsg(null);
+    if (isCurrentCisfLocked) {
+      setErrorMsg(`${lockoutPrefix}${buildClientLockoutMsg(lockoutRemainingSec)}`);
+      return;
+    }
 
-    const cleanCisf = cisfNo
-      .replace(/[\u200B-\u200D\uFEFF]/g, '')
-      .trim()
-      .toUpperCase()
-      .replace(/\s+/g, '');
-    const cleanAccount = accountNo
-      .replace(/[\u200B-\u200D\uFEFF]/g, '')
-      .trim()
-      .toUpperCase()
-      .replace(/[\s-]+/g, '');
-    if (!/^[A-Z0-9]{3,30}$/.test(cleanCisf) || !/^[A-Z0-9]{4,30}$/.test(cleanAccount)) {
-      setErrorMsg('Please enter a valid CISF No. and Bank Account No.');
+    setErrorMsg(null);
+    const isCisfValid = /^\d{9}$/.test(cisfNo);
+    const isAccountValid = /^\d{11}$/.test(accountNo);
+
+    setCisfValidationErr(isCisfValid ? null : 'CISF Number must contain exactly 9 digits.');
+    setAccountValidationErr(
+      isAccountValid ? null : 'Account Number must contain exactly 11 digits.'
+    );
+
+    if (!isCisfValid || !isAccountValid) {
       return;
     }
 
@@ -239,14 +369,18 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          cisfNo: cleanCisf,
-          accountNo: cleanAccount,
+          cisfNo,
+          accountNo,
         }),
       });
 
       const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         ok?: boolean;
         error?: string;
+        locked?: boolean;
+        attemptsUsed?: number;
+        maxAttempts?: number;
+        retryAfterSeconds?: number;
         sessionToken?: string;
         expiresAt?: number;
         personnel?: ClaimPersonnelInfo;
@@ -256,14 +390,26 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
       const data = parsedData ?? {};
 
       if (!resp.ok || !isJson || !data.ok || !data.sessionToken) {
-        setErrorMsg(
-          extractSafeApiError(
-            resp,
-            data,
-            rawText,
-            'Record Not Found. Please Contact Your Unit Administrator.'
-          )
-        );
+        const retrySec = Math.max(0, Number(data.retryAfterSeconds) || 0);
+        if (resp.status === 429 && retrySec > 0) {
+          const prefix =
+            typeof data.attemptsUsed === 'number' && typeof data.maxAttempts === 'number'
+              ? `Invalid CISF Number or Account Number combination. (${data.attemptsUsed}/${data.maxAttempts} attempts used.) `
+              : '';
+          setLockedCisfNo(cisfNo);
+          setLockoutPrefix(prefix);
+          setLockoutRemainingSec(retrySec);
+          setErrorMsg(data.error || `${prefix}${buildClientLockoutMsg(retrySec)}`);
+        } else {
+          setErrorMsg(
+            extractSafeApiError(
+              resp,
+              data,
+              rawText,
+              'Invalid CISF Number or Account Number combination.'
+            )
+          );
+        }
         return;
       }
 
@@ -271,6 +417,12 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
       const normalizedClaims = (Array.isArray(data.claims) ? data.claims : []).map(
         normalizeClaimItemForClient
       );
+      setLockedCisfNo('');
+      setLockoutRemainingSec(0);
+      setLockoutPrefix('');
+      setErrorMsg(null);
+      setCisfValidationErr(null);
+      setAccountValidationErr(null);
       setAccountNo('');
       setShowAccount(false);
       setShowPendingSection(false);
@@ -478,13 +630,23 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   <input
                     id="claimCisfNo"
                     type="text"
-                    inputMode="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    maxLength={9}
                     value={cisfNo}
-                    onChange={(e) => setCisfNo(e.target.value)}
-                    placeholder="Enter CISF Number"
+                    onChange={(e) => handleCisfChange(e.target.value)}
+                    placeholder="Enter 9-digit CISF Number"
                     autoComplete="off"
-                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono"
+                    aria-invalid={Boolean(cisfValidationErr)}
+                    className={`w-full px-3.5 py-2.5 text-sm border rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono ${
+                      cisfValidationErr ? 'border-red-400' : 'border-slate-300'
+                    }`}
                   />
+                  {cisfValidationErr && (
+                    <p className="text-xs text-red-700 font-medium mt-1" role="alert">
+                      {cisfValidationErr}
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -498,12 +660,18 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     <input
                       id="claimAccountNo"
                       type={showAccount ? 'text' : 'password'}
-                      inputMode="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={11}
                       value={accountNo}
-                      onChange={(e) => setAccountNo(e.target.value)}
-                      placeholder="Enter Bank Account Number"
+                      onChange={(e) => handleAccountChange(e.target.value)}
+                      disabled={isCurrentCisfLocked}
+                      placeholder="Enter 11-digit Bank Account Number"
                       autoComplete="off"
-                      className="w-full pl-3.5 pr-11 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono"
+                      aria-invalid={Boolean(accountValidationErr)}
+                      className={`w-full pl-3.5 pr-11 py-2.5 text-sm border rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono disabled:bg-slate-100 disabled:text-slate-500 ${
+                        accountValidationErr ? 'border-red-400' : 'border-slate-300'
+                      }`}
                     />
                     <button
                       type="button"
@@ -514,28 +682,43 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                       {showAccount ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
+                  {accountValidationErr && (
+                    <p className="text-xs text-red-700 font-medium mt-1" role="alert">
+                      {accountValidationErr}
+                    </p>
+                  )}
                   <p className="text-xs text-slate-500 mt-1">
-                    Enter your CISF No. and registered Bank Account No. Verified on the server and never saved in browser storage.
+                    Enter your 9-digit CISF No. and 11-digit registered Bank Account No. Verified on the server and never saved in browser storage.
                   </p>
                 </div>
 
-                {errorMsg && (
+                {(isCurrentCisfLocked || errorMsg) && (
                   <div
                     role="alert"
                     className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-800 text-sm p-3 rounded-lg"
                   >
                     <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-                    <span>{errorMsg}</span>
+                    <span>
+                      {isCurrentCisfLocked
+                        ? `${lockoutPrefix}${buildClientLockoutMsg(lockoutRemainingSec)}`
+                        : errorMsg}
+                    </span>
                   </div>
                 )}
 
                 <button
                   type="submit"
-                  disabled={verifying}
-                  className="w-full bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                  disabled={verifying || isCurrentCisfLocked}
+                  className="w-full bg-blue-700 hover:bg-blue-800 disabled:opacity-60 disabled:cursor-not-allowed text-white py-2.5 px-4 rounded-lg text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
                 >
                   <Search className="w-4 h-4" />
-                  <span>{verifying ? 'Verifying Details...' : 'Check Claim Status'}</span>
+                  <span>
+                    {verifying
+                      ? 'Verifying Details...'
+                      : isCurrentCisfLocked
+                        ? 'Verification Temporarily Blocked'
+                        : 'Check Claim Status'}
+                  </span>
                 </button>
               </form>
             </div>
@@ -754,7 +937,9 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                                     className={`text-[11px] font-semibold ${
                                       bill.amountClassification === 'Not-Passed'
                                         ? 'text-orange-700'
-                                        : 'text-amber-700'
+                                        : bill.amountClassification === 'Returned'
+                                          ? 'text-red-700'
+                                          : 'text-amber-700'
                                     }`}
                                   >
                                     {bill.amountClassification === 'Not-Passed'
@@ -869,7 +1054,9 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                             className={`text-[10px] font-semibold mt-0.5 ${
                               selectedClaim.amountClassification === 'Not-Passed'
                                 ? 'text-orange-700'
-                                : 'text-amber-700'
+                                : selectedClaim.amountClassification === 'Returned'
+                                  ? 'text-red-700'
+                                  : 'text-amber-700'
                             }`}
                           >
                             {selectedClaim.amountClassification === 'Not-Passed'

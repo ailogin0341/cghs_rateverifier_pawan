@@ -177,8 +177,17 @@ CREATE TABLE IF NOT EXISTS public.system_config (
   max_attempts INTEGER NOT NULL DEFAULT 5,
   lockout_duration INTEGER NOT NULL DEFAULT 15,
   require_registration_approval BOOLEAN NOT NULL DEFAULT TRUE,
+  claim_lockout_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  claim_max_attempts INTEGER NOT NULL DEFAULT 3,
+  claim_lockout_duration INTEGER NOT NULL DEFAULT 30,
+  claim_lockout_unit TEXT NOT NULL DEFAULT 'minutes',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.system_config ADD COLUMN IF NOT EXISTS claim_lockout_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.system_config ADD COLUMN IF NOT EXISTS claim_max_attempts INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE public.system_config ADD COLUMN IF NOT EXISTS claim_lockout_duration INTEGER NOT NULL DEFAULT 30;
+ALTER TABLE public.system_config ADD COLUMN IF NOT EXISTS claim_lockout_unit TEXT NOT NULL DEFAULT 'minutes';
 
 INSERT INTO public.system_config (id)
 VALUES (1)
@@ -1263,6 +1272,219 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.medical_claims TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_import_history TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_batch_snapshots TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_exception_approvals TO service_role;
+
+-- Atomic server-side verification lockout check and attempt tracking on existing user_work table
+CREATE OR REPLACE FUNCTION public.claim_verify_check_lockout(
+  p_cisf_key TEXT,
+  p_ip_key TEXT,
+  p_max_attempts INTEGER,
+  p_lockout_seconds INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := NOW();
+  v_key TEXT;
+  v_row RECORD;
+  v_fail_count INTEGER;
+  v_locked_until TIMESTAMPTZ;
+  v_last_failed TIMESTAMPTZ;
+  v_effective_until TIMESTAMPTZ;
+  v_retry_sec INTEGER := 0;
+  v_max_retry_sec INTEGER := 0;
+  v_keys TEXT[];
+BEGIN
+  v_keys := ARRAY(
+    SELECT k FROM unnest(ARRAY[NULLIF(TRIM(COALESCE(p_cisf_key, '')), ''), NULLIF(TRIM(COALESCE(p_ip_key, '')), '')]) AS k
+    WHERE k IS NOT NULL
+    ORDER BY k
+  );
+
+  FOREACH v_key IN ARRAY v_keys
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtext('claim_verify_lockout:' || v_key));
+
+    SELECT id, content
+    INTO v_row
+    FROM public.user_work
+    WHERE id = v_key
+    LIMIT 1;
+
+    IF FOUND THEN
+      v_fail_count := COALESCE((v_row.content->>'failCount')::INTEGER, 0);
+      v_locked_until := NULLIF(TRIM(COALESCE(v_row.content->>'lockedUntil', '')), '')::TIMESTAMPTZ;
+      v_last_failed := NULLIF(TRIM(COALESCE(v_row.content->>'lastFailedAt', '')), '')::TIMESTAMPTZ;
+
+      IF v_locked_until IS NOT NULL THEN
+        IF v_last_failed IS NOT NULL THEN
+          v_effective_until := LEAST(v_locked_until, v_last_failed + make_interval(secs => GREATEST(1, p_lockout_seconds)));
+        ELSE
+          v_effective_until := v_locked_until;
+        END IF;
+
+        IF v_effective_until > v_now AND v_fail_count >= GREATEST(1, p_max_attempts) THEN
+          v_retry_sec := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_effective_until - v_now)))::INTEGER);
+          IF v_retry_sec > v_max_retry_sec THEN
+            v_max_retry_sec := v_retry_sec;
+          END IF;
+        ELSE
+          -- Lockout expired or admin raised max attempts: clear stale tracker
+          DELETE FROM public.user_work WHERE id = v_key;
+        END IF;
+      ELSIF v_last_failed IS NOT NULL AND (v_last_failed + make_interval(secs => GREATEST(1, p_lockout_seconds))) <= v_now THEN
+        DELETE FROM public.user_work WHERE id = v_key;
+      END IF;
+    END IF;
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'allowed', v_max_retry_sec = 0,
+    'retry_after_seconds', v_max_retry_sec
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.claim_verify_record_attempt(
+  p_cisf_key TEXT,
+  p_ip_key TEXT,
+  p_owner_user_id UUID,
+  p_success BOOLEAN,
+  p_max_attempts INTEGER,
+  p_lockout_seconds INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := NOW();
+  v_key TEXT;
+  v_keys TEXT[];
+  v_row RECORD;
+  v_prev_count INTEGER;
+  v_prev_locked TIMESTAMPTZ;
+  v_prev_failed TIMESTAMPTZ;
+  v_effective_until TIMESTAMPTZ;
+  v_next_count INTEGER;
+  v_next_locked TIMESTAMPTZ;
+  v_max_fail_count INTEGER := 0;
+  v_max_retry_sec INTEGER := 0;
+  v_already_locked BOOLEAN := FALSE;
+  v_safe_max INTEGER := GREATEST(1, COALESCE(p_max_attempts, 3));
+  v_safe_secs INTEGER := GREATEST(1, COALESCE(p_lockout_seconds, 1800));
+BEGIN
+  v_keys := ARRAY(
+    SELECT k FROM unnest(ARRAY[NULLIF(TRIM(COALESCE(p_cisf_key, '')), ''), NULLIF(TRIM(COALESCE(p_ip_key, '')), '')]) AS k
+    WHERE k IS NOT NULL
+    ORDER BY k
+  );
+
+  FOREACH v_key IN ARRAY v_keys
+  LOOP
+    PERFORM pg_advisory_xact_lock(hashtext('claim_verify_lockout:' || v_key));
+  END LOOP;
+
+  IF p_success THEN
+    DELETE FROM public.user_work WHERE id = ANY(v_keys);
+    RETURN jsonb_build_object(
+      'locked', FALSE,
+      'already_locked', FALSE,
+      'fail_count', 0,
+      'max_attempts', v_safe_max,
+      'retry_after_seconds', 0
+    );
+  END IF;
+
+  -- Check first if either key became locked concurrently
+  FOREACH v_key IN ARRAY v_keys
+  LOOP
+    SELECT content INTO v_row FROM public.user_work WHERE id = v_key LIMIT 1;
+    IF FOUND THEN
+      v_prev_count := COALESCE((v_row.content->>'failCount')::INTEGER, 0);
+      v_prev_locked := NULLIF(TRIM(COALESCE(v_row.content->>'lockedUntil', '')), '')::TIMESTAMPTZ;
+      v_prev_failed := NULLIF(TRIM(COALESCE(v_row.content->>'lastFailedAt', '')), '')::TIMESTAMPTZ;
+      IF v_prev_locked IS NOT NULL THEN
+        IF v_prev_failed IS NOT NULL THEN
+          v_effective_until := LEAST(v_prev_locked, v_prev_failed + make_interval(secs => v_safe_secs));
+        ELSE
+          v_effective_until := v_prev_locked;
+        END IF;
+        IF v_effective_until > v_now AND v_prev_count >= v_safe_max THEN
+          v_already_locked := TRUE;
+          v_max_fail_count := GREATEST(v_max_fail_count, v_prev_count);
+          v_max_retry_sec := GREATEST(v_max_retry_sec, GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_effective_until - v_now)))::INTEGER));
+        END IF;
+      END IF;
+    END IF;
+  END LOOP;
+
+  IF v_already_locked THEN
+    RETURN jsonb_build_object(
+      'locked', TRUE,
+      'already_locked', TRUE,
+      'fail_count', v_max_fail_count,
+      'max_attempts', v_safe_max,
+      'retry_after_seconds', v_max_retry_sec
+    );
+  END IF;
+
+  FOREACH v_key IN ARRAY v_keys
+  LOOP
+    SELECT content INTO v_row FROM public.user_work WHERE id = v_key LIMIT 1;
+    v_prev_count := 0;
+    IF FOUND THEN
+      v_prev_locked := NULLIF(TRIM(COALESCE(v_row.content->>'lockedUntil', '')), '')::TIMESTAMPTZ;
+      v_prev_failed := NULLIF(TRIM(COALESCE(v_row.content->>'lastFailedAt', '')), '')::TIMESTAMPTZ;
+      IF (v_prev_locked IS NULL OR v_prev_locked > v_now)
+         AND (v_prev_failed IS NULL OR (v_prev_failed + make_interval(secs => v_safe_secs)) > v_now) THEN
+        v_prev_count := COALESCE((v_row.content->>'failCount')::INTEGER, 0);
+      END IF;
+    END IF;
+
+    v_next_count := v_prev_count + 1;
+    IF v_next_count >= v_safe_max THEN
+      v_next_locked := v_now + make_interval(secs => v_safe_secs);
+      v_max_retry_sec := GREATEST(v_max_retry_sec, v_safe_secs);
+    ELSE
+      v_next_locked := NULL;
+    END IF;
+    v_max_fail_count := GREATEST(v_max_fail_count, v_next_count);
+
+    INSERT INTO public.user_work (id, user_id, title, content, updated_at)
+    VALUES (
+      v_key,
+      p_owner_user_id,
+      '__CLAIM_PORTAL_LOCKOUT__',
+      jsonb_build_object(
+        'failCount', v_next_count,
+        'lastFailedAt', v_now,
+        'lockedUntil', v_next_locked
+      ),
+      v_now
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      content = EXCLUDED.content,
+      updated_at = v_now;
+  END LOOP;
+
+  RETURN jsonb_build_object(
+    'locked', v_max_fail_count >= v_safe_max,
+    'already_locked', FALSE,
+    'fail_count', v_max_fail_count,
+    'max_attempts', v_safe_max,
+    'retry_after_seconds', v_max_retry_sec
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_verify_check_lockout(TEXT, TEXT, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_verify_check_lockout(TEXT, TEXT, INTEGER, INTEGER) TO service_role;
+REVOKE ALL ON FUNCTION public.claim_verify_record_attempt(TEXT, TEXT, UUID, BOOLEAN, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_verify_record_attempt(TEXT, TEXT, UUID, BOOLEAN, INTEGER, INTEGER) TO service_role;
 
 -- Private Storage bucket for uploaded claim Excel archives (server-managed via service_role; admin read/manage only)
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

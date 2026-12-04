@@ -2241,6 +2241,8 @@ export default function App() {
             <AdminSettingsPage
               config={persisted.config}
               cghsMaster={persisted.cghsMaster}
+              supabaseEnabled={supabaseEnabled}
+              sbFetch={sbFetch}
               onSaveConfig={handleSaveConfig}
               onExportAllData={handleExportAllData}
               onRestoreBackup={handleRestoreBackup}

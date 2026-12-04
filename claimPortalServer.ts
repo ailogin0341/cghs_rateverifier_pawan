@@ -6,14 +6,19 @@ import type { SupabaseAuthContext } from './supabaseServer.ts';
 import {
   computeClaimStatus,
   evaluateIndividualBillStatusAndAmounts,
+  evaluatePortalClaimStatusAndAmounts,
   type BillPendingEvaluation,
   type DerivedClaimStatus,
 } from './src/utils/claimStatus.ts';
 import type {
+  BlockedClaimVerificationEntry,
   ClaimAnalyticsBreakdownItem,
   ClaimAnalyticsStatusKey,
+  ClaimLockoutUnit,
+  ClaimUnlockAuditEntry,
   PendingBillStatus,
   PublicClaimAnalyticsResponse,
+  PublicClaimSecuritySettings,
 } from './src/types/cghs.ts';
 
 export type ClaimImportMode = 'replace' | 'update';
@@ -113,14 +118,22 @@ interface VerifiedClaimSessionPayload {
 const EPHEMERAL_CLAIM_SECRET = crypto.randomBytes(32).toString('hex');
 const CLAIM_SESSION_TTL_SECONDS = 15 * 60; // 15 minutes
 const VERIFY_WINDOW_MS = 15 * 60 * 1000;
-const VERIFY_MAX_PER_IP = 30;
-const VERIFY_MAX_FAILED_PER_KEY = 5;
+const VERIFY_MAX_PER_IP = 120;
 const ANALYTICS_WINDOW_MS = 60 * 1000;
 const ANALYTICS_MAX_PER_IP = 120;
 
 const verifyIpWindow = new Map<string, { count: number; resetAt: number }>();
-const verifyFailWindow = new Map<string, { count: number; resetAt: number }>();
 const analyticsIpWindow = new Map<string, { count: number; resetAt: number }>();
+
+const DEFAULT_PUBLIC_CLAIM_SECURITY_SETTINGS: PublicClaimSecuritySettings = {
+  enabled: true,
+  maxAttempts: 3,
+  lockoutDuration: 30,
+  lockoutUnit: 'minutes',
+};
+
+const WORK_SECURITY_SETTINGS_ID = '__claim_portal__::security_settings';
+const WORK_LOCKOUT_PREFIX = '__claim_portal__::lockout::';
 
 function cleanEnvValue(raw: unknown): string {
   let val = String(raw || '').trim();
@@ -308,12 +321,831 @@ function checkRateLimit(
   return { allowed: true, retryAfterSeconds: 0 };
 }
 
-function recordFailedAttempt(key: string): void {
-  checkRateLimit(verifyFailWindow, key, VERIFY_MAX_FAILED_PER_KEY, VERIFY_WINDOW_MS, true);
+function computeClaimLockoutMs(settings: PublicClaimSecuritySettings): number {
+  const safeDuration = Math.max(1, Number(settings.lockoutDuration) || 30);
+  return settings.lockoutUnit === 'hours' ? safeDuration * 3600 * 1000 : safeDuration * 60 * 1000;
 }
 
-function clearFailedAttempts(key: string): void {
-  verifyFailWindow.delete(key);
+export function formatRemainingLockoutDuration(retryAfterSeconds: number): string {
+  const secs = Math.max(1, Math.ceil(Number(retryAfterSeconds) || 0));
+  if (secs < 60) {
+    return `${secs} second${secs === 1 ? '' : 's'}`;
+  }
+  const totalMinutes = Math.ceil(secs / 60);
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const remMinutes = totalMinutes % 60;
+    if (remMinutes === 0) {
+      return `${hours} hour${hours === 1 ? '' : 's'}`;
+    }
+    return `${hours} hour${hours === 1 ? '' : 's'} ${remMinutes} minute${remMinutes === 1 ? '' : 's'}`;
+  }
+  return `${totalMinutes} minute${totalMinutes === 1 ? '' : 's'}`;
+}
+
+export function buildClaimLockoutMessage(retryAfterSeconds: number): string {
+  return `Too many unsuccessful attempts. Your claim status verification has been temporarily blocked. Please try again after ${formatRemainingLockoutDuration(retryAfterSeconds)}.`;
+}
+
+function normalizePublicClaimSecuritySettings(
+  raw: Record<string, unknown> | null | undefined
+): PublicClaimSecuritySettings {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_PUBLIC_CLAIM_SECURITY_SETTINGS };
+  }
+  const enabled =
+    typeof raw.enabled === 'boolean'
+      ? raw.enabled
+      : typeof raw.claim_lockout_enabled === 'boolean'
+        ? raw.claim_lockout_enabled
+        : DEFAULT_PUBLIC_CLAIM_SECURITY_SETTINGS.enabled;
+  const rawMax = Number(raw.maxAttempts ?? raw.claim_max_attempts);
+  const maxAttempts = Number.isFinite(rawMax)
+    ? Math.min(100, Math.max(1, Math.round(rawMax)))
+    : DEFAULT_PUBLIC_CLAIM_SECURITY_SETTINGS.maxAttempts;
+  const rawUnit = String(raw.lockoutUnit ?? raw.claim_lockout_unit ?? 'minutes')
+    .trim()
+    .toLowerCase();
+  const lockoutUnit: ClaimLockoutUnit = rawUnit === 'hours' ? 'hours' : 'minutes';
+  const maxDur = lockoutUnit === 'hours' ? 168 : 1440;
+  const rawDur = Number(raw.lockoutDuration ?? raw.claim_lockout_duration);
+  const lockoutDuration = Number.isFinite(rawDur)
+    ? Math.min(maxDur, Math.max(1, Math.round(rawDur)))
+    : DEFAULT_PUBLIC_CLAIM_SECURITY_SETTINGS.lockoutDuration;
+
+  return {
+    enabled,
+    maxAttempts,
+    lockoutDuration,
+    lockoutUnit,
+    ...(typeof raw.updatedAt === 'string'
+      ? { updatedAt: raw.updatedAt }
+      : typeof raw.updated_at === 'string'
+        ? { updatedAt: raw.updated_at }
+        : {}),
+    ...(typeof raw.updatedBy === 'string' ? { updatedBy: raw.updatedBy } : {}),
+  };
+}
+
+function hashClaimTrackerKey(
+  kind: 'cisf' | 'ip',
+  rawValue: string,
+  serviceRoleKey?: string
+): string {
+  const digest = crypto
+    .createHmac('sha256', getClaimHashSecret(serviceRoleKey))
+    .update(`claim-verify-lockout:v1:${kind}:${rawValue}`)
+    .digest('hex')
+    .slice(0, 40);
+  return `${WORK_LOCKOUT_PREFIX}${kind}::${digest}`;
+}
+
+function maskCisfForAudit(cisfNo: string): string {
+  const clean = String(cisfNo || '').trim();
+  if (/^\d+\*+\d+$/.test(clean) || /^X+\d+$/i.test(clean)) {
+    return clean;
+  }
+  if (clean.length >= 6) {
+    return `${clean.slice(0, 3)}***${clean.slice(-3)}`;
+  }
+  return '***';
+}
+
+function sanitizeCisfMentionsInDetails(rawDetails: string): string {
+  return String(rawDetails || '').replace(/CISF[:\s]+(\d{6,12})/gi, (_m, digits: string) => {
+    return `CISF ${maskCisfForAudit(digits)}`;
+  });
+}
+
+function formatClaimUnlockAuditEntry(row: Record<string, unknown>): ClaimUnlockAuditEntry {
+  const action = String(row.action || '');
+  const rawDetails = String(row.details || '');
+  const details = sanitizeCisfMentionsInDetails(rawDetails);
+  const cisfMatch = rawDetails.match(/CISF[:\s]+([0-9X*]{5,})/i);
+  const maskedCisfNo = cisfMatch
+    ? maskCisfForAudit(cisfMatch[1])
+    : /session/i.test(rawDetails)
+      ? 'Session IP'
+      : '—';
+  const countMatch = rawDetails.match(/\((\d+)\s+records?\s+cleared\)/i);
+  const recordsCleared = countMatch ? Math.max(0, Number(countMatch[1]) || 0) : 0;
+  const activityType =
+    action === 'CLAIM_VERIFICATION_ADMIN_UNLOCK'
+      ? 'Admin Unlock'
+      : action === 'CLAIM_VERIFICATION_USER_UNLOCK'
+        ? 'Authorized User Unlock'
+        : 'Verification Unlock';
+
+  return {
+    id: row.id as number | string | undefined,
+    username: String(row.username || ''),
+    action,
+    activityType,
+    maskedCisfNo,
+    recordsCleared,
+    details,
+    createdAt: String(row.created_at || ''),
+  };
+}
+
+const trackerKeyQueues = new Map<string, Promise<unknown>>();
+async function withTrackerKeysLock<T>(keys: string[], task: () => Promise<T>): Promise<T> {
+  const orderedKeys = Array.from(new Set(keys.filter(Boolean))).sort();
+  if (orderedKeys.length === 0) return task();
+
+  const acquireChain = (idx: number): Promise<T> => {
+    if (idx >= orderedKeys.length) {
+      return task();
+    }
+    const key = orderedKeys[idx];
+    const prev = trackerKeyQueues.get(key) || Promise.resolve();
+    const next = prev.then(() => acquireChain(idx + 1), () => acquireChain(idx + 1));
+    const settled = next.then(
+      () => undefined,
+      () => undefined
+    );
+    trackerKeyQueues.set(key, settled);
+    settled.finally(() => {
+      if (trackerKeyQueues.get(key) === settled) {
+        trackerKeyQueues.delete(key);
+      }
+    });
+    return next;
+  };
+
+  return acquireChain(0);
+}
+
+
+function isMissingSecurityColumnError(
+  err: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('claim_lockout_') ||
+    msg.includes('claim_max_attempts')
+  );
+}
+
+async function resolveSystemOwnerUserId(admin: SupabaseClient): Promise<string | null> {
+  try {
+    const { data: adminRole } = await admin
+      .from('admin_roles')
+      .select('user_id')
+      .limit(1)
+      .maybeSingle();
+    if (adminRole?.user_id) return String(adminRole.user_id);
+  } catch {
+    // ignore
+  }
+  try {
+    const { data: adminProf } = await admin
+      .from('profiles')
+      .select('id')
+      .eq('role', 'admin')
+      .limit(1)
+      .maybeSingle();
+    if (adminProf?.id) return String(adminProf.id);
+  } catch {
+    // ignore
+  }
+  try {
+    const { data: anyProf } = await admin.from('profiles').select('id').limit(1).maybeSingle();
+    if (anyProf?.id) return String(anyProf.id);
+  } catch {
+    // ignore
+  }
+  try {
+    const { data: authList } = await admin.auth.admin.listUsers({ page: 1, perPage: 1 });
+    if (authList?.users?.[0]?.id) return String(authList.users[0].id);
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function loadPublicClaimSecuritySettings(
+  admin: SupabaseClient
+): Promise<PublicClaimSecuritySettings> {
+  let resolved: PublicClaimSecuritySettings | null = null;
+
+  try {
+    const { data, error } = await admin
+      .from('system_config')
+      .select(
+        'claim_lockout_enabled, claim_max_attempts, claim_lockout_duration, claim_lockout_unit, updated_at'
+      )
+      .eq('id', 1)
+      .maybeSingle();
+
+    if (!error && data) {
+      resolved = normalizePublicClaimSecuritySettings(data as Record<string, unknown>);
+    } else if (error && !isMissingSecurityColumnError(error)) {
+      console.warn('Public claim security settings system_config read error:', error.message);
+    }
+  } catch {
+    // fall through to user_work fallback
+  }
+
+  if (!resolved) {
+    try {
+      const { data: workRow } = await admin
+        .from('user_work')
+        .select('content, updated_at')
+        .eq('id', WORK_SECURITY_SETTINGS_ID)
+        .maybeSingle();
+      if (workRow?.content && typeof workRow.content === 'object') {
+        resolved = normalizePublicClaimSecuritySettings({
+          ...(workRow.content as Record<string, unknown>),
+          updated_at: workRow.updated_at,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return resolved || { ...DEFAULT_PUBLIC_CLAIM_SECURITY_SETTINGS };
+}
+
+async function savePublicClaimSecuritySettings(
+  admin: SupabaseClient,
+  uid: string,
+  username: string,
+  settings: PublicClaimSecuritySettings
+): Promise<PublicClaimSecuritySettings> {
+  const normalized = normalizePublicClaimSecuritySettings({
+    enabled: settings.enabled,
+    maxAttempts: settings.maxAttempts,
+    lockoutDuration: settings.lockoutDuration,
+    lockoutUnit: settings.lockoutUnit,
+    updatedAt: new Date().toISOString(),
+    updatedBy: username,
+  });
+
+  let savedToSystemConfig = false;
+  try {
+    const { error } = await admin
+      .from('system_config')
+      .upsert(
+        {
+          id: 1,
+          claim_lockout_enabled: normalized.enabled,
+          claim_max_attempts: normalized.maxAttempts,
+          claim_lockout_duration: normalized.lockoutDuration,
+          claim_lockout_unit: normalized.lockoutUnit,
+          updated_at: normalized.updatedAt,
+        },
+        { onConflict: 'id' }
+      );
+    if (!error) {
+      savedToSystemConfig = true;
+    } else if (!isMissingSecurityColumnError(error)) {
+      throw error;
+    }
+  } catch (err) {
+    if (!isMissingSecurityColumnError(err as { code?: string; message?: string })) {
+      throw err;
+    }
+  }
+
+  if (!savedToSystemConfig) {
+    const ownerUid = uid || (await resolveSystemOwnerUserId(admin));
+    if (!ownerUid) {
+      throw new Error('Unable to resolve database owner user for security settings.');
+    }
+    const { error: workErr } = await admin.from('user_work').upsert(
+      {
+        id: WORK_SECURITY_SETTINGS_ID,
+        user_id: ownerUid,
+        title: '__CLAIM_PORTAL_SECURITY_SETTINGS__',
+        content: normalized,
+        updated_at: normalized.updatedAt,
+      },
+      { onConflict: 'id' }
+    );
+    if (workErr) throw workErr;
+  }
+
+  try {
+    await admin.from('audit_logs').insert({
+      user_id: uid || null,
+      username,
+      action: 'CLAIM_SECURITY_SETTINGS_UPDATE',
+      details: `Updated Public Claim Status Security Settings (Protection: ${
+        normalized.enabled ? 'Enabled' : 'Disabled'
+      }, Max Attempts: ${normalized.maxAttempts}, Lockout: ${normalized.lockoutDuration} ${
+        normalized.lockoutUnit
+      })`,
+      device: 'Web Browser',
+    });
+  } catch {
+    // Non-fatal audit log write failure
+  }
+
+  return normalized;
+}
+
+interface LockoutPrecheckResult {
+  allowed: boolean;
+  retryAfterSeconds: number;
+}
+
+interface RecordAttemptOutcome {
+  locked: boolean;
+  alreadyLocked: boolean;
+  failCount: number;
+  maxAttempts: number;
+  retryAfterSeconds: number;
+}
+
+async function checkAndEnforceClaimLockout(
+  admin: SupabaseClient,
+  cisfKey: string | null,
+  ipKey: string | null,
+  settings: PublicClaimSecuritySettings
+): Promise<LockoutPrecheckResult> {
+  if (!settings.enabled) {
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  const keys = [cisfKey, ipKey].filter((k): k is string => Boolean(k));
+  if (keys.length === 0) {
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  const lockoutMs = computeClaimLockoutMs(settings);
+  const lockoutSeconds = Math.max(1, Math.ceil(lockoutMs / 1000));
+
+  try {
+    const { data: rpcData, error: rpcErr } = await admin.rpc('claim_verify_check_lockout', {
+      p_cisf_key: cisfKey || '',
+      p_ip_key: ipKey || '',
+      p_max_attempts: settings.maxAttempts,
+      p_lockout_seconds: lockoutSeconds,
+    });
+    if (!rpcErr && rpcData && typeof rpcData === 'object') {
+      const r = rpcData as { allowed?: boolean; retry_after_seconds?: number };
+      return {
+        allowed: Boolean(r.allowed),
+        retryAfterSeconds: Math.max(0, Number(r.retry_after_seconds) || 0),
+      };
+    }
+    if (rpcErr && !isRpcMissingError(rpcErr)) {
+      throw rpcErr;
+    }
+  } catch (err) {
+    if (!isRpcMissingError(err as { code?: string; message?: string })) {
+      throw err;
+    }
+  }
+
+  const { data: rows, error } = await admin
+    .from('user_work')
+    .select('id, content')
+    .in('id', keys);
+  if (error) throw error;
+
+  const now = Date.now();
+  let maxRetryAfterSec = 0;
+  const expiredKeys: string[] = [];
+
+  for (const row of (rows || []) as Array<{ id: string; content?: Record<string, unknown> }>) {
+    const c = row.content || {};
+    const failCount = Math.max(0, Number(c.failCount) || 0);
+    const lockedUntilMs = c.lockedUntil ? Date.parse(String(c.lockedUntil)) : 0;
+    const lastFailedMs = c.lastFailedAt ? Date.parse(String(c.lastFailedAt)) : 0;
+
+    if (lockedUntilMs > 0) {
+      const effectiveUntilMs =
+        lastFailedMs > 0 ? Math.min(lockedUntilMs, lastFailedMs + lockoutMs) : lockedUntilMs;
+      if (effectiveUntilMs > now && failCount >= settings.maxAttempts) {
+        const retrySec = Math.max(1, Math.ceil((effectiveUntilMs - now) / 1000));
+        if (retrySec > maxRetryAfterSec) maxRetryAfterSec = retrySec;
+      } else {
+        expiredKeys.push(row.id);
+      }
+    } else if (lastFailedMs > 0 && lastFailedMs + lockoutMs <= now) {
+      expiredKeys.push(row.id);
+    }
+  }
+
+  if (expiredKeys.length > 0) {
+    await admin.from('user_work').delete().in('id', expiredKeys);
+  }
+
+  return {
+    allowed: maxRetryAfterSec === 0,
+    retryAfterSeconds: maxRetryAfterSec,
+  };
+}
+
+function evaluateLockoutContentState(
+  content: Record<string, unknown> | null | undefined,
+  settings: PublicClaimSecuritySettings,
+  now = Date.now()
+): {
+  active: boolean;
+  expired: boolean;
+  failCount: number;
+  lockedUntilIso: string;
+  lastFailedIso: string;
+  remainingSeconds: number;
+} {
+  const c = content || {};
+  const failCount = Math.max(0, Number(c.failCount) || 0);
+  const lockoutMs = computeClaimLockoutMs(settings);
+  const lockedUntilMs = c.lockedUntil ? Date.parse(String(c.lockedUntil)) : 0;
+  const lastFailedMs = c.lastFailedAt ? Date.parse(String(c.lastFailedAt)) : 0;
+
+  if (lockedUntilMs > 0) {
+    const effectiveUntilMs =
+      lastFailedMs > 0 ? Math.min(lockedUntilMs, lastFailedMs + lockoutMs) : lockedUntilMs;
+    if (effectiveUntilMs > now && failCount >= settings.maxAttempts) {
+      return {
+        active: true,
+        expired: false,
+        failCount,
+        lockedUntilIso: new Date(effectiveUntilMs).toISOString(),
+        lastFailedIso: lastFailedMs > 0 ? new Date(lastFailedMs).toISOString() : '',
+        remainingSeconds: Math.max(1, Math.ceil((effectiveUntilMs - now) / 1000)),
+      };
+    }
+    return {
+      active: false,
+      expired: true,
+      failCount,
+      lockedUntilIso: '',
+      lastFailedIso: '',
+      remainingSeconds: 0,
+    };
+  }
+
+  if (lastFailedMs > 0 && lastFailedMs + lockoutMs <= now) {
+    return {
+      active: false,
+      expired: true,
+      failCount,
+      lockedUntilIso: '',
+      lastFailedIso: '',
+      remainingSeconds: 0,
+    };
+  }
+
+  return {
+    active: false,
+    expired: false,
+    failCount,
+    lockedUntilIso: '',
+    lastFailedIso: lastFailedMs > 0 ? new Date(lastFailedMs).toISOString() : '',
+    remainingSeconds: 0,
+  };
+}
+
+function mergeLinkedKeysList(existing: unknown, newKey: string | null): string[] {
+  const list = Array.isArray(existing)
+    ? existing.map((k) => String(k || '')).filter(Boolean)
+    : [];
+  if (newKey && !list.includes(newKey)) {
+    list.push(newKey);
+  }
+  return list.slice(-10);
+}
+
+async function enrichLockoutRowMetadata(
+  admin: SupabaseClient,
+  cisfKey: string | null,
+  ipKey: string | null,
+  meta?: { cisfNo?: string; ipLabel?: string }
+): Promise<void> {
+  if (!meta) return;
+  const targets: Array<{
+    key: string;
+    kind: 'cisf' | 'ip';
+    peerKey: string | null;
+    labelField: 'cisfNo' | 'ipLabel';
+    labelValue: string;
+  }> = [];
+
+  if (cisfKey && meta.cisfNo) {
+    targets.push({
+      key: cisfKey,
+      kind: 'cisf',
+      peerKey: ipKey,
+      labelField: 'cisfNo',
+      labelValue: meta.cisfNo,
+    });
+  }
+  if (ipKey && meta.ipLabel) {
+    targets.push({
+      key: ipKey,
+      kind: 'ip',
+      peerKey: cisfKey,
+      labelField: 'ipLabel',
+      labelValue: meta.ipLabel,
+    });
+  }
+
+  for (const t of targets) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const { data: row, error } = await admin
+          .from('user_work')
+          .select('id, content, updated_at')
+          .eq('id', t.key)
+          .maybeSingle();
+        if (error || !row) break;
+        const c = (row.content || {}) as Record<string, unknown>;
+        const linkedKeys = mergeLinkedKeysList(c.linkedKeys, t.peerKey);
+        const alreadySynced =
+          c.kind === t.kind &&
+          c[t.labelField] === t.labelValue &&
+          (!t.peerKey || (Array.isArray(c.linkedKeys) && c.linkedKeys.includes(t.peerKey)));
+        if (alreadySynced) break;
+
+        const nextContent = {
+          ...c,
+          kind: t.kind,
+          [t.labelField]: t.labelValue,
+          linkedKeys,
+        };
+        const { data: updated } = await admin
+          .from('user_work')
+          .update({
+            content: nextContent,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', t.key)
+          .eq('updated_at', row.updated_at)
+          .select('id');
+        if (updated && updated.length > 0) break;
+      } catch {
+        break;
+      }
+    }
+  }
+}
+
+async function recordClaimVerifyOutcome(
+  admin: SupabaseClient,
+  cisfKey: string | null,
+  ipKey: string | null,
+  success: boolean,
+  settings: PublicClaimSecuritySettings,
+  meta?: { cisfNo?: string; ipLabel?: string }
+): Promise<RecordAttemptOutcome> {
+  const keys = [cisfKey, ipKey].filter((k): k is string => Boolean(k));
+  const lockoutMs = computeClaimLockoutMs(settings);
+  const lockoutSeconds = Math.max(1, Math.ceil(lockoutMs / 1000));
+
+  if (!settings.enabled && !success) {
+    return {
+      locked: false,
+      alreadyLocked: false,
+      failCount: 0,
+      maxAttempts: settings.maxAttempts,
+      retryAfterSeconds: 0,
+    };
+  }
+
+  if (keys.length === 0) {
+    return {
+      locked: false,
+      alreadyLocked: false,
+      failCount: 0,
+      maxAttempts: settings.maxAttempts,
+      retryAfterSeconds: 0,
+    };
+  }
+
+  const ownerUid = success ? null : await resolveSystemOwnerUserId(admin);
+
+  if (success || ownerUid) {
+    try {
+      const { data: rpcData, error: rpcErr } = await admin.rpc('claim_verify_record_attempt', {
+        p_cisf_key: cisfKey || '',
+        p_ip_key: ipKey || '',
+        p_owner_user_id: ownerUid,
+        p_success: success,
+        p_max_attempts: settings.maxAttempts,
+        p_lockout_seconds: lockoutSeconds,
+      });
+      if (!rpcErr && rpcData && typeof rpcData === 'object') {
+        const r = rpcData as {
+          locked?: boolean;
+          already_locked?: boolean;
+          fail_count?: number;
+          max_attempts?: number;
+          retry_after_seconds?: number;
+        };
+        if (!success && !r.already_locked) {
+          await enrichLockoutRowMetadata(admin, cisfKey, ipKey, meta);
+        }
+        return {
+          locked: Boolean(r.locked),
+          alreadyLocked: Boolean(r.already_locked),
+          failCount: Math.max(0, Number(r.fail_count) || 0),
+          maxAttempts: Math.max(1, Number(r.max_attempts) || settings.maxAttempts),
+          retryAfterSeconds: Math.max(0, Number(r.retry_after_seconds) || 0),
+        };
+      }
+      if (rpcErr && !isRpcMissingError(rpcErr)) {
+        throw rpcErr;
+      }
+    } catch (err) {
+      if (!isRpcMissingError(err as { code?: string; message?: string })) {
+        throw err;
+      }
+    }
+  }
+
+  if (success) {
+    await admin.from('user_work').delete().in('id', keys);
+    return {
+      locked: false,
+      alreadyLocked: false,
+      failCount: 0,
+      maxAttempts: settings.maxAttempts,
+      retryAfterSeconds: 0,
+    };
+  }
+
+  if (!ownerUid) {
+    throw new Error('Unable to persist verification attempt counter.');
+  }
+
+  let maxFailCount = 0;
+  let maxRetrySec = 0;
+  let alreadyLocked = false;
+
+  for (const key of keys) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const now = Date.now();
+      const { data: existingRow, error: readErr } = await admin
+        .from('user_work')
+        .select('id, content, updated_at')
+        .eq('id', key)
+        .maybeSingle();
+      if (readErr) throw readErr;
+
+      let prevCount = 0;
+      let existingLinked: unknown = [];
+      if (existingRow) {
+        const c = (existingRow.content || {}) as Record<string, unknown>;
+        existingLinked = c.linkedKeys;
+        const existingCount = Math.max(0, Number(c.failCount) || 0);
+        const lockedUntilMs = c.lockedUntil ? Date.parse(String(c.lockedUntil)) : 0;
+        const lastFailedMs = c.lastFailedAt ? Date.parse(String(c.lastFailedAt)) : 0;
+        const effectiveUntilMs =
+          lockedUntilMs > 0
+            ? lastFailedMs > 0
+              ? Math.min(lockedUntilMs, lastFailedMs + lockoutMs)
+              : lockedUntilMs
+            : 0;
+
+        if (effectiveUntilMs > now && existingCount >= settings.maxAttempts) {
+          alreadyLocked = true;
+          maxFailCount = Math.max(maxFailCount, existingCount);
+          maxRetrySec = Math.max(maxRetrySec, Math.max(1, Math.ceil((effectiveUntilMs - now) / 1000)));
+          break;
+        }
+
+        const windowStillActive =
+          (lockedUntilMs === 0 || effectiveUntilMs > now) &&
+          (lastFailedMs === 0 || lastFailedMs + lockoutMs > now);
+        if (windowStillActive) {
+          prevCount = existingCount;
+        }
+      }
+
+      const nextCount = prevCount + 1;
+      const lockedUntilIso =
+        nextCount >= settings.maxAttempts ? new Date(now + lockoutMs).toISOString() : null;
+      const nowIso = new Date(now).toISOString();
+      const isCisfKey = Boolean(cisfKey && key === cisfKey);
+      const peerKey = isCisfKey ? ipKey : cisfKey;
+      const nextContent: Record<string, unknown> = {
+        kind: isCisfKey ? 'cisf' : 'ip',
+        ...(isCisfKey && meta?.cisfNo ? { cisfNo: meta.cisfNo } : {}),
+        ...(!isCisfKey && meta?.ipLabel ? { ipLabel: meta.ipLabel } : {}),
+        linkedKeys: mergeLinkedKeysList(existingLinked, peerKey),
+        failCount: nextCount,
+        lastFailedAt: nowIso,
+        lockedUntil: lockedUntilIso,
+      };
+
+      if (existingRow) {
+        const { data: updatedRows, error: updErr } = await admin
+          .from('user_work')
+          .update({
+            content: nextContent,
+            updated_at: nowIso,
+          })
+          .eq('id', key)
+          .eq('updated_at', existingRow.updated_at)
+          .select('id');
+        if (updErr) throw updErr;
+        if (!updatedRows || updatedRows.length === 0) {
+          continue; // Concurrent modification; retry CAS
+        }
+      } else {
+        const { error: insErr } = await admin.from('user_work').insert({
+          id: key,
+          user_id: ownerUid,
+          title: '__CLAIM_PORTAL_LOCKOUT__',
+          content: nextContent,
+          updated_at: nowIso,
+        });
+        if (insErr) {
+          if (insErr.code === '23505') continue; // Concurrent insert; retry CAS
+          throw insErr;
+        }
+      }
+
+      maxFailCount = Math.max(maxFailCount, nextCount);
+      if (lockedUntilIso) {
+        maxRetrySec = Math.max(maxRetrySec, lockoutSeconds);
+      }
+      break;
+    }
+  }
+
+  return {
+    locked: alreadyLocked || maxFailCount >= settings.maxAttempts,
+    alreadyLocked,
+    failCount: maxFailCount,
+    maxAttempts: settings.maxAttempts,
+    retryAfterSeconds: maxRetrySec,
+  };
+}
+
+async function unlinkAndClearPeerLockKeys(
+  admin: SupabaseClient,
+  primaryKey: string,
+  candidatePeerKeys: string[]
+): Promise<number> {
+  let unlockedCount = 0;
+  const toDelete = new Set<string>([primaryKey]);
+
+  const { data: existingPrimary } = await admin
+    .from('user_work')
+    .select('id, content')
+    .eq('id', primaryKey)
+    .maybeSingle();
+
+  const peerKeysSet = new Set<string>(candidatePeerKeys.filter(Boolean));
+  if (existingPrimary) {
+    unlockedCount += 1;
+    const c = (existingPrimary.content || {}) as Record<string, unknown>;
+    if (Array.isArray(c.linkedKeys)) {
+      for (const k of c.linkedKeys) {
+        if (typeof k === 'string' && k) peerKeysSet.add(k);
+      }
+    }
+  }
+
+  const peerKeys = Array.from(peerKeysSet);
+  if (peerKeys.length > 0) {
+    const { data: peerRows } = await admin
+      .from('user_work')
+      .select('id, content, updated_at')
+      .in('id', peerKeys);
+
+    for (const peerRow of (peerRows || []) as Array<{
+      id: string;
+      content?: Record<string, unknown>;
+      updated_at?: string;
+    }>) {
+      const pc = peerRow.content || {};
+      const existingLinked = Array.isArray(pc.linkedKeys)
+        ? pc.linkedKeys.map((k) => String(k || '')).filter(Boolean)
+        : [];
+      const remaining = existingLinked.filter((k) => k !== primaryKey);
+
+      if (remaining.length === 0) {
+        toDelete.add(peerRow.id);
+        unlockedCount += 1;
+      } else if (remaining.length < existingLinked.length) {
+        await admin
+          .from('user_work')
+          .update({
+            content: { ...pc, linkedKeys: remaining },
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', peerRow.id);
+      }
+    }
+  }
+
+  const deleteList = Array.from(toDelete).filter(Boolean);
+  if (deleteList.length > 0) {
+    await admin.from('user_work').delete().in('id', deleteList);
+  }
+  return unlockedCount;
 }
 
 function signClaimSessionToken(
@@ -1089,7 +1921,7 @@ export function formatClaimForClient(row: Record<string, unknown>, srNo: number)
   const pending = roundCurrency(Math.max(0, claimed - passed));
   const explicitOverride = String(row.claim_status_override || '').trim();
   const remarks = String(row.remarks || '').trim();
-  const evalResult = evaluateIndividualBillStatusAndAmounts(
+  const evalResult = evaluatePortalClaimStatusAndAmounts(
     claimed,
     passed,
     explicitOverride,
@@ -1135,10 +1967,13 @@ export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
   let notPassedOnlyAmount = 0;
 
   for (const c of claims) {
-    totalClaimed = roundCurrency(totalClaimed + c.amountClaimed);
+    const isReturned = c.claimStatus === 'Returned';
+    if (!isReturned) {
+      totalClaimed = roundCurrency(totalClaimed + c.amountClaimed);
+      totalPending = roundCurrency(totalPending + c.amountPending);
+    }
     totalPassed = roundCurrency(totalPassed + c.amountPassed);
-    totalPending = roundCurrency(totalPending + c.amountPending);
-    if (c.includeInPendingSection) {
+    if (!isReturned && c.includeInPendingSection) {
       pendingSectionCount += 1;
       if (c.pendingStatus === 'Not-Passed') {
         notPassedOnlyCount += 1;
@@ -1183,8 +2018,9 @@ function isRpcMissingError(err: { code?: string; message?: string } | null | und
     code === 'PGRST202' ||
     code === '42883' ||
     msg.includes('Could not find the function') ||
-    lower.includes('function public.import_medical_claims_batch') && lower.includes('does not exist') ||
-    lower.includes('function public.delete_claim_import_batch') && lower.includes('does not exist')
+    (lower.includes('function public.import_medical_claims_batch') && lower.includes('does not exist')) ||
+    (lower.includes('function public.delete_claim_import_batch') && lower.includes('does not exist')) ||
+    (lower.includes('function public.claim_verify_') && lower.includes('does not exist'))
   );
 }
 
@@ -4617,47 +5453,439 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     throw primaryRes.error;
   }
 
+  // ---------- ADMIN PUBLIC CLAIM SECURITY SETTINGS ----------
+  app.get(
+    '/api/admin/claims/security-settings',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (_req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({ error: 'Security settings service is unavailable.' });
+        return;
+      }
+      try {
+        const settings = await loadPublicClaimSecuritySettings(admin);
+        res.json({ ok: true, settings });
+      } catch (err) {
+        console.error('Load claim security settings error:', err);
+        res.status(500).json({ error: 'Failed to load public claim security settings.' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/admin/claims/security-settings',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({ error: 'Security settings service is unavailable.' });
+        return;
+      }
+
+      const body = req.body as Partial<PublicClaimSecuritySettings> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Invalid security settings payload.' });
+        return;
+      }
+
+      const enabled = Boolean(body.enabled);
+      const rawMax = Number(body.maxAttempts);
+      const rawDuration = Number(body.lockoutDuration);
+      const lockoutUnit: ClaimLockoutUnit =
+        String(body.lockoutUnit || '').toLowerCase() === 'hours' ? 'hours' : 'minutes';
+
+      if (!Number.isInteger(rawMax) || rawMax < 1 || rawMax > 100) {
+        res.status(400).json({
+          error: 'Maximum Failed Attempts must be a whole number between 1 and 100.',
+        });
+        return;
+      }
+      const maxDurationAllowed = lockoutUnit === 'hours' ? 168 : 1440;
+      if (!Number.isInteger(rawDuration) || rawDuration < 1 || rawDuration > maxDurationAllowed) {
+        res.status(400).json({
+          error:
+            lockoutUnit === 'hours'
+              ? 'Lockout Duration must be a whole number between 1 and 168 hours.'
+              : 'Lockout Duration must be a whole number between 1 and 1440 minutes.',
+        });
+        return;
+      }
+
+      try {
+        const saved = await savePublicClaimSecuritySettings(
+          admin,
+          req.sbAuth!.uid,
+          req.sbAuth!.profile.username,
+          {
+            enabled,
+            maxAttempts: rawMax,
+            lockoutDuration: rawDuration,
+            lockoutUnit,
+          }
+        );
+        res.json({ ok: true, settings: saved });
+      } catch (err) {
+        console.error('Save claim security settings error:', err);
+        res.status(500).json({ error: 'Failed to save public claim security settings.' });
+      }
+    }
+  );
+
+  async function findMatchedClaimRowsForCredentials(
+    admin: SupabaseClient,
+    normCisf: string,
+    normAccount: string,
+    serviceRoleKey?: string
+  ): Promise<{
+    scopedRows: Array<Record<string, unknown>>;
+    matchedRows: Array<Record<string, unknown>>;
+    activeMatchHash: string;
+  }> {
+    const rows = await loadClaimsForCisf(admin, normCisf);
+    const scopedRows = rows.filter((r) =>
+      doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, normCisf)
+    );
+
+    const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
+    let activeMatchHash = primaryAccountHash;
+    let matchedRows = scopedRows.filter((r) =>
+      constantTimeHexEqual(String(r.account_hash || ''), primaryAccountHash)
+    );
+
+    if (matchedRows.length === 0 && scopedRows.length > 0) {
+      const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
+      const candidateAccountsSet = new Set<string>([normAccount]);
+      if (/^0+[A-Z0-9]{6,}$/.test(normAccount)) {
+        const strippedAcct = normAccount.replace(/^0+/, '');
+        if (strippedAcct.length >= 6) {
+          candidateAccountsSet.add(strippedAcct);
+        }
+      }
+      // Support Excel zero-padded fixed-width account formats (e.g. 12-18 digit zero-padded cells)
+      if (/^[0-9]{6,17}$/.test(normAccount)) {
+        for (let padLen = normAccount.length + 1; padLen <= 18; padLen++) {
+          candidateAccountsSet.add(normAccount.padStart(padLen, '0'));
+        }
+        candidateAccountsSet.add(`${normAccount}.0`);
+        candidateAccountsSet.add(`${normAccount}.00`);
+      }
+      const alnumOnlyAccount = normAccount.replace(/[^A-Z0-9]/g, '');
+      if (alnumOnlyAccount.length >= 4) {
+        candidateAccountsSet.add(alnumOnlyAccount);
+      }
+      const candidateAccounts = Array.from(candidateAccountsSet);
+      const candidateCisfs = Array.from(
+        new Set(
+          [
+            normCisf,
+            ...scopedRows.map((r) =>
+              normalizeCisfNo(String(r.cisf_no_norm || r.cisf_no || ''))
+            ),
+          ].filter(Boolean)
+        )
+      );
+
+      const candidateHashes: string[] = [];
+      for (const cisfCandidate of candidateCisfs) {
+        for (const acctCandidate of candidateAccounts) {
+          for (const secretCandidate of candidateSecrets) {
+            candidateHashes.push(
+              hashAccountNoWithSecret(cisfCandidate, acctCandidate, secretCandidate)
+            );
+          }
+        }
+      }
+
+      const matchedSet: Array<Record<string, unknown>> = [];
+      for (const row of scopedRows) {
+        const storedHash = String(row.account_hash || '');
+        if (!storedHash) continue;
+        const matchingHash = candidateHashes.find((cand) =>
+          constantTimeHexEqual(storedHash, cand)
+        );
+        if (matchingHash) {
+          matchedSet.push(row);
+          if (!matchedRows.length) activeMatchHash = matchingHash;
+        }
+      }
+      matchedRows = matchedSet;
+    }
+
+    return { scopedRows, matchedRows, activeMatchHash };
+  }
+
+  // ---------- ADMIN: LIST BLOCKED VERIFICATION ACCOUNTS & UNLOCK AUDIT TRAIL ----------
+  app.get(
+    '/api/admin/claims/lockouts',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (_req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({ error: 'Unlock management service is unavailable.' });
+        return;
+      }
+
+      try {
+        const settings = await loadPublicClaimSecuritySettings(admin);
+        const now = Date.now();
+        const { data: lockRows, error: lockErr } = await admin
+          .from('user_work')
+          .select('id, content, updated_at')
+          .ilike('id', `${WORK_LOCKOUT_PREFIX}%`);
+        if (lockErr) throw lockErr;
+
+        const expiredIds: string[] = [];
+        const entries: BlockedClaimVerificationEntry[] = [];
+
+        for (const row of (lockRows || []) as Array<{
+          id: string;
+          content?: Record<string, unknown>;
+          updated_at?: string;
+        }>) {
+          // Lockouts are strictly per-CISF Number; clean up any legacy ip:: tracker rows
+          if (!row.id.startsWith(`${WORK_LOCKOUT_PREFIX}cisf::`)) {
+            expiredIds.push(row.id);
+            continue;
+          }
+          const state = evaluateLockoutContentState(row.content, settings, now);
+          if (state.expired) {
+            expiredIds.push(row.id);
+            continue;
+          }
+          if (!state.active) continue;
+
+          const c = row.content || {};
+          entries.push({
+            lockId: row.id,
+            kind: 'cisf',
+            ...(typeof c.cisfNo === 'string' && c.cisfNo ? { cisfNo: c.cisfNo } : {}),
+            failCount: state.failCount,
+            maxAttempts: settings.maxAttempts,
+            lastFailedAt: state.lastFailedIso || String(row.updated_at || ''),
+            lockedUntil: state.lockedUntilIso,
+            remainingSeconds: state.remainingSeconds,
+          });
+        }
+
+        if (expiredIds.length > 0) {
+          await admin.from('user_work').delete().in('id', expiredIds);
+        }
+
+        entries.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === 'cisf' ? -1 : 1;
+          return b.remainingSeconds - a.remainingSeconds;
+        });
+
+        let unlockLogs: ClaimUnlockAuditEntry[] = [];
+        try {
+          const { data: logRows } = await admin
+            .from('audit_logs')
+            .select('id, username, action, details, created_at')
+            .in('action', [
+              'CLAIM_VERIFICATION_ADMIN_UNLOCK',
+              'CLAIM_VERIFICATION_USER_UNLOCK',
+            ])
+            .order('created_at', { ascending: false })
+            .limit(3);
+          unlockLogs = ((logRows || []) as Array<Record<string, unknown>>)
+            .map(formatClaimUnlockAuditEntry)
+            .slice(0, 3);
+        } catch {
+          unlockLogs = [];
+        }
+
+        res.json({ ok: true, entries, unlockLogs });
+      } catch (err) {
+        console.error('List claim lockouts error:', err);
+        res.status(500).json({ error: 'Failed to load blocked verification accounts.' });
+      }
+    }
+  );
+
+  async function executeAdminClaimUnlock(
+    admin: SupabaseClient,
+    auth: SupabaseAuthContext,
+    body: { lockId?: string; cisfNo?: string },
+    serviceRoleKey: string
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (auth.profile.role !== 'admin') {
+      return {
+        status: 403,
+        body: { error: 'Only Administrators can unlock blocked verification accounts.' },
+      };
+    }
+
+    const rawLockId = typeof body?.lockId === 'string' ? body.lockId.trim() : '';
+    const rawCisf =
+      typeof body?.cisfNo === 'string'
+        ? body.cisfNo.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+        : '';
+
+    if (!rawLockId && !rawCisf) {
+      return {
+        status: 400,
+        body: { error: 'Specify a blocked account or 9-digit CISF Number to unlock.' },
+      };
+    }
+
+    if (rawCisf && !/^\d{9}$/.test(rawCisf)) {
+      return {
+        status: 400,
+        body: { error: 'CISF Number must contain exactly 9 digits.' },
+      };
+    }
+
+    if (rawLockId && (!rawLockId.startsWith(WORK_LOCKOUT_PREFIX) || rawLockId.length > 160)) {
+      return {
+        status: 400,
+        body: { error: 'Invalid blocked verification lock identifier.' },
+      };
+    }
+
+    let primaryKey = rawLockId;
+    let resolvedCisf = '';
+    let targetDescription = '';
+
+    if (rawCisf) {
+      const normCisf = normalizeCisfNo(rawCisf);
+      primaryKey = hashClaimTrackerKey('cisf', normCisf, serviceRoleKey);
+      resolvedCisf = normCisf;
+      targetDescription = `CISF ${maskCisfForAudit(normCisf)}`;
+    } else {
+      const { data: targetRow } = await admin
+        .from('user_work')
+        .select('id, content')
+        .eq('id', primaryKey)
+        .maybeSingle();
+      const c = (targetRow?.content || {}) as Record<string, unknown>;
+      const rowCisf =
+        typeof c.cisfNo === 'string' && /^\d{9}$/.test(c.cisfNo)
+          ? normalizeCisfNo(c.cisfNo)
+          : '';
+      if (rowCisf) {
+        resolvedCisf = rowCisf;
+        targetDescription = `CISF ${maskCisfForAudit(rowCisf)}`;
+      } else if (typeof c.ipLabel === 'string' && c.ipLabel) {
+        targetDescription = 'Session IP';
+      } else {
+        targetDescription = 'Blocked verification entry';
+      }
+    }
+
+    const unlockedCount = await withTrackerKeysLock([primaryKey], () =>
+      unlinkAndClearPeerLockKeys(admin, primaryKey, [])
+    );
+
+    const maskedCisfNo = resolvedCisf ? maskCisfForAudit(resolvedCisf) : 'Session IP';
+
+    await admin.from('audit_logs').insert({
+      user_id: auth.uid,
+      username: auth.profile.username,
+      action: 'CLAIM_VERIFICATION_ADMIN_UNLOCK',
+      details: `Admin ${auth.profile.username} unlocked verification access for ${targetDescription} (${unlockedCount} record${unlockedCount === 1 ? '' : 's'} cleared)`,
+      device: 'Web Browser',
+    });
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        unlockedCount,
+        maskedCisfNo,
+        message:
+          unlockedCount > 0
+            ? `Verification access unlocked for ${targetDescription}.`
+            : `No active verification block found for ${targetDescription}; any pending lock entries were cleared.`,
+      },
+    };
+  }
+
+  // ---------- ADMIN: UNLOCK ANY BLOCKED VERIFICATION ACCOUNT ----------
+  app.post(
+    '/api/admin/claims/unlock',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({ error: 'Unlock management service is unavailable.' });
+        return;
+      }
+
+      try {
+        const result = await executeAdminClaimUnlock(
+          admin,
+          req.sbAuth!,
+          (req.body || {}) as { lockId?: string; cisfNo?: string },
+          serviceRoleKey
+        );
+        res.status(result.status).json(result.body);
+      } catch (err) {
+        console.error('Admin unlock claim verification error:', err);
+        res.status(500).json({ error: 'Failed to unlock verification access.' });
+      }
+    }
+  );
+
+  // ---------- PUBLIC LOCKOUT STATUS CHECK (PER-CISF ONLY, NO IP/GLOBAL LOCKOUT) ----------
+  app.get('/api/claims/verify-status', setNoStore, async (req: Request, res: Response) => {
+    const rawCisfInput = String(req.query?.cisfNo ?? '')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .trim();
+    if (!/^\d{9}$/.test(rawCisfInput)) {
+      res.json({ ok: true, locked: false });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.json({ ok: true, locked: false });
+      return;
+    }
+
+    try {
+      const settings = await loadPublicClaimSecuritySettings(admin);
+      if (!settings.enabled) {
+        res.json({ ok: true, locked: false });
+        return;
+      }
+      const normCisf = normalizeCisfNo(rawCisfInput);
+      const cisfKey = hashClaimTrackerKey('cisf', normCisf, serviceRoleKey);
+      const precheck = await withTrackerKeysLock([cisfKey], () =>
+        checkAndEnforceClaimLockout(admin, cisfKey, null, settings)
+      );
+      if (!precheck.allowed) {
+        res.json({
+          ok: true,
+          locked: true,
+          cisfNo: normCisf,
+          retryAfterSeconds: precheck.retryAfterSeconds,
+          error: buildClaimLockoutMessage(precheck.retryAfterSeconds),
+        });
+        return;
+      }
+      res.json({ ok: true, locked: false });
+    } catch {
+      res.json({ ok: true, locked: false });
+    }
+  });
+
   // ---------- PUBLIC PERSONNEL VERIFICATION ("Check Your Medical Claim Status") ----------
   app.post('/api/claims/verify', setNoStore, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
-    const ipCheck = checkRateLimit(verifyIpWindow, ip, VERIFY_MAX_PER_IP, VERIFY_WINDOW_MS, true);
-    if (!ipCheck.allowed) {
-      res.status(429).json({
-        error: `Too many verification requests. Please try again after ${Math.ceil(
-          ipCheck.retryAfterSeconds / 60
-        )} minute(s).`,
-        retryAfterSeconds: ipCheck.retryAfterSeconds,
-      });
-      return;
-    }
-
-    const { cisfNo, accountNo } = req.body as { cisfNo?: string; accountNo?: string };
-    const normCisf = normalizeCisfNo(String(cisfNo ?? ''));
-    const normAccount = normalizeAccountNo(String(accountNo ?? ''));
-
-    if (!/^[A-Z0-9]{3,30}$/.test(normCisf) || !/^[A-Z0-9]{4,30}$/.test(normAccount)) {
-      res.status(400).json({ error: 'Invalid CISF No. or Account No.' });
-      return;
-    }
-
-    const failKey = `${ip}:${normCisf}`;
-    const failCheck = checkRateLimit(
-      verifyFailWindow,
-      failKey,
-      VERIFY_MAX_FAILED_PER_KEY,
-      VERIFY_WINDOW_MS,
-      false
-    );
-    if (!failCheck.allowed) {
-      res.status(429).json({
-        error: `Too many failed verification attempts. Please wait ${Math.ceil(
-          failCheck.retryAfterSeconds / 60
-        )} minute(s) before trying again.`,
-        retryAfterSeconds: failCheck.retryAfterSeconds,
-      });
-      return;
-    }
-
     const { url, serviceRoleKey } = getSupabaseEnv();
     const admin = createAdminClient(url, serviceRoleKey);
     if (!admin) {
@@ -4668,104 +5896,146 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     try {
-      const rows = await loadClaimsForCisf(admin, normCisf);
-      const scopedRows = rows.filter((r) =>
-        doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, normCisf)
-      );
-
-      const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
-      let activeMatchHash = primaryAccountHash;
-      let matchedRows = scopedRows.filter((r) =>
-        constantTimeHexEqual(String(r.account_hash || ''), primaryAccountHash)
-      );
-
-      if (matchedRows.length === 0 && scopedRows.length > 0) {
-        const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
-        const candidateAccountsSet = new Set<string>([normAccount]);
-        if (/^0+[A-Z0-9]{6,}$/.test(normAccount)) {
-          const strippedAcct = normAccount.replace(/^0+/, '');
-          if (strippedAcct.length >= 6) {
-            candidateAccountsSet.add(strippedAcct);
-          }
-        }
-        // Support Excel zero-padded fixed-width account formats (e.g. 12-18 digit zero-padded cells)
-        if (/^[0-9]{6,17}$/.test(normAccount)) {
-          for (let padLen = normAccount.length + 1; padLen <= 18; padLen++) {
-            candidateAccountsSet.add(normAccount.padStart(padLen, '0'));
-          }
-          candidateAccountsSet.add(`${normAccount}.0`);
-          candidateAccountsSet.add(`${normAccount}.00`);
-        }
-        const alnumOnlyAccount = normAccount.replace(/[^A-Z0-9]/g, '');
-        if (alnumOnlyAccount.length >= 4) {
-          candidateAccountsSet.add(alnumOnlyAccount);
-        }
-        const candidateAccounts = Array.from(candidateAccountsSet);
-        const candidateCisfs = Array.from(
-          new Set(
-            [
-              normCisf,
-              ...scopedRows.map((r) => normalizeCisfNo(String(r.cisf_no_norm || r.cisf_no || ''))),
-            ].filter(Boolean)
-          )
-        );
-
-        const candidateHashes: string[] = [];
-        for (const cisfCandidate of candidateCisfs) {
-          for (const acctCandidate of candidateAccounts) {
-            for (const secretCandidate of candidateSecrets) {
-              candidateHashes.push(
-                hashAccountNoWithSecret(cisfCandidate, acctCandidate, secretCandidate)
-              );
-            }
-          }
-        }
-
-        const matchedSet: Array<Record<string, unknown>> = [];
-        for (const row of scopedRows) {
-          const storedHash = String(row.account_hash || '');
-          if (!storedHash) continue;
-          const matchingHash = candidateHashes.find((cand) =>
-            constantTimeHexEqual(storedHash, cand)
-          );
-          if (matchingHash) {
-            matchedSet.push(row);
-            if (!matchedRows.length) activeMatchHash = matchingHash;
-          }
-        }
-        matchedRows = matchedSet;
-      }
-
-      if (matchedRows.length === 0) {
-        recordFailedAttempt(failKey);
-        res.status(404).json({
-          error: 'Record Not Found. Please Contact Your Unit Administrator.',
+      const settings = await loadPublicClaimSecuritySettings(admin);
+      const floodCap = Math.max(VERIFY_MAX_PER_IP, settings.maxAttempts + 40);
+      const ipFloodCheck = checkRateLimit(verifyIpWindow, ip, floodCap, VERIFY_WINDOW_MS, true);
+      if (!ipFloodCheck.allowed) {
+        res.status(429).json({
+          error: `Too many verification requests. Please try again after ${formatRemainingLockoutDuration(
+            ipFloodCheck.retryAfterSeconds
+          )}.`,
+          locked: true,
+          retryAfterSeconds: ipFloodCheck.retryAfterSeconds,
         });
         return;
       }
 
-      clearFailedAttempts(failKey);
+      const { cisfNo, accountNo } = req.body as { cisfNo?: string; accountNo?: string };
+      const rawCisfInput = String(cisfNo ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+      const rawAccountInput = String(accountNo ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
 
-      const matchedHashes = Array.from(
-        new Set(matchedRows.map((r) => String(r.account_hash || '')).filter(Boolean))
-      );
-      const tokenHashBind = matchedHashes[0] || activeMatchHash;
-      const { token, expiresAt } = signClaimSessionToken(
-        normCisf,
-        tokenHashBind,
-        serviceRoleKey
-      );
-      const { personnel, summary, claims } = summarizeClaimsForClient(matchedRows);
+      if (!/^\d{9}$/.test(rawCisfInput)) {
+        res.status(400).json({ error: 'CISF Number must contain exactly 9 digits.' });
+        return;
+      }
+      if (!/^\d{11}$/.test(rawAccountInput)) {
+        res.status(400).json({ error: 'Account Number must contain exactly 11 digits.' });
+        return;
+      }
 
-      res.json({
-        ok: true,
-        sessionToken: token,
-        expiresAt,
-        ttlSeconds: CLAIM_SESSION_TTL_SECONDS,
-        personnel,
-        summary,
-        claims,
+      const normCisf = normalizeCisfNo(rawCisfInput);
+      const normAccount = normalizeAccountNo(rawAccountInput);
+      const cisfTrackerKey = hashClaimTrackerKey('cisf', normCisf, serviceRoleKey);
+
+      const verifyOutcome = await withTrackerKeysLock([cisfTrackerKey], async () => {
+        // Re-check individual CISF lockout atomically inside the lock before querying claim data
+        const lockCheck = await checkAndEnforceClaimLockout(
+          admin,
+          cisfTrackerKey,
+          null,
+          settings
+        );
+        if (!lockCheck.allowed) {
+          return {
+            status: 429 as const,
+            body: {
+              error: buildClaimLockoutMessage(lockCheck.retryAfterSeconds),
+              locked: true,
+              retryAfterSeconds: lockCheck.retryAfterSeconds,
+            },
+          };
+        }
+
+        const { matchedRows, activeMatchHash } = await findMatchedClaimRowsForCredentials(
+          admin,
+          normCisf,
+          normAccount,
+          serviceRoleKey
+        );
+
+        if (matchedRows.length === 0) {
+          const outcome = await recordClaimVerifyOutcome(
+            admin,
+            cisfTrackerKey,
+            null,
+            false,
+            settings,
+            { cisfNo: normCisf }
+          );
+
+          if (!settings.enabled) {
+            return {
+              status: 404 as const,
+              body: {
+                error: 'Invalid CISF Number or Account Number combination.',
+              },
+            };
+          }
+
+          if (outcome.alreadyLocked) {
+            return {
+              status: 429 as const,
+              body: {
+                error: buildClaimLockoutMessage(outcome.retryAfterSeconds),
+                locked: true,
+                retryAfterSeconds: outcome.retryAfterSeconds,
+              },
+            };
+          }
+
+          if (outcome.locked) {
+            return {
+              status: 429 as const,
+              body: {
+                error: `Invalid CISF Number or Account Number combination. (${outcome.failCount}/${outcome.maxAttempts} attempts used.) ${buildClaimLockoutMessage(
+                  outcome.retryAfterSeconds
+                )}`,
+                locked: true,
+                attemptsUsed: outcome.failCount,
+                maxAttempts: outcome.maxAttempts,
+                retryAfterSeconds: outcome.retryAfterSeconds,
+              },
+            };
+          }
+
+          return {
+            status: 404 as const,
+            body: {
+              error: `Invalid CISF Number or Account Number combination. (${outcome.failCount}/${outcome.maxAttempts} attempts used.)`,
+              attemptsUsed: outcome.failCount,
+              maxAttempts: outcome.maxAttempts,
+            },
+          };
+        }
+
+        await recordClaimVerifyOutcome(admin, cisfTrackerKey, null, true, settings);
+
+        const matchedHashes = Array.from(
+          new Set(matchedRows.map((r) => String(r.account_hash || '')).filter(Boolean))
+        );
+        const tokenHashBind = matchedHashes[0] || activeMatchHash;
+        const { token, expiresAt } = signClaimSessionToken(
+          normCisf,
+          tokenHashBind,
+          serviceRoleKey
+        );
+        const { personnel, summary, claims } = summarizeClaimsForClient(matchedRows);
+
+        return {
+          status: 200 as const,
+          body: {
+            ok: true,
+            sessionToken: token,
+            expiresAt,
+            ttlSeconds: CLAIM_SESSION_TTL_SECONDS,
+            personnel,
+            summary,
+            claims,
+          },
+        };
       });
+
+      res.status(verifyOutcome.status).json(verifyOutcome.body);
     } catch (err) {
       console.error('Claim verification error:', err);
       res.status(500).json({ error: 'Unable to verify claim details at this time.' });

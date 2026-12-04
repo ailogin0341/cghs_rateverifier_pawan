@@ -9,7 +9,9 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Lock,
   Plus,
+  RefreshCw,
   Shield,
   Sliders,
   Trash2,
@@ -20,8 +22,12 @@ import {
 } from 'lucide-react';
 import {
   AuditLogEntry,
+  BlockedClaimVerificationEntry,
   CghsRate,
+  ClaimLockoutUnit,
+  ClaimUnlockAuditEntry,
   LoginHistoryEntry,
+  PublicClaimSecuritySettings,
   SystemConfig,
   User,
   UserRole,
@@ -29,11 +35,21 @@ import {
 } from '../types/cghs';
 import { exportMasterExcel } from '../utils/calculations';
 import { generateRandomPassword, hashPassword, validatePassword } from '../utils/crypto';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
+
+const DEFAULT_CLAIM_SECURITY_SETTINGS: PublicClaimSecuritySettings = {
+  enabled: true,
+  maxAttempts: 3,
+  lockoutDuration: 30,
+  lockoutUnit: 'minutes',
+};
 
 /* ============ ADMIN SETTINGS PAGE ============ */
 interface AdminSettingsPageProps {
   config: SystemConfig;
   cghsMaster: CghsRate[];
+  supabaseEnabled?: boolean;
+  sbFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   onSaveConfig: (next: SystemConfig, message: string) => void;
   onExportAllData: () => void;
   onRestoreBackup: (jsonText: string) => void;
@@ -44,6 +60,8 @@ interface AdminSettingsPageProps {
 export function AdminSettingsPage({
   config,
   cghsMaster,
+  supabaseEnabled,
+  sbFetch,
   onSaveConfig,
   onExportAllData,
   onRestoreBackup,
@@ -69,6 +87,30 @@ export function AdminSettingsPage({
     Boolean(config.requireRegistrationApproval)
   );
 
+  const [claimSecActive, setClaimSecActive] = useState<PublicClaimSecuritySettings>(
+    DEFAULT_CLAIM_SECURITY_SETTINGS
+  );
+  const [claimSecEnabled, setClaimSecEnabled] = useState(DEFAULT_CLAIM_SECURITY_SETTINGS.enabled);
+  const [claimSecMaxAttempts, setClaimSecMaxAttempts] = useState(
+    String(DEFAULT_CLAIM_SECURITY_SETTINGS.maxAttempts)
+  );
+  const [claimSecLockoutDuration, setClaimSecLockoutDuration] = useState(
+    String(DEFAULT_CLAIM_SECURITY_SETTINGS.lockoutDuration)
+  );
+  const [claimSecLockoutUnit, setClaimSecLockoutUnit] = useState<ClaimLockoutUnit>(
+    DEFAULT_CLAIM_SECURITY_SETTINGS.lockoutUnit
+  );
+  const [claimSecLoading, setClaimSecLoading] = useState(false);
+  const [claimSecSaving, setClaimSecSaving] = useState(false);
+  const [claimSecError, setClaimSecError] = useState<string | null>(null);
+
+  const [blockedEntries, setBlockedEntries] = useState<BlockedClaimVerificationEntry[]>([]);
+  const [unlockLogs, setUnlockLogs] = useState<ClaimUnlockAuditEntry[]>([]);
+  const [lockoutsLoading, setLockoutsLoading] = useState(false);
+  const [unlockingTarget, setUnlockingTarget] = useState<string | null>(null);
+  const [manualUnlockCisf, setManualUnlockCisf] = useState('');
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+
   useEffect(() => {
     setAiProvider(config.aiProvider === 'openai' ? 'openai' : 'gemini');
     setOpenaiKey(config.openaiKey);
@@ -82,6 +124,192 @@ export function AdminSettingsPage({
     setAdminSecretKey(config.adminSecretKey);
     setRequireApproval(Boolean(config.requireRegistrationApproval));
   }, [config]);
+
+  const loadClaimLockouts = async () => {
+    if (!supabaseEnabled || !sbFetch) return;
+    setLockoutsLoading(true);
+    setUnlockError(null);
+    try {
+      const resp = await sbFetch('/api/admin/claims/lockouts');
+      const { data, rawText, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        error?: string;
+        entries?: BlockedClaimVerificationEntry[];
+        unlockLogs?: ClaimUnlockAuditEntry[];
+      }>(resp);
+      if (!resp.ok || !isJson || !data?.ok) {
+        setUnlockError(
+          extractSafeApiError(resp, data, rawText, 'Unable to load blocked verification entries.')
+        );
+        return;
+      }
+      setBlockedEntries(Array.isArray(data.entries) ? data.entries : []);
+      setUnlockLogs(Array.isArray(data.unlockLogs) ? data.unlockLogs : []);
+    } catch {
+      setUnlockError('Unable to load blocked verification entries.');
+    } finally {
+      setLockoutsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!supabaseEnabled || !sbFetch) return;
+    let cancelled = false;
+    const loadClaimSecurity = async () => {
+      setClaimSecLoading(true);
+      setClaimSecError(null);
+      try {
+        const resp = await sbFetch('/api/admin/claims/security-settings');
+        const { data, rawText, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          error?: string;
+          settings?: PublicClaimSecuritySettings;
+        }>(resp);
+        if (cancelled) return;
+        if (!resp.ok || !isJson || !data?.ok || !data.settings) {
+          setClaimSecError(
+            extractSafeApiError(
+              resp,
+              data,
+              rawText,
+              'Unable to load Public Claim Status security settings.'
+            )
+          );
+          return;
+        }
+        setClaimSecActive(data.settings);
+        setClaimSecEnabled(Boolean(data.settings.enabled));
+        setClaimSecMaxAttempts(String(data.settings.maxAttempts));
+        setClaimSecLockoutDuration(String(data.settings.lockoutDuration));
+        setClaimSecLockoutUnit(data.settings.lockoutUnit === 'hours' ? 'hours' : 'minutes');
+      } catch {
+        if (!cancelled) {
+          setClaimSecError('Unable to load Public Claim Status security settings.');
+        }
+      } finally {
+        if (!cancelled) setClaimSecLoading(false);
+      }
+    };
+    void loadClaimSecurity();
+    void loadClaimLockouts();
+    return () => {
+      cancelled = true;
+    };
+  }, [supabaseEnabled, sbFetch]);
+
+  const handleSaveClaimSecuritySettings = async () => {
+    setClaimSecError(null);
+    const parsedMax = Number(claimSecMaxAttempts);
+    const parsedDur = Number(claimSecLockoutDuration);
+
+    if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 100) {
+      setClaimSecError('Maximum Failed Attempts must be a whole number between 1 and 100.');
+      return;
+    }
+    const maxDur = claimSecLockoutUnit === 'hours' ? 168 : 1440;
+    if (!Number.isInteger(parsedDur) || parsedDur < 1 || parsedDur > maxDur) {
+      setClaimSecError(
+        claimSecLockoutUnit === 'hours'
+          ? 'Lockout Duration must be a whole number between 1 and 168 hours.'
+          : 'Lockout Duration must be a whole number between 1 and 1440 minutes.'
+      );
+      return;
+    }
+
+    if (!supabaseEnabled || !sbFetch) {
+      setClaimSecError('Database service must be connected to persist public security settings.');
+      return;
+    }
+
+    setClaimSecSaving(true);
+    try {
+      const resp = await sbFetch('/api/admin/claims/security-settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: claimSecEnabled,
+          maxAttempts: parsedMax,
+          lockoutDuration: parsedDur,
+          lockoutUnit: claimSecLockoutUnit,
+        }),
+      });
+      const { data, rawText, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        error?: string;
+        settings?: PublicClaimSecuritySettings;
+      }>(resp);
+      if (!resp.ok || !isJson || !data?.ok || !data.settings) {
+        const msg = extractSafeApiError(
+          resp,
+          data,
+          rawText,
+          'Failed to save Public Claim Status Security Settings.'
+        );
+        setClaimSecError(msg);
+        onToast(msg, 'error');
+        return;
+      }
+      setClaimSecActive(data.settings);
+      setClaimSecEnabled(Boolean(data.settings.enabled));
+      setClaimSecMaxAttempts(String(data.settings.maxAttempts));
+      setClaimSecLockoutDuration(String(data.settings.lockoutDuration));
+      setClaimSecLockoutUnit(data.settings.lockoutUnit === 'hours' ? 'hours' : 'minutes');
+      onToast('Public Claim Status Security Settings saved.', 'success');
+      void loadClaimLockouts();
+    } catch {
+      const msg = 'Unable to save Public Claim Status Security Settings.';
+      setClaimSecError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setClaimSecSaving(false);
+    }
+  };
+
+  const executeAdminUnlock = async (payload: { lockId?: string; cisfNo?: string }, targetKey: string) => {
+    if (!supabaseEnabled || !sbFetch) {
+      setUnlockError('Database service must be connected to unlock verification access.');
+      return;
+    }
+    setUnlockError(null);
+    setUnlockingTarget(targetKey);
+    try {
+      const resp = await sbFetch('/api/admin/claims/unlock', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const { data, rawText, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        error?: string;
+        message?: string;
+      }>(resp);
+      if (!resp.ok || !isJson || !data?.ok) {
+        const msg = extractSafeApiError(resp, data, rawText, 'Failed to unlock verification access.');
+        setUnlockError(msg);
+        onToast(msg, 'error');
+        return;
+      }
+      if (payload.cisfNo) {
+        setManualUnlockCisf('');
+      }
+      onToast(data.message || 'Verification access unlocked.', 'success');
+      await loadClaimLockouts();
+    } catch {
+      const msg = 'Unable to unlock verification access.';
+      setUnlockError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setUnlockingTarget(null);
+    }
+  };
+
+  const handleAdminUnlockByCisf = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = manualUnlockCisf.replace(/\D/g, '');
+    if (!/^\d{9}$/.test(cleaned)) {
+      setUnlockError('CISF Number must contain exactly 9 digits.');
+      return;
+    }
+    await executeAdminUnlock({ cisfNo: cleaned }, `cisf:${cleaned}`);
+  };
 
   return (
     <div className="grid md:grid-cols-2 gap-6">
@@ -369,6 +597,322 @@ export function AdminSettingsPage({
             }}
           />
         </label>
+      </div>
+
+      <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4 md:col-span-2">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <h3 className="font-display font-bold text-slate-900 flex items-center gap-2 text-base">
+            <Lock className="w-4 h-4 text-blue-700" />
+            <span>Public Claim Status Security Settings</span>
+          </h3>
+          {claimSecLoading && (
+            <span className="text-xs text-slate-500">Loading active policy...</span>
+          )}
+        </div>
+
+        {/* Currently Active Configuration Summary */}
+        <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5">
+          <div className="text-xs font-semibold text-slate-700 mb-2">
+            Currently Active Security Configuration
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div>
+              <span className="text-slate-500">Failed-Attempt Protection:</span>{' '}
+              <strong
+                className={claimSecActive.enabled ? 'text-emerald-700' : 'text-red-700'}
+              >
+                {claimSecActive.enabled ? 'Enabled' : 'Disabled'}
+              </strong>
+            </div>
+            <div>
+              <span className="text-slate-500">Maximum Failed Attempts:</span>{' '}
+              <strong className="text-slate-900 tabular-nums">
+                {claimSecActive.maxAttempts}
+              </strong>
+            </div>
+            <div>
+              <span className="text-slate-500">Account Lockout Duration:</span>{' '}
+              <strong className="text-slate-900 tabular-nums">
+                {claimSecActive.lockoutDuration}{' '}
+                {claimSecActive.lockoutUnit === 'hours'
+                  ? claimSecActive.lockoutDuration === 1
+                    ? 'Hour'
+                    : 'Hours'
+                  : claimSecActive.lockoutDuration === 1
+                    ? 'Minute'
+                    : 'Minutes'}
+              </strong>
+            </div>
+          </div>
+        </div>
+
+        <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={claimSecEnabled}
+            onChange={(e) => setClaimSecEnabled(e.target.checked)}
+            className="rounded border-slate-300"
+          />
+          <span className="font-medium">
+            Enable failed-attempt lockout protection on Check Your Medical Claim Status page
+          </span>
+        </label>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label
+              htmlFor="claimSecMaxAttempts"
+              className="text-xs font-medium text-slate-600 mb-1 block"
+            >
+              Maximum Failed Attempts
+            </label>
+            <input
+              id="claimSecMaxAttempts"
+              type="number"
+              min={1}
+              max={100}
+              value={claimSecMaxAttempts}
+              onChange={(e) => setClaimSecMaxAttempts(e.target.value)}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="claimSecLockoutDuration"
+              className="text-xs font-medium text-slate-600 mb-1 block"
+            >
+              Account Lockout Duration
+            </label>
+            <input
+              id="claimSecLockoutDuration"
+              type="number"
+              min={1}
+              max={claimSecLockoutUnit === 'hours' ? 168 : 1440}
+              value={claimSecLockoutDuration}
+              onChange={(e) => setClaimSecLockoutDuration(e.target.value)}
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg tabular-nums"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="claimSecLockoutUnit"
+              className="text-xs font-medium text-slate-600 mb-1 block"
+            >
+              Duration Unit
+            </label>
+            <select
+              id="claimSecLockoutUnit"
+              value={claimSecLockoutUnit}
+              onChange={(e) =>
+                setClaimSecLockoutUnit(e.target.value === 'hours' ? 'hours' : 'minutes')
+              }
+              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="minutes">Minutes</option>
+              <option value="hours">Hours</option>
+            </select>
+          </div>
+        </div>
+
+        {claimSecError && (
+          <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+            {claimSecError}
+          </div>
+        )}
+
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={claimSecSaving || claimSecLoading}
+            onClick={() => void handleSaveClaimSecuritySettings()}
+            className="bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white py-2 px-5 rounded-lg text-sm font-semibold whitespace-nowrap"
+          >
+            {claimSecSaving ? 'Saving Settings...' : 'Save Public Claim Security Settings'}
+          </button>
+        </div>
+
+        {/* Admin Unlock Account Section */}
+        <div className="border-t border-slate-200 pt-5 space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div>
+              <h4 className="font-display font-bold text-slate-900 flex items-center gap-2 text-sm">
+                <Unlock className="w-4 h-4 text-blue-700" />
+                <span>Unlock Account (Blocked Verification Access)</span>
+              </h4>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Administrators can unlock any temporarily blocked personnel verification access. All unlock actions are recorded in the audit log.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={lockoutsLoading || !supabaseEnabled}
+              onClick={() => void loadClaimLockouts()}
+              className="border border-slate-300 hover:bg-slate-50 disabled:opacity-60 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${lockoutsLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh Blocked List</span>
+            </button>
+          </div>
+
+          <form
+            onSubmit={handleAdminUnlockByCisf}
+            className="flex flex-col sm:flex-row sm:items-end gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3.5"
+          >
+            <div className="flex-1">
+              <label
+                htmlFor="adminUnlockCisfNo"
+                className="text-xs font-medium text-slate-600 mb-1 block"
+              >
+                Unlock by 9-Digit CISF Number
+              </label>
+              <input
+                id="adminUnlockCisfNo"
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={9}
+                value={manualUnlockCisf}
+                onChange={(e) => {
+                  setManualUnlockCisf(e.target.value.replace(/\D/g, '').slice(0, 9));
+                  if (unlockError) setUnlockError(null);
+                }}
+                placeholder="Enter 9-digit CISF Number to unlock"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-mono"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={Boolean(unlockingTarget) || !supabaseEnabled}
+              className="bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white py-2 px-4 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Unlock className="w-3.5 h-3.5" />
+              <span>
+                {unlockingTarget?.startsWith('cisf:') ? 'Unlocking...' : 'Unlock Account'}
+              </span>
+            </button>
+          </form>
+
+          {unlockError && (
+            <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+              {unlockError}
+            </div>
+          )}
+
+          {blockedEntries.length === 0 ? (
+            <div className="text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg px-4 py-3">
+              {lockoutsLoading
+                ? 'Checking active verification blocks...'
+                : 'No personnel verification access is currently blocked.'}
+            </div>
+          ) : (
+            <div className="overflow-x-auto border border-slate-200 rounded-lg">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th className="px-3 py-2 font-semibold">Target</th>
+                    <th className="px-3 py-2 font-semibold">Failed Attempts</th>
+                    <th className="px-3 py-2 font-semibold">Remaining Lockout</th>
+                    <th className="px-3 py-2 font-semibold text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {blockedEntries.map((entry) => {
+                    const mins = Math.max(1, Math.ceil(entry.remainingSeconds / 60));
+                    const remLabel =
+                      entry.remainingSeconds < 60
+                        ? `${entry.remainingSeconds}s`
+                        : mins >= 60
+                          ? `${Math.floor(mins / 60)}h ${mins % 60}m`
+                          : `${mins} min`;
+                    return (
+                      <tr key={entry.lockId} className="bg-white">
+                        <td className="px-3 py-2.5 font-mono text-slate-900">
+                          {entry.kind === 'cisf'
+                            ? `CISF ${entry.cisfNo || '(Unknown)'}`
+                            : `Session ${entry.ipLabel || 'IP'}`}
+                        </td>
+                        <td className="px-3 py-2.5 tabular-nums text-red-700 font-semibold">
+                          {entry.failCount}/{entry.maxAttempts}
+                        </td>
+                        <td className="px-3 py-2.5 tabular-nums text-slate-600">{remLabel}</td>
+                        <td className="px-3 py-2.5 text-right">
+                          <button
+                            type="button"
+                            disabled={Boolean(unlockingTarget)}
+                            onClick={() =>
+                              void executeAdminUnlock({ lockId: entry.lockId }, entry.lockId)
+                            }
+                            className="bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white px-3 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <Unlock className="w-3 h-3" />
+                            <span>
+                              {unlockingTarget === entry.lockId ? 'Unlocking...' : 'Unlock Account'}
+                            </span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {unlockLogs.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t border-slate-200">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700">
+                  Recent Account Unlock Activity
+                </span>
+                <span className="text-[11px] text-slate-400">Latest 3 unlock records</span>
+              </div>
+              <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg bg-slate-50/70">
+                {unlockLogs.slice(0, 3).map((log, idx) => {
+                  const isAdminUnlock = log.action === 'CLAIM_VERIFICATION_ADMIN_UNLOCK';
+                  const activityType =
+                    log.activityType || (isAdminUnlock ? 'Admin Unlock' : 'Authorized User Unlock');
+                  const maskedCisf = log.maskedCisfNo || '—';
+                  const clearedCount =
+                    typeof log.recordsCleared === 'number' && Number.isFinite(log.recordsCleared)
+                      ? log.recordsCleared
+                      : 0;
+                  return (
+                    <div
+                      key={String(log.id ?? idx)}
+                      className="px-3 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`inline-block font-semibold ${
+                              isAdminUnlock ? 'text-blue-700' : 'text-emerald-700'
+                            }`}
+                          >
+                            {activityType}
+                          </span>
+                          <span className="text-slate-300">•</span>
+                          <span className="font-mono text-slate-800 font-medium">
+                            CISF: {maskedCisf}
+                          </span>
+                          <span className="text-slate-300">•</span>
+                          <span className="text-slate-600 font-medium tabular-nums">
+                            {clearedCount} record{clearedCount === 1 ? '' : 's'} cleared
+                          </span>
+                        </div>
+                        <div className="text-slate-600 break-words">{log.details}</div>
+                      </div>
+                      <span className="text-slate-400 whitespace-nowrap shrink-0 tabular-nums text-[11px]">
+                        {log.createdAt ? new Date(log.createdAt).toLocaleString('en-IN') : '—'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
