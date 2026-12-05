@@ -663,6 +663,19 @@ export function MedicalClaimAnalytics() {
     totalPending: 0,
   };
   const breakdown = analytics?.breakdown || [];
+  const totalClaimedKpi = useMemo(() => {
+    const pendingPassedSum = breakdown
+      .filter((row) => row.key === 'pending' || row.key === 'passed')
+      .reduce((acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100, 0);
+    return breakdown.length > 0 ? pendingPassedSum : summary.totalClaimed;
+  }, [breakdown, summary.totalClaimed]);
+  const breakdownGrandTotalAmount = useMemo(() => {
+    const allSum = breakdown.reduce(
+      (acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100,
+      0
+    );
+    return breakdown.length > 0 ? allSum : summary.totalClaimed;
+  }, [breakdown, summary.totalClaimed]);
   const hasFilters = selectedYear !== 'all' || selectedMonth !== 'all';
 
   return (
@@ -856,7 +869,7 @@ export function MedicalClaimAnalytics() {
                       Total Amount Claimed
                     </div>
                     <div className="mt-0.5 font-display text-xl sm:text-2xl font-extrabold text-[#0A254F] tabular-nums truncate">
-                      {formatInrFull(summary.totalClaimed)}
+                      {formatInrFull(totalClaimedKpi)}
                     </div>
                   </div>
                 </div>
@@ -1053,7 +1066,7 @@ export function MedicalClaimAnalytics() {
                                 {summary.totalClaims.toLocaleString('en-IN')}
                               </td>
                               <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
-                                {formatInrFull(summary.totalClaimed)}
+                                {formatInrFull(breakdownGrandTotalAmount)}
                               </td>
                               <td className="px-3.5 py-3 text-right tabular-nums whitespace-nowrap">
                                 100%

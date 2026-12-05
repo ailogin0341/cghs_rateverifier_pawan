@@ -6469,6 +6469,7 @@ export function computeClaimRegisterAnalytics(
   >();
 
   let totalClaimed = 0;
+  let allClaimedTotal = 0;
   let totalPassed = 0;
   let totalPending = 0;
 
@@ -6483,7 +6484,10 @@ export function computeClaimRegisterAnalytics(
       remarks: row.remarks,
     });
 
-    totalClaimed = roundCurrency(totalClaimed + claimed);
+    allClaimedTotal = roundCurrency(allClaimedTotal + claimed);
+    if (classified.key === 'pending' || classified.key === 'passed') {
+      totalClaimed = roundCurrency(totalClaimed + claimed);
+    }
     totalPassed = roundCurrency(totalPassed + passed);
     totalPending = roundCurrency(totalPending + pending);
 
@@ -6514,7 +6518,9 @@ export function computeClaimRegisterAnalytics(
       claimSharePct:
         totalClaims > 0 ? Number(((bucket.count / totalClaims) * 100).toFixed(1)) : 0,
       amountSharePct:
-        totalClaimed > 0 ? Number(((bucket.amountClaimed / totalClaimed) * 100).toFixed(1)) : 0,
+        allClaimedTotal > 0
+          ? Number(((bucket.amountClaimed / allClaimedTotal) * 100).toFixed(1))
+          : 0,
     });
   }
 
