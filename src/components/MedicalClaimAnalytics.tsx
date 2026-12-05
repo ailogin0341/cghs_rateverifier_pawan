@@ -669,6 +669,19 @@ export function MedicalClaimAnalytics() {
       .reduce((acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100, 0);
     return breakdown.length > 0 ? pendingPassedSum : summary.totalClaimed;
   }, [breakdown, summary.totalClaimed]);
+  const totalPendingKpi = useMemo(() => {
+    if (breakdown.length === 0) return summary.totalPending;
+    const activeRows = breakdown.filter((row) => row.key === 'pending' || row.key === 'passed');
+    const activeClaimed = activeRows.reduce(
+      (acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100,
+      0
+    );
+    const activePassed = activeRows.reduce(
+      (acc, row) => Math.round((acc + (Number(row.amountPassed) || 0)) * 100) / 100,
+      0
+    );
+    return Math.round(Math.max(0, activeClaimed - activePassed) * 100) / 100;
+  }, [breakdown, summary.totalPending]);
   const breakdownGrandTotalAmount = useMemo(() => {
     const allSum = breakdown.reduce(
       (acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100,
@@ -897,7 +910,7 @@ export function MedicalClaimAnalytics() {
                       Total Amount Pending
                     </div>
                     <div className="mt-0.5 font-display text-xl sm:text-2xl font-extrabold text-orange-600 tabular-nums truncate">
-                      {formatInrFull(summary.totalPending)}
+                      {formatInrFull(totalPendingKpi)}
                     </div>
                   </div>
                 </div>

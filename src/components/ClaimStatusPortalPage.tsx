@@ -78,8 +78,8 @@ function ClaimStatusIndicator({ status }: { status: MedicalClaimStatus }) {
   }
   if (status === 'Partially Passed') {
     return (
-      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-orange-50 text-orange-900 border border-orange-200 whitespace-nowrap">
-        <Clock className="w-3.5 h-3.5 text-orange-700 shrink-0" />
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
         <span>Partially Passed</span>
       </span>
     );

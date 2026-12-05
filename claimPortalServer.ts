@@ -6487,9 +6487,9 @@ export function computeClaimRegisterAnalytics(
     allClaimedTotal = roundCurrency(allClaimedTotal + claimed);
     if (classified.key === 'pending' || classified.key === 'passed') {
       totalClaimed = roundCurrency(totalClaimed + claimed);
+      totalPending = roundCurrency(totalPending + pending);
     }
     totalPassed = roundCurrency(totalPassed + passed);
-    totalPending = roundCurrency(totalPending + pending);
 
     const bucket = bucketMap.get(classified.key) || {
       key: classified.key,
