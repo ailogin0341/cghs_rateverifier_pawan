@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowRight,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
@@ -9,10 +11,12 @@ import {
   EyeOff,
   KeyRound,
   Smartphone,
+  SquarePen,
   Unlock,
   UserPlus,
   X,
 } from 'lucide-react';
+import { CoyName, WRITER_COY_OPTIONS } from '../types/cghs';
 import { getPasswordStrength, validatePassword } from '../utils/crypto';
 
 function isValidMobileInput(raw: string): boolean {
@@ -1348,6 +1352,516 @@ export function InitialAdminSetupModal({
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  );
+}
+
+/* ============ REGISTRATION CHOICE MODAL (USER VS WRITER) ============ */
+interface RegistrationChoiceModalProps {
+  open: boolean;
+  onClose: () => void;
+  onSelectUser: () => void;
+  onSelectWriter: () => void;
+}
+
+export function RegistrationChoiceModal({
+  open,
+  onClose,
+  onSelectUser,
+  onSelectWriter,
+}: RegistrationChoiceModalProps) {
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="reg-choice-heading"
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden"
+      >
+        <div className="px-6 py-4 bg-gradient-to-r from-[#0A6C86] via-[#1086A3] to-[#129CBE] text-white flex items-center justify-between gap-3 border-b-4 border-[#FACC15]">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+              <UserPlus className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 id="reg-choice-heading" className="font-display text-lg font-bold leading-tight">
+                Select Registration Type
+              </h3>
+              <p className="text-xs text-cyan-50">
+                Choose the account category you are registering for
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close registration options"
+            className="p-1.5 rounded-lg text-white/85 hover:text-white hover:bg-white/15 transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-6 space-y-3.5">
+          <button
+            type="button"
+            onClick={onSelectUser}
+            className="w-full text-left p-4 rounded-xl border-2 border-slate-200 hover:border-[#169B42] hover:bg-emerald-50/50 transition-all group flex items-start justify-between gap-4"
+          >
+            <div className="flex items-start gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#22B14C] to-[#169B42] text-white flex items-center justify-center shrink-0 shadow-xs">
+                <UserPlus className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-display font-bold text-base text-slate-900 group-hover:text-[#117A34]">
+                  1. Register as a User
+                </div>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  For Unit Medical Audit Staff &amp; Claim Register Staff. Requires Administrator approval.
+                </p>
+              </div>
+            </div>
+            <ArrowRight className="w-5 h-5 text-slate-400 group-hover:text-[#169B42] shrink-0 mt-1 transition-transform group-hover:translate-x-0.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onSelectWriter}
+            className="w-full text-left p-4 rounded-xl border-2 border-slate-200 hover:border-[#D96802] hover:bg-amber-50/60 transition-all group flex items-start justify-between gap-4"
+          >
+            <div className="flex items-start gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-[#FB920B] to-[#D96802] text-white flex items-center justify-center shrink-0 shadow-xs">
+                <SquarePen className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-display font-bold text-base text-slate-900 group-hover:text-[#B45309]">
+                  2. Register as a Writer
+                </div>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  For Company Writers receiving personnel medical bills and forwarding claims to Unit Administration. Requires Unit Admin / Staff approval.
+                </p>
+              </div>
+            </div>
+            <ArrowRight className="w-5 h-5 text-slate-400 group-hover:text-[#D96802] shrink-0 mt-1 transition-transform group-hover:translate-x-0.5" />
+          </button>
+
+          <div className="pt-2 flex justify-end">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============ WRITER REGISTRATION MODAL ============ */
+export interface RegisterWriterPayload {
+  cisfNo: string;
+  rank: string;
+  fullName: string;
+  coy: CoyName;
+  mobile: string;
+  email: string;
+  username: string;
+  password: string;
+  contactConsent: boolean;
+}
+
+interface RegisterWriterModalProps {
+  open: boolean;
+  onClose: () => void;
+  onSubmit: (payload: RegisterWriterPayload) => Promise<{ ok: boolean; error?: string }>;
+}
+
+export function RegisterWriterModal({ open, onClose, onSubmit }: RegisterWriterModalProps) {
+  const [cisfNo, setCisfNo] = useState('');
+  const [rank, setRank] = useState('');
+  const [fullName, setFullName] = useState('');
+  const [coy, setCoy] = useState<CoyName | ''>('');
+  const [mobile, setMobile] = useState('');
+  const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [contactConsent, setContactConsent] = useState(false);
+  const [showPwd, setShowPwd] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [submittedNotice, setSubmittedNotice] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const resetForm = () => {
+    setCisfNo('');
+    setRank('');
+    setFullName('');
+    setCoy('');
+    setMobile('');
+    setEmail('');
+    setUsername('');
+    setPassword('');
+    setConfirmPassword('');
+    setContactConsent(false);
+    setShowPwd(false);
+    setError(null);
+    setSubmittedNotice(null);
+  };
+
+  const handleClose = () => {
+    resetForm();
+    onClose();
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    const trimmedCisf = cisfNo.trim();
+    const trimmedRank = rank.trim();
+    const trimmedName = fullName.trim();
+    const trimmedMobile = mobile.trim();
+    const trimmedEmail = email.trim();
+    const trimmedUser = username.trim();
+
+    if (!/^\d{9}$/.test(trimmedCisf)) {
+      setError('CISF Number must be exactly 9 digits.');
+      return;
+    }
+    if (!trimmedRank || trimmedRank.length < 2) {
+      setError('Please enter your Rank.');
+      return;
+    }
+    if (!trimmedName || trimmedName.length < 2) {
+      setError('Please enter your Full Name.');
+      return;
+    }
+    if (!coy || !WRITER_COY_OPTIONS.includes(coy)) {
+      setError('Please select your Coy from the dropdown.');
+      return;
+    }
+    if (!isValidMobileInput(trimmedMobile)) {
+      setError('Enter a valid 10-digit Indian mobile number (e.g., 9876543210 or +919876543210).');
+      return;
+    }
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setError('Please enter a valid Email ID.');
+      return;
+    }
+    if (!/^[a-zA-Z0-9._-]{3,30}$/.test(trimmedUser)) {
+      setError('Username must be 3-30 characters (letters, numbers, dot, underscore, or hyphen).');
+      return;
+    }
+    const pwdErrors = validatePassword(password);
+    if (pwdErrors.length > 0) {
+      setError('Password must contain: ' + pwdErrors.join(', '));
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Password and Confirm Password do not match.');
+      return;
+    }
+    if (!contactConsent) {
+      setError('Please confirm consent to display your Name, Coy, and Mobile Number on the Home Page after approval.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await onSubmit({
+        cisfNo: trimmedCisf,
+        rank: trimmedRank,
+        fullName: trimmedName,
+        coy,
+        mobile: trimmedMobile,
+        email: trimmedEmail,
+        username: trimmedUser,
+        password,
+        contactConsent: true,
+      });
+      if (!res.ok) {
+        setError(res.error || 'Writer registration failed. Please review your details.');
+      } else {
+        setSubmittedNotice(
+          `Your Writer registration for ${trimmedName} (${coy}) has been submitted and is Pending Approval by Unit Administration.`
+        );
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+      onClick={handleClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="writer-reg-heading"
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-xl w-full overflow-hidden my-8"
+      >
+        <div className="px-6 py-4 bg-gradient-to-r from-[#FB920B] to-[#D96802] text-white flex items-center justify-between gap-3 border-b-4 border-[#FACC15]">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+              <SquarePen className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 id="writer-reg-heading" className="font-display text-lg font-extrabold leading-tight">
+                Writer Registration
+              </h3>
+              <p className="text-xs text-amber-50">
+                Company Writer Account (Subject to Unit Administration Approval)
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close Writer registration"
+            className="p-1.5 rounded-lg text-white/85 hover:text-white hover:bg-white/15 transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-6 max-h-[82vh] overflow-y-auto">
+          {submittedNotice ? (
+            <div className="space-y-4">
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex items-start gap-3">
+                <Clock className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-sm font-bold text-amber-900">
+                    Writer Registration Submitted (Pending Approval)
+                  </div>
+                  <p className="text-xs text-amber-900 mt-1 leading-relaxed">{submittedNotice}</p>
+                  <p className="text-xs text-amber-800 mt-2">
+                    You will be able to sign in via <strong>Writer Login</strong> once your request is approved.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleClose}
+                className="w-full bg-[#0B2347] hover:bg-[#102E5C] text-white py-2.5 rounded-lg text-sm font-semibold"
+              >
+                Return to Portal Home
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleSubmit} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                    CISF Number (9 Digits) <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={9}
+                    value={cisfNo}
+                    onChange={(e) => setCisfNo(e.target.value.replace(/\D/g, '').slice(0, 9))}
+                    required
+                    placeholder="e.g., 094512345"
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                    Rank <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={rank}
+                    onChange={(e) => setRank(e.target.value)}
+                    required
+                    placeholder="e.g., HC/GD, ASI/Min, Const/GD"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                    Full Name <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    required
+                    placeholder="e.g., Rajesh Kumar Sharma"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                    Coy <span className="text-red-600">*</span>
+                  </label>
+                  <select
+                    value={coy}
+                    onChange={(e) => setCoy(e.target.value as CoyName | '')}
+                    required
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:ring-2 focus:ring-amber-600 outline-none"
+                  >
+                    <option value="">-- Select Coy --</option>
+                    {WRITER_COY_OPTIONS.map((option) => (
+                      <option key={option} value={option}>
+                        {option}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                    Mobile Number <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="tel"
+                    value={mobile}
+                    onChange={(e) => setMobile(e.target.value)}
+                    required
+                    placeholder="e.g., 9876543210"
+                    className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                    Email ID <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    required
+                    placeholder="writer@example.com"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                  Username <span className="text-red-600">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  required
+                  autoComplete="username"
+                  placeholder="3-30 characters (letters, digits, . _ -)"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                  Password <span className="text-red-600">*</span>
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPwd ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                    autoComplete="new-password"
+                    placeholder="Create a strong password"
+                    className="w-full px-3 py-2 pr-10 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPwd((s) => !s)}
+                    aria-label={showPwd ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-2 p-0.5 text-slate-400 hover:text-slate-600"
+                  >
+                    {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <PasswordRequirements password={password} />
+
+              <div>
+                <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                  Confirm Password <span className="text-red-600">*</span>
+                </label>
+                <input
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  required
+                  autoComplete="new-password"
+                  placeholder="Re-enter password"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-600 outline-none"
+                />
+              </div>
+
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2">
+                <div className="flex items-start gap-2 text-xs text-amber-950 font-medium">
+                  <Building2 className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span>
+                    After approval, your Name, Coy, and Mobile Number will be displayed on the Portal Home Page for personnel assistance.
+                  </span>
+                </div>
+                <label className="flex items-start gap-2 text-xs text-slate-800 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={contactConsent}
+                    onChange={(e) => setContactConsent(e.target.checked)}
+                    required
+                    className="mt-0.5 rounded border-slate-300 text-amber-600 focus:ring-amber-600"
+                  />
+                  <span>
+                    I understand and consent to display my Name, Coy, and Mobile Number on the Home Page after approval.
+                  </span>
+                </label>
+              </div>
+
+              {error && (
+                <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-800 text-xs p-3 rounded-lg">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="flex-1 bg-[#D96802] hover:bg-[#B45309] disabled:opacity-60 text-white py-2 px-4 rounded-lg text-sm font-semibold"
+                >
+                  {submitting ? 'Submitting Writer Registration...' : 'Submit Writer Registration'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       </div>
     </div>
   );

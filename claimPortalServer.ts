@@ -15,11 +15,30 @@ import type {
   ClaimAnalyticsBreakdownItem,
   ClaimAnalyticsStatusKey,
   ClaimLockoutUnit,
+  ClaimPersonnelInfo,
   ClaimUnlockAuditEntry,
+  CoyMedicalClaimDetailItem,
+  CoyMedicalClaimStatusResponse,
+  CoyName,
+  CoyPersonnelClaimStatus,
+  CoyPersonnelClaimSummaryRow,
+  MedicalClaimItem,
+  MedicalClaimStatus,
   PendingBillStatus,
   PublicClaimAnalyticsResponse,
   PublicClaimSecuritySettings,
+  PublicWriterPendingUnitSummary,
+  WriterClaimStatus,
+  WriterReconciliationReviewItem,
+  WriterReconciliationSummaryCounters,
+  WriterReconciliationUncertaintyReason,
 } from './src/types/cghs.ts';
+import {
+  loadCoyNominalRollPersonnel,
+  normalizeCisfNineDigitsStrict,
+  normalizeCoyLabel,
+  type NominalRollEntry,
+} from './nominalRollServer.ts';
 
 export type ClaimImportMode = 'replace' | 'update';
 
@@ -1915,7 +1934,7 @@ export function parseMedicalClaimsExcel(
   };
 }
 
-export function formatClaimForClient(row: Record<string, unknown>, srNo: number) {
+export function formatClaimForClient(row: Record<string, unknown>, srNo: number): MedicalClaimItem {
   const claimed = roundCurrency(Math.max(0, Number(row.amount_claimed) || 0));
   const passed = roundCurrency(Math.max(0, Number(row.amount_passed) || 0));
   const pending = roundCurrency(Math.max(0, claimed - passed));
@@ -1952,11 +1971,25 @@ export function formatClaimForClient(row: Record<string, unknown>, srNo: number)
     hospitalName: String(row.hospital_name || ''),
     sourceRow: Number(row.source_row) || srNo,
     updatedAt: String(row.updated_at || row.created_at || ''),
+    sourceType: 'master',
   };
 }
 
-export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
-  const claims = rows.map((row, idx) => formatClaimForClient(row, idx + 1));
+export function summarizeClaimsForClient(
+  rows: Array<Record<string, unknown>>,
+  writerClaims: MedicalClaimItem[] = [],
+  fallbackPersonnel: ClaimPersonnelInfo | null = null,
+  verificationSource: 'master' | 'nominal_roll' = 'master'
+) {
+  const masterClaims = rows.map((row, idx) => formatClaimForClient(row, idx + 1));
+  const numberedWriterClaims = writerClaims.map((wc, idx) => ({
+    ...wc,
+    srNo: masterClaims.length + idx + 1,
+    subBillNo: '',
+    sourceType: 'writer' as const,
+  }));
+  const claims: MedicalClaimItem[] = [...masterClaims, ...numberedWriterClaims];
+
   let totalClaimed = 0;
   let totalPassed = 0;
   let totalPending = 0;
@@ -1966,7 +1999,7 @@ export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
   let pendingOnlyAmount = 0;
   let notPassedOnlyAmount = 0;
 
-  for (const c of claims) {
+  for (const c of masterClaims) {
     const isReturned = c.claimStatus === 'Returned';
     if (!isReturned) {
       totalClaimed = roundCurrency(totalClaimed + c.amountClaimed);
@@ -1985,17 +2018,41 @@ export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
     }
   }
 
-  const first = claims[0];
+  let writerPendingCount = 0;
+  let writerPendingAmount = 0;
+  let writerReturnedCount = 0;
+  for (const wc of numberedWriterClaims) {
+    if (wc.claimStatus === 'Returned' || wc.writerStatus === 'Returned') {
+      writerReturnedCount += 1;
+    } else {
+      writerPendingCount += 1;
+      writerPendingAmount = roundCurrency(writerPendingAmount + wc.amountClaimed);
+    }
+  }
+
+  const firstMaster = masterClaims[0];
+  const firstWriter = numberedWriterClaims[0];
+  const resolvedPersonnel: ClaimPersonnelInfo | null = firstMaster
+    ? {
+        cisfNo: firstMaster.cisfNo,
+        rank: firstMaster.rank,
+        name: firstMaster.personnelName,
+      }
+    : fallbackPersonnel
+      ? fallbackPersonnel
+      : firstWriter
+        ? {
+            cisfNo: firstWriter.cisfNo,
+            rank: firstWriter.rank,
+            name: firstWriter.personnelName,
+          }
+        : null;
+
   return {
-    personnel: first
-      ? {
-          cisfNo: first.cisfNo,
-          rank: first.rank,
-          name: first.personnelName,
-        }
-      : null,
+    personnel: resolvedPersonnel,
     summary: {
-      totalClaims: claims.length,
+      totalClaims: masterClaims.length + numberedWriterClaims.length,
+      masterClaimsCount: masterClaims.length,
       totalClaimed,
       totalPassed,
       totalPending,
@@ -2004,6 +2061,11 @@ export function summarizeClaimsForClient(rows: Array<Record<string, unknown>>) {
       notPassedOnlyCount,
       pendingOnlyAmount,
       notPassedOnlyAmount,
+      writerClaimsCount: numberedWriterClaims.length,
+      writerPendingCount,
+      writerPendingAmount,
+      writerReturnedCount,
+      verificationSource,
     },
     claims,
   };
@@ -4355,6 +4417,42 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         device: 'Web Browser',
       });
 
+      // Automatically reconcile eligible 1-to-1 Accepted Writer claims with this Master Excel batch
+      let reconciliationSummary: {
+        autoReconciledCount: number;
+        queuedForConfirmationCount: number;
+      } | null = null;
+      try {
+        const { data: reconData, error: reconErr } = await admin.rpc(
+          'reconcile_writer_claims_with_master',
+          {
+            p_staff_user_id: scope.uid,
+            p_target_batch_id: batchId,
+          }
+        );
+        if (!reconErr && reconData && typeof reconData === 'object') {
+          const rObj = reconData as {
+            autoReconciledCount?: number;
+            queuedForConfirmationCount?: number;
+          };
+          const autoReconciledCount = Number(rObj.autoReconciledCount) || 0;
+          const queuedForConfirmationCount = Number(rObj.queuedForConfirmationCount) || 0;
+          reconciliationSummary = { autoReconciledCount, queuedForConfirmationCount };
+          if (autoReconciledCount > 0) {
+            warnings.push(
+              `${autoReconciledCount} Coy Writer accepted claim(s) were automatically reconciled with this Master Register upload.`
+            );
+          }
+          if (queuedForConfirmationCount > 0) {
+            warnings.push(
+              `${queuedForConfirmationCount} potential Coy Writer match(es) require Staff Confirmation under Forwarded Applications.`
+            );
+          }
+        }
+      } catch {
+        // Non-fatal if unified reconciliation SQL migration has not been applied yet
+      }
+
       const liveStats = await fetchLiveClaimPortalStats(admin);
       const approvableExceptionCount = importResult.combinedRejectedRows.filter(
         (r) => r.canApproveException
@@ -4378,6 +4476,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         approvableExceptionCount,
         storageSaved: Boolean(storagePath),
         warnings,
+        reconciliation: reconciliationSummary,
         rejectedRows: importResult.combinedRejectedRows.slice(0, 5000),
         stats: liveStats,
         historyEntry: {
@@ -5353,10 +5452,19 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
   );
 
   // ---------- AUTHENTICATED USER & SHARED CLAIM REGISTER ENDPOINTS ----------
+  const rejectWriterFromClaimRegister = (req: ClaimPortalAuthedRequest, res: Response, next: NextFunction) => {
+    if (req.sbAuth?.profile.role === 'writer') {
+      res.status(403).json({ error: 'Access denied. Writers cannot access Claim Register Upload.' });
+      return;
+    }
+    next();
+  };
+
   app.post(
     '/api/claims/register/preview',
     setNoStore,
     requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
     async (req: ClaimPortalAuthedRequest, res: Response) => {
       await handlePreviewRequest(req, res, req.sbAuth!.profile.role !== 'admin');
     }
@@ -5366,6 +5474,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     '/api/claims/register/import',
     setNoStore,
     requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
     async (req: ClaimPortalAuthedRequest, res: Response) => {
       await handleImportRequest(req, res, req.sbAuth!.profile.role !== 'admin');
     }
@@ -5375,6 +5484,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     '/api/claims/register/approve-exceptions',
     setNoStore,
     requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
     async (req: ClaimPortalAuthedRequest, res: Response) => {
       await handleApproveExceptionsRequest(req, res, req.sbAuth!.profile.role !== 'admin');
     }
@@ -5384,6 +5494,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     '/api/claims/register/history',
     setNoStore,
     requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
     async (req: ClaimPortalAuthedRequest, res: Response) => {
       await handleHistoryRequest(req, res, req.sbAuth!.profile.role !== 'admin');
     }
@@ -5883,6 +5994,507 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
   });
 
+  // Helper: fetch and match personnel credentials against Nominal Roll account hashes (service_role only)
+  async function findMatchedNominalRollForCredentials(
+    admin: SupabaseClient,
+    normCisf: string,
+    normAccount: string,
+    serviceRoleKey?: string
+  ): Promise<{
+    matched: boolean;
+    personnel: ClaimPersonnelInfo | null;
+    activeMatchHash: string;
+  }> {
+    const cisfVariants = buildCisfLookupVariants(normCisf);
+    if (cisfVariants.length === 0) {
+      return { matched: false, personnel: null, activeMatchHash: '' };
+    }
+
+    let nominalRows: Array<Record<string, unknown>> = [];
+    const { data, error } = await admin
+      .from('nominal_roll')
+      .select('cisf_no, rank, full_name, account_hash, masked_account')
+      .in('cisf_no', cisfVariants);
+
+    if (!error) {
+      nominalRows = (data || []) as Array<Record<string, unknown>>;
+    } else if (isMissingClaimColumnOrTableError(error) || isMissingClaimTableError(error)) {
+      const { data: workRows } = await admin
+        .from('user_work')
+        .select('id, content')
+        .in(
+          'id',
+          cisfVariants.map((v) => `__nominal_roll__::${v}`)
+        );
+      for (const w of (workRows || []) as Array<{ content?: Record<string, unknown> }>) {
+        if (w.content && typeof w.content === 'object') {
+          nominalRows.push({
+            cisf_no: w.content.cisfNo,
+            rank: w.content.rank,
+            full_name: w.content.fullName,
+            account_hash: w.content.accountHash || '',
+          });
+        }
+      }
+    } else {
+      throw error;
+    }
+
+    const scopedNominal = nominalRows.filter(
+      (r) =>
+        doesRowCisfMatchInput(r.cisf_no, normCisf) &&
+        String(r.account_hash || '').trim() !== ''
+    );
+    if (scopedNominal.length === 0) {
+      return { matched: false, personnel: null, activeMatchHash: '' };
+    }
+
+    const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
+    const directMatch = scopedNominal.find((r) =>
+      constantTimeHexEqual(String(r.account_hash || ''), primaryAccountHash)
+    );
+    if (directMatch) {
+      return {
+        matched: true,
+        personnel: {
+          cisfNo: String(directMatch.cisf_no || normCisf),
+          rank: String(directMatch.rank || '-'),
+          name: String(directMatch.full_name || ''),
+        },
+        activeMatchHash: String(directMatch.account_hash || primaryAccountHash),
+      };
+    }
+
+    const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
+    const candidateAccountsSet = new Set<string>([normAccount]);
+    if (/^0+[A-Z0-9]{6,}$/.test(normAccount)) {
+      const strippedAcct = normAccount.replace(/^0+/, '');
+      if (strippedAcct.length >= 6) candidateAccountsSet.add(strippedAcct);
+    }
+    if (/^[0-9]{6,17}$/.test(normAccount)) {
+      for (let padLen = normAccount.length + 1; padLen <= 18; padLen++) {
+        candidateAccountsSet.add(normAccount.padStart(padLen, '0'));
+      }
+    }
+    const candidateHashes: string[] = [];
+    for (const cisfCandidate of Array.from(
+      new Set([normCisf, ...scopedNominal.map((r) => normalizeCisfNo(String(r.cisf_no || '')))].filter(Boolean))
+    )) {
+      for (const acctCandidate of candidateAccountsSet) {
+        for (const secretCandidate of candidateSecrets) {
+          candidateHashes.push(
+            hashAccountNoWithSecret(cisfCandidate, acctCandidate, secretCandidate)
+          );
+        }
+      }
+    }
+
+    for (const row of scopedNominal) {
+      const storedHash = String(row.account_hash || '');
+      const matchingHash = candidateHashes.find((cand) =>
+        constantTimeHexEqual(storedHash, cand)
+      );
+      if (matchingHash) {
+        return {
+          matched: true,
+          personnel: {
+            cisfNo: String(row.cisf_no || normCisf),
+            rank: String(row.rank || '-'),
+            name: String(row.full_name || ''),
+          },
+          activeMatchHash: storedHash,
+        };
+      }
+    }
+
+    return { matched: false, personnel: null, activeMatchHash: '' };
+  }
+
+  async function verifyNominalRollSessionHash(
+    admin: SupabaseClient,
+    verifiedSub: string,
+    verifiedAh: string
+  ): Promise<ClaimPersonnelInfo | null> {
+    const cisfVariants = buildCisfLookupVariants(verifiedSub);
+    if (cisfVariants.length === 0 || !verifiedAh) return null;
+
+    const { data, error } = await admin
+      .from('nominal_roll')
+      .select('cisf_no, rank, full_name, account_hash')
+      .in('cisf_no', cisfVariants);
+
+    if (!error) {
+      for (const row of (data || []) as Array<Record<string, unknown>>) {
+        if (
+          doesRowCisfMatchInput(row.cisf_no, verifiedSub) &&
+          constantTimeHexEqual(String(row.account_hash || ''), verifiedAh)
+        ) {
+          return {
+            cisfNo: String(row.cisf_no || verifiedSub),
+            rank: String(row.rank || '-'),
+            name: String(row.full_name || ''),
+          };
+        }
+      }
+      return null;
+    }
+
+    if (isMissingClaimColumnOrTableError(error) || isMissingClaimTableError(error)) {
+      const { data: workRows } = await admin
+        .from('user_work')
+        .select('id, content')
+        .in(
+          'id',
+          cisfVariants.map((v) => `__nominal_roll__::${v}`)
+        );
+      for (const w of (workRows || []) as Array<{ content?: Record<string, unknown> }>) {
+        const c = w.content;
+        if (!c || typeof c !== 'object') continue;
+        if (
+          doesRowCisfMatchInput(c.cisfNo, verifiedSub) &&
+          constantTimeHexEqual(String(c.accountHash || ''), verifiedAh)
+        ) {
+          return {
+            cisfNo: String(c.cisfNo || verifiedSub),
+            rank: String(c.rank || '-'),
+            name: String(c.fullName || ''),
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function expandWriterAppClaimItems(appRow: Record<string, unknown>): Array<{
+    claimId: string;
+    itemId: string;
+    cisfNo: string;
+    rank: string;
+    personnelName: string;
+    hospitalName: string;
+    patientRelation: string;
+    amountClaimed: number;
+  }> {
+    const appId = String(appRow.id || '').trim();
+    if (!appId) return [];
+
+    const rawItems = Array.isArray(appRow.claim_items) ? appRow.claim_items : [];
+    const normalizedSource =
+      rawItems.length > 0
+        ? rawItems
+        : [
+            {
+              id: `${appId}-1`,
+              cisfNo: appRow.cisf_no,
+              rank: appRow.rank,
+              personnelName: appRow.personnel_name,
+              hospitalName: appRow.hospital_name,
+              patientRelation: appRow.patient_relation || 'Self',
+              amountClaimed: appRow.amount_claimed,
+            },
+          ];
+
+    const seenItemIds = new Set<string>();
+    const results: Array<{
+      claimId: string;
+      itemId: string;
+      cisfNo: string;
+      rank: string;
+      personnelName: string;
+      hospitalName: string;
+      patientRelation: string;
+      amountClaimed: number;
+    }> = [];
+
+    normalizedSource.forEach((raw, idx) => {
+      if (!raw || typeof raw !== 'object') return;
+      const obj = raw as Record<string, unknown>;
+      const ord = idx + 1;
+      const baseId = String(obj.id || `${appId}-${ord}`).trim() || `${appId}-${ord}`;
+      const effectiveItemId = seenItemIds.has(baseId) ? `${baseId}-${ord}` : baseId;
+      seenItemIds.add(effectiveItemId);
+
+      const cisfNo = normalizeCisfNo(String(obj.cisfNo || obj.cisf_no || ''));
+      const amountClaimed = roundCurrency(
+        Math.max(0, Number(obj.amountClaimed ?? obj.amount_claimed ?? 0) || 0)
+      );
+      if (!cisfNo || amountClaimed <= 0) return;
+
+      results.push({
+        claimId: `${appId}::${effectiveItemId}`,
+        itemId: effectiveItemId,
+        cisfNo,
+        rank: String(obj.rank || appRow.rank || '-').trim() || '-',
+        personnelName: String(
+          obj.personnelName || obj.personnel_name || appRow.personnel_name || ''
+        ).trim(),
+        hospitalName: String(
+          obj.hospitalName || obj.hospital_name || appRow.hospital_name || ''
+        ).trim(),
+        patientRelation:
+          String(
+            obj.patientRelation || obj.patient_relation || appRow.patient_relation || 'Self'
+          ).trim() || 'Self',
+        amountClaimed,
+      });
+    });
+
+    return results;
+  }
+
+  function extractWriterReturnReason(appRow: Record<string, unknown>): string {
+    const direct = String(appRow.unit_remarks || '').trim();
+    if (direct) return direct;
+    const history = Array.isArray(appRow.status_history) ? appRow.status_history : [];
+    for (let i = history.length - 1; i >= 0; i--) {
+      const entry = history[i];
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      if (String(rec.status || '') === 'Returned') {
+        const msg = String(rec.remarks || '').trim();
+        if (msg) return msg;
+      }
+    }
+    return 'Returned by Unit Administration';
+  }
+
+  function formatWriterCoyLabel(rawCoy: unknown): string {
+    const cleaned = String(rawCoy || '').trim().replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+    return cleaned;
+  }
+
+  async function resolveMissingWriterCoyMap(
+    admin: SupabaseClient,
+    apps: Array<Record<string, unknown>>
+  ): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const missingUserIds = Array.from(
+      new Set(
+        apps
+          .filter((a) => !String(a.writer_coy || '').trim() && String(a.writer_user_id || '').trim())
+          .map((a) => String(a.writer_user_id || '').trim())
+      )
+    );
+    if (missingUserIds.length === 0) return out;
+    try {
+      const { data: profRows } = await admin
+        .from('profiles')
+        .select('id, coy')
+        .in('id', missingUserIds);
+      for (const p of (profRows || []) as Array<{ id?: string; coy?: string }>) {
+        const pid = String(p.id || '').trim();
+        const pcoy = String(p.coy || '').trim();
+        if (pid && pcoy) out.set(pid, pcoy);
+      }
+    } catch {
+      // ignore non-fatal profile lookup failure
+    }
+    return out;
+  }
+
+  async function hydrateWriterFallbackClaimItems(
+    admin: SupabaseClient,
+    apps: Array<Record<string, unknown>>
+  ): Promise<void> {
+    const needApps = apps.filter(
+      (a) =>
+        (!Array.isArray(a.claim_items) || a.claim_items.length === 0) &&
+        String(a.id || '').trim() !== ''
+    );
+    if (needApps.length === 0) return;
+    try {
+      const workIds = needApps.map((a) => `__writer_claim_items__::${String(a.id || '').trim()}`);
+      for (let i = 0; i < workIds.length; i += 200) {
+        const { data: itemRows } = await admin
+          .from('user_work')
+          .select('id, content')
+          .in('id', workIds.slice(i, i + 200));
+        const byAppId = new Map<string, unknown[]>();
+        for (const w of (itemRows || []) as Array<{ id?: string; content?: Record<string, unknown> }>) {
+          const wId = String(w.id || '');
+          const appId = wId.startsWith('__writer_claim_items__::')
+            ? wId.slice('__writer_claim_items__::'.length)
+            : '';
+          if (appId && w.content && Array.isArray(w.content.claimItems)) {
+            byAppId.set(appId, w.content.claimItems);
+          }
+        }
+        for (const app of needApps) {
+          const found = byAppId.get(String(app.id || '').trim());
+          if (found && found.length > 0) {
+            app.claim_items = found;
+          }
+        }
+      }
+    } catch {
+      // ignore non-fatal fallback hydration error
+    }
+  }
+
+  async function loadUnreconciledWriterClaimsForCisf(
+    admin: SupabaseClient,
+    normCisf: string
+  ): Promise<MedicalClaimItem[]> {
+    const cisfVariants = buildCisfLookupVariants(normCisf);
+    if (cisfVariants.length === 0) return [];
+
+    const visibleStatuses: WriterClaimStatus[] = [
+      'Forwarded',
+      'Under Review',
+      'Accepted',
+      'Returned',
+    ];
+
+    const appMap = new Map<string, Record<string, unknown>>();
+    const [topRes, ...itemQueries] = await Promise.all([
+      admin
+        .from('writer_claims')
+        .select('*')
+        .in('status', visibleStatuses)
+        .in('cisf_no', cisfVariants),
+      ...cisfVariants.map((variant) =>
+        admin
+          .from('writer_claims')
+          .select('*')
+          .in('status', visibleStatuses)
+          .contains('claim_items', [{ cisfNo: variant }])
+      ),
+    ]);
+
+    if (!topRes.error) {
+      for (const row of (topRes.data || []) as Array<Record<string, unknown>>) {
+        const id = String(row.id || '');
+        if (id) appMap.set(id, row);
+      }
+      for (const qRes of itemQueries) {
+        if (!qRes.error) {
+          for (const row of (qRes.data || []) as Array<Record<string, unknown>>) {
+            const id = String(row.id || '');
+            if (id) appMap.set(id, row);
+          }
+        }
+      }
+    } else if (isMissingClaimTableError(topRes.error)) {
+      const { data: workRows } = await admin
+        .from('user_work')
+        .select('id, content, updated_at')
+        .ilike('id', '__writer_claim__::%');
+      for (const w of (workRows || []) as Array<{ content?: Record<string, unknown> }>) {
+        const c = w.content;
+        if (!c || typeof c !== 'object') continue;
+        const status = String(c.status || '') as WriterClaimStatus;
+        if (!visibleStatuses.includes(status)) continue;
+        appMap.set(String(c.id || ''), {
+          id: c.id,
+          writer_user_id: c.writerUserId ?? c.writer_user_id,
+          writer_coy: c.writerCoy ?? c.writer_coy,
+          writer_name: c.writerName ?? c.writer_name,
+          cisf_no: c.cisfNo ?? c.cisf_no,
+          rank: c.rank,
+          personnel_name: c.personnelName ?? c.personnel_name,
+          hospital_name: c.hospitalName ?? c.hospital_name,
+          patient_relation: c.patientRelation ?? c.patient_relation,
+          amount_claimed: c.amountClaimed ?? c.amount_claimed,
+          claim_items: c.claimItems ?? c.claim_items,
+          status: c.status,
+          unit_remarks: c.unitRemarks ?? c.unit_remarks,
+          status_history: c.statusHistory ?? c.status_history,
+          forwarded_at: c.forwardedAt ?? c.forwarded_at,
+          created_at: c.createdAt ?? c.created_at,
+          updated_at: c.updatedAt ?? c.updated_at,
+        });
+      }
+    } else {
+      throw topRes.error;
+    }
+
+    if (appMap.size === 0) return [];
+
+    const appsRaw = Array.from(appMap.values());
+    await hydrateWriterFallbackClaimItems(admin, appsRaw);
+    const fallbackProfileCoyMap = await resolveMissingWriterCoyMap(admin, appsRaw);
+
+    // Exclude already-reconciled claim_ids so Master Register and Writer claims never double-display
+    const reconciledIds = new Set<string>();
+    const { data: reconRows, error: reconErr } = await admin
+      .from('writer_claim_reconciliations')
+      .select('claim_id')
+      .in('cisf_no_norm', cisfVariants);
+    if (!reconErr) {
+      for (const rec of (reconRows || []) as Array<{ claim_id?: string }>) {
+        if (rec.claim_id) reconciledIds.add(String(rec.claim_id));
+      }
+    } else if (!isMissingClaimTableError(reconErr)) {
+      throw reconErr;
+    }
+
+    const apps = appsRaw.sort((a, b) => {
+      const ta = Date.parse(String(a.forwarded_at || a.updated_at || a.created_at || '')) || 0;
+      const tb = Date.parse(String(b.forwarded_at || b.updated_at || b.created_at || '')) || 0;
+      return tb - ta;
+    });
+
+    const unifiedItems: MedicalClaimItem[] = [];
+    for (const app of apps) {
+      const appStatus = String(app.status || 'Forwarded') as WriterClaimStatus;
+      const rawCoy =
+        String(app.writer_coy || '').trim() ||
+        fallbackProfileCoyMap.get(String(app.writer_user_id || '').trim()) ||
+        '';
+      const actualCoyName = formatWriterCoyLabel(rawCoy);
+      const isReturned = appStatus === 'Returned';
+      const mappedStatus: MedicalClaimStatus =
+        appStatus === 'Accepted'
+          ? 'Accepted by Unit'
+          : appStatus === 'Under Review'
+            ? 'Pending Verification'
+            : appStatus === 'Returned'
+              ? 'Returned'
+              : 'Forwarded';
+      const dynamicRemarks = isReturned
+        ? extractWriterReturnReason(app)
+        : actualCoyName
+          ? `Forwarded by ${actualCoyName}.`
+          : 'Forwarded by Writer.';
+      const updatedAt = String(app.forwarded_at || app.updated_at || app.created_at || '');
+
+      const expanded = expandWriterAppClaimItems(app);
+      for (const item of expanded) {
+        if (!doesRowCisfMatchInput(item.cisfNo, normCisf)) continue;
+        if (reconciledIds.has(item.claimId)) continue;
+
+        unifiedItems.push({
+          id: item.claimId,
+          srNo: 0,
+          subBillNo: '',
+          cisfNo: item.cisfNo,
+          rank: item.rank,
+          personnelName: item.personnelName,
+          patientRelation: item.patientRelation,
+          amountClaimed: item.amountClaimed,
+          amountPassed: 0,
+          amountPending: isReturned ? 0 : item.amountClaimed,
+          claimStatus: mappedStatus,
+          pendingStatus: mappedStatus,
+          pendingOrNotPassedAmount: isReturned ? 0 : item.amountClaimed,
+          amountClassification: isReturned ? 'Returned' : item.amountClaimed > 0 ? 'Pending' : 'None',
+          includeInPendingSection: !isReturned && item.amountClaimed > 0,
+          claimRef: actualCoyName ? `Coy Forwarded (${actualCoyName})` : 'Coy Forwarded',
+          remarks: dynamicRemarks,
+          hospitalName: item.hospitalName,
+          sourceRow: 0,
+          updatedAt,
+          sourceType: 'writer',
+          writerCoy: actualCoyName,
+          writerStatus: appStatus,
+          isReconciled: false,
+        });
+      }
+    }
+
+    return unifiedItems;
+  }
+
   // ---------- PUBLIC PERSONNEL VERIFICATION ("Check Your Medical Claim Status") ----------
   app.post('/api/claims/verify', setNoStore, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
@@ -5946,14 +6558,32 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           };
         }
 
-        const { matchedRows, activeMatchHash } = await findMatchedClaimRowsForCredentials(
+        const { scopedRows, matchedRows, activeMatchHash } = await findMatchedClaimRowsForCredentials(
           admin,
           normCisf,
           normAccount,
           serviceRoleKey
         );
 
-        if (matchedRows.length === 0) {
+        const existsInMasterRegister = scopedRows.length > 0;
+        let nominalMatch: {
+          matched: boolean;
+          personnel: ClaimPersonnelInfo | null;
+          activeMatchHash: string;
+        } = { matched: false, personnel: null, activeMatchHash: '' };
+
+        // Strictly verify against Nominal Roll ONLY when the individual is NOT in the Master Medical Register.
+        // Never allow Nominal Roll to bypass a failed Master Register verification.
+        if (!existsInMasterRegister) {
+          nominalMatch = await findMatchedNominalRollForCredentials(
+            admin,
+            normCisf,
+            normAccount,
+            serviceRoleKey
+          );
+        }
+
+        if (matchedRows.length === 0 && !nominalMatch.matched) {
           const outcome = await recordClaimVerifyOutcome(
             admin,
             cisfTrackerKey,
@@ -6013,13 +6643,23 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         const matchedHashes = Array.from(
           new Set(matchedRows.map((r) => String(r.account_hash || '')).filter(Boolean))
         );
-        const tokenHashBind = matchedHashes[0] || activeMatchHash;
+        const tokenHashBind =
+          matchedHashes[0] || activeMatchHash || nominalMatch.activeMatchHash;
         const { token, expiresAt } = signClaimSessionToken(
           normCisf,
           tokenHashBind,
           serviceRoleKey
         );
-        const { personnel, summary, claims } = summarizeClaimsForClient(matchedRows);
+
+        const writerClaims = await loadUnreconciledWriterClaimsForCisf(admin, normCisf);
+        const verificationSource: 'master' | 'nominal_roll' =
+          matchedRows.length > 0 ? 'master' : 'nominal_roll';
+        const { personnel, summary, claims } = summarizeClaimsForClient(
+          matchedRows,
+          writerClaims,
+          nominalMatch.personnel,
+          verificationSource
+        );
 
         return {
           status: 200 as const,
@@ -6062,18 +6702,31 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
     try {
       const allForCisf = await loadClaimsForCisf(admin, verified.sub);
-      const rows = allForCisf.filter(
-        (r) =>
-          doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub) &&
-          constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
+      const scopedMasterRows = allForCisf.filter((r) =>
+        doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub)
       );
+      const rows = scopedMasterRows.filter((r) =>
+        constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
+      );
+      const nominalPerson =
+        scopedMasterRows.length === 0
+          ? await verifyNominalRollSessionHash(admin, verified.sub, verified.ah)
+          : null;
 
-      if (rows.length === 0) {
+      if (rows.length === 0 && !nominalPerson) {
         res.status(404).json({ error: 'No claim records found for the verified personnel.' });
         return;
       }
 
-      const { personnel, summary, claims } = summarizeClaimsForClient(rows);
+      const writerClaims = await loadUnreconciledWriterClaimsForCisf(admin, verified.sub);
+      const verificationSource: 'master' | 'nominal_roll' =
+        rows.length > 0 ? 'master' : 'nominal_roll';
+      const { personnel, summary, claims } = summarizeClaimsForClient(
+        rows,
+        writerClaims,
+        nominalPerson,
+        verificationSource
+      );
 
       res.json({
         ok: true,
@@ -6114,26 +6767,447 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
     try {
       const allForCisf = await loadClaimsForCisf(admin, verified.sub);
-      const rows = allForCisf.filter(
-        (r) =>
-          doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub) &&
-          constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
+      const scopedMasterRows = allForCisf.filter((r) =>
+        doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub)
       );
+      const rows = scopedMasterRows.filter((r) =>
+        constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
+      );
+      const nominalPerson =
+        scopedMasterRows.length === 0
+          ? await verifyNominalRollSessionHash(admin, verified.sub, verified.ah)
+          : null;
 
-      const idx = rows.findIndex((r) => String(r.id || '') === claimId);
-      if (idx === -1) {
+      if (rows.length === 0 && !nominalPerson) {
         res.status(404).json({ error: 'Claim record not found for your verified session.' });
         return;
       }
 
-      const claim = formatClaimForClient(rows[idx], idx + 1);
+      const writerClaims = await loadUnreconciledWriterClaimsForCisf(admin, verified.sub);
+      const { claims } = summarizeClaimsForClient(
+        rows,
+        writerClaims,
+        nominalPerson,
+        rows.length > 0 ? 'master' : 'nominal_roll'
+      );
 
-      res.json({ ok: true, claim });
+      const matchedClaim = claims.find((c) => c.id === claimId);
+      if (!matchedClaim) {
+        res.status(404).json({ error: 'Claim record not found for your verified session.' });
+        return;
+      }
+
+      res.json({ ok: true, claim: matchedClaim });
     } catch (err) {
       console.error('Claim detail fetch error:', err);
       res.status(500).json({ error: 'Unable to fetch claim details.' });
     }
   });
+
+  // ---------- STAFF: WRITER RECONCILIATION SUMMARY & CONFIRMATION QUEUE ----------
+  app.get(
+    '/api/writer/claims/reconciliation-summary',
+    setNoStore,
+    requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
+    async (_req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({ error: 'Reconciliation service is temporarily unavailable.' });
+        return;
+      }
+
+      try {
+        const visibleStatuses: WriterClaimStatus[] = [
+          'Forwarded',
+          'Under Review',
+          'Accepted',
+          'Returned',
+        ];
+        const { data: wcRows, error: wcErr } = await admin
+          .from('writer_claims')
+          .select('*')
+          .in('status', visibleStatuses);
+
+        if (wcErr && !isMissingClaimTableError(wcErr)) {
+          throw wcErr;
+        }
+
+        let apps: Array<Record<string, unknown>> = [];
+        if (!wcErr) {
+          apps = (wcRows || []) as Array<Record<string, unknown>>;
+        } else if (isMissingClaimTableError(wcErr)) {
+          const { data: workRows } = await admin
+            .from('user_work')
+            .select('id, content, updated_at')
+            .ilike('id', '__writer_claim__::%');
+          for (const w of (workRows || []) as Array<{ content?: Record<string, unknown> }>) {
+            const c = w.content;
+            if (!c || typeof c !== 'object') continue;
+            const status = String(c.status || '') as WriterClaimStatus;
+            if (!visibleStatuses.includes(status)) continue;
+            apps.push({
+              id: c.id,
+              writer_user_id: c.writerUserId ?? c.writer_user_id,
+              writer_coy: c.writerCoy ?? c.writer_coy,
+              writer_name: c.writerName ?? c.writer_name,
+              writer_username: c.writerUsername ?? c.writer_username,
+              cisf_no: c.cisfNo ?? c.cisf_no,
+              rank: c.rank,
+              personnel_name: c.personnelName ?? c.personnel_name,
+              hospital_name: c.hospitalName ?? c.hospital_name,
+              patient_relation: c.patientRelation ?? c.patient_relation,
+              amount_claimed: c.amountClaimed ?? c.amount_claimed,
+              claim_items: c.claimItems ?? c.claim_items,
+              status: c.status,
+              unit_remarks: c.unitRemarks ?? c.unit_remarks,
+              status_history: c.statusHistory ?? c.status_history,
+              forwarded_at: c.forwardedAt ?? c.forwarded_at,
+              created_at: c.createdAt ?? c.created_at,
+              updated_at: c.updatedAt ?? c.updated_at,
+            });
+          }
+        }
+
+        await hydrateWriterFallbackClaimItems(admin, apps);
+        const fallbackCoyMap = await resolveMissingWriterCoyMap(admin, apps);
+
+        const appById = new Map<string, Record<string, unknown>>();
+        const itemByClaimId = new Map<
+          string,
+          ReturnType<typeof expandWriterAppClaimItems>[number] & {
+            coy: string;
+            writerName: string;
+            forwardedAt: string;
+            status: WriterClaimStatus;
+          }
+        >();
+
+        let totalClaims = 0;
+        let activeClaimsCount = 0;
+        let acceptedClaimsCount = 0;
+        let pendingVerificationClaimsCount = 0;
+        let returnedClaimsCount = 0;
+        const uniquePersonnelSet = new Set<string>();
+
+        for (const app of apps) {
+          const appId = String(app.id || '');
+          if (!appId) continue;
+          appById.set(appId, app);
+          const appStatus = String(app.status || 'Forwarded') as WriterClaimStatus;
+          const rawCoy =
+            String(app.writer_coy || '').trim() ||
+            fallbackCoyMap.get(String(app.writer_user_id || '').trim()) ||
+            '';
+          const coy = formatWriterCoyLabel(rawCoy);
+          const writerName = String(app.writer_name || app.writer_username || '').trim();
+          const forwardedAt = String(app.forwarded_at || app.updated_at || app.created_at || '');
+          const items = expandWriterAppClaimItems(app);
+          for (const item of items) {
+            totalClaims += 1;
+            uniquePersonnelSet.add(item.cisfNo);
+            if (appStatus === 'Returned') {
+              returnedClaimsCount += 1;
+            } else {
+              activeClaimsCount += 1;
+              if (appStatus === 'Accepted') {
+                acceptedClaimsCount += 1;
+              } else {
+                pendingVerificationClaimsCount += 1;
+              }
+            }
+            itemByClaimId.set(item.claimId, {
+              ...item,
+              coy,
+              writerName,
+              forwardedAt,
+              status: appStatus,
+            });
+          }
+        }
+
+        // Lookup which unique forwarded personnel exist in Master Medical Register
+        const personnelNotInMasterSet = new Set<string>();
+        const uniquePersonnelList = Array.from(uniquePersonnelSet);
+        if (uniquePersonnelList.length > 0) {
+          const masterCisfFound = new Set<string>();
+          const lookupVariants = Array.from(
+            new Set(uniquePersonnelList.flatMap((c) => buildCisfLookupVariants(c)))
+          );
+          let medicalTableMissing = false;
+          for (let i = 0; i < lookupVariants.length; i += 250) {
+            const slice = lookupVariants.slice(i, i + 250);
+            const { data: mcCisfRows, error: mcErr } = await admin
+              .from('medical_claims')
+              .select('cisf_no_norm, cisf_no')
+              .in('cisf_no_norm', slice);
+            if (mcErr) {
+              if (!isMissingClaimTableError(mcErr)) throw mcErr;
+              medicalTableMissing = true;
+              break;
+            }
+            for (const mr of (mcCisfRows || []) as Array<Record<string, unknown>>) {
+              const norm = normalizeCisfNo(String(mr.cisf_no_norm || mr.cisf_no || ''));
+              if (norm) masterCisfFound.add(norm);
+            }
+          }
+
+          if (medicalTableMissing) {
+            const [adminBuckets, userBuckets] = await Promise.all([
+              fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+              fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+            ]);
+            for (const b of [...adminBuckets, ...userBuckets]) {
+              const bucketClaims = Array.isArray(b.content?.claims) ? b.content.claims : [];
+              for (const mc of bucketClaims) {
+                const norm = normalizeCisfNo(String(mc.cisf_no_norm || mc.cisf_no || ''));
+                if (norm) masterCisfFound.add(norm);
+              }
+            }
+          }
+
+          for (const cisf of uniquePersonnelList) {
+            const variants = buildCisfLookupVariants(cisf);
+            if (!variants.some((v) => masterCisfFound.has(v))) {
+              personnelNotInMasterSet.add(cisf);
+            }
+          }
+        }
+
+        const reconciledSet = new Set<string>();
+        const { data: reconRows, error: reconErr } = await admin
+          .from('writer_claim_reconciliations')
+          .select('claim_id');
+        if (!reconErr) {
+          for (const r of (reconRows || []) as Array<{ claim_id?: string }>) {
+            if (r.claim_id) reconciledSet.add(String(r.claim_id));
+          }
+        } else if (!isMissingClaimTableError(reconErr)) {
+          throw reconErr;
+        }
+
+        let reconciledClaimsCount = 0;
+        let unreconciledActiveCount = 0;
+        for (const [claimId, meta] of itemByClaimId.entries()) {
+          if (meta.status === 'Returned') continue;
+          if (reconciledSet.has(claimId)) {
+            reconciledClaimsCount += 1;
+          } else {
+            unreconciledActiveCount += 1;
+          }
+        }
+
+        const pendingReviews: WriterReconciliationReviewItem[] = [];
+        const { data: revRows, error: revErr } = await admin
+          .from('writer_claim_reconciliation_reviews')
+          .select('*')
+          .eq('review_status', 'pending_staff_confirmation')
+          .order('created_at', { ascending: false })
+          .limit(100);
+
+        if (!revErr && Array.isArray(revRows) && revRows.length > 0) {
+          const masterKeys = Array.from(
+            new Set(
+              (revRows as Array<Record<string, unknown>>)
+                .map((r) => String(r.medical_claim_key || ''))
+                .filter(Boolean)
+            )
+          );
+          const masterByKey = new Map<string, Record<string, unknown>>();
+          for (let i = 0; i < masterKeys.length; i += 200) {
+            const { data: mcRows } = await admin
+              .from('medical_claims')
+              .select(
+                'claim_key, sub_bill_no, cisf_no, rank, personnel_name, hospital_name, patient_relation, amount_claimed, amount_passed, remarks, batch_id, created_at'
+              )
+              .in('claim_key', masterKeys.slice(i, i + 200));
+            for (const mc of (mcRows || []) as Array<Record<string, unknown>>) {
+              const k = String(mc.claim_key || '');
+              if (k) masterByKey.set(k, mc);
+            }
+          }
+
+          for (const r of revRows as Array<Record<string, unknown>>) {
+            const claimId = String(r.claim_id || '');
+            const masterKey = String(r.medical_claim_key || '');
+            const wItem = itemByClaimId.get(claimId);
+            const mRow = masterByKey.get(masterKey);
+            if (!wItem || !mRow) continue;
+
+            pendingReviews.push({
+              id: String(r.id || ''),
+              claimId,
+              applicationId: String(r.application_id || ''),
+              itemId: String(r.item_id || ''),
+              cisfNoNorm: String(r.cisf_no_norm || ''),
+              medicalClaimKey: masterKey,
+              medicalBatchId: String(r.medical_batch_id || ''),
+              uncertaintyReason: String(
+                r.uncertainty_reason || 'multiple_master_candidates'
+              ) as WriterReconciliationUncertaintyReason,
+              reviewStatus: 'pending_staff_confirmation',
+              createdAt: String(r.created_at || ''),
+              writerClaim: {
+                coy: wItem.coy,
+                writerName: wItem.writerName,
+                cisfNo: wItem.cisfNo,
+                rank: wItem.rank,
+                personnelName: wItem.personnelName,
+                hospitalName: wItem.hospitalName,
+                patientRelation: wItem.patientRelation,
+                amountClaimed: wItem.amountClaimed,
+                forwardedAt: wItem.forwardedAt,
+              },
+              masterClaim: {
+                subBillNo: String(mRow.sub_bill_no || ''),
+                cisfNo: String(mRow.cisf_no || ''),
+                rank: String(mRow.rank || '-'),
+                personnelName: String(mRow.personnel_name || ''),
+                hospitalName: String(mRow.hospital_name || ''),
+                patientRelation: String(mRow.patient_relation || 'Self'),
+                amountClaimed: roundCurrency(Number(mRow.amount_claimed) || 0),
+                amountPassed: roundCurrency(Number(mRow.amount_passed) || 0),
+                remarks: String(mRow.remarks || ''),
+                batchId: String(mRow.batch_id || ''),
+                createdAt: String(mRow.created_at || ''),
+              },
+            });
+          }
+        } else if (revErr && !isMissingClaimTableError(revErr)) {
+          throw revErr;
+        }
+
+        const summary: WriterReconciliationSummaryCounters = {
+          totalApplications: apps.length,
+          totalClaims,
+          activeClaimsCount,
+          acceptedClaimsCount,
+          pendingVerificationClaimsCount,
+          returnedClaimsCount,
+          reconciledClaimsCount,
+          unreconciledActiveCount,
+          uniquePersonnelForwarded: uniquePersonnelList.length,
+          personnelNotInMasterRegister: personnelNotInMasterSet.size,
+          pendingConfirmationCount: pendingReviews.length,
+        };
+
+        res.json({ ok: true, summary, pendingReviews });
+      } catch (err) {
+        console.error('Writer reconciliation summary error:', err);
+        res.status(500).json({ error: 'Unable to load Writer reconciliation summary.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/writer/claims/reconcile/run',
+    setNoStore,
+    requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({ error: 'Reconciliation service is temporarily unavailable.' });
+        return;
+      }
+      try {
+        const { data, error } = await admin.rpc('reconcile_writer_claims_with_master', {
+          p_staff_user_id: req.sbAuth!.uid,
+          p_target_batch_id: null,
+        });
+        if (error) {
+          if (isRpcMissingError(error)) {
+            res.status(503).json({
+              error:
+                'Database reconciliation RPC is not installed yet. Please execute supabase_unified_public_claim_status.sql.',
+            });
+            return;
+          }
+          throw error;
+        }
+        res.json({ ok: true, ...(typeof data === 'object' && data ? data : {}) });
+      } catch (err) {
+        console.error('Manual writer reconcile run error:', err);
+        res.status(500).json({ error: 'Failed to run Writer claim reconciliation.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/writer/claims/reconciliation-reviews/:reviewId/resolve',
+    setNoStore,
+    requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const reviewId = String(req.params.reviewId || '').trim();
+      const decision = String((req.body as { decision?: string })?.decision || '')
+        .trim()
+        .toLowerCase();
+
+      if (!/^[0-9a-f-]{36}$/i.test(reviewId)) {
+        res.status(400).json({ error: 'Valid reconciliation review ID is required.' });
+        return;
+      }
+      if (decision !== 'confirm' && decision !== 'dismiss') {
+        res.status(400).json({ error: 'Decision must be "confirm" or "dismiss".' });
+        return;
+      }
+
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({ error: 'Reconciliation service is temporarily unavailable.' });
+        return;
+      }
+
+      try {
+        const { data, error } = await admin.rpc('resolve_writer_claim_reconciliation', {
+          p_review_id: reviewId,
+          p_decision: decision,
+          p_staff_user_id: req.sbAuth!.uid,
+        });
+        if (error) {
+          if (isRpcMissingError(error)) {
+            res.status(503).json({
+              error:
+                'Reconciliation confirmation RPC is not installed yet. Please execute supabase_unified_public_claim_status.sql.',
+            });
+            return;
+          }
+          throw error;
+        }
+
+        const resultObj = (data && typeof data === 'object' ? data : {}) as {
+          ok?: boolean;
+          error?: string;
+        };
+        if (resultObj.ok === false) {
+          res.status(400).json({
+            error: resultObj.error || 'Unable to resolve reconciliation candidate.',
+          });
+          return;
+        }
+
+        await admin.from('audit_logs').insert({
+          user_id: req.sbAuth!.uid,
+          username: req.sbAuth!.profile.username,
+          action:
+            decision === 'confirm'
+              ? 'WRITER_CLAIM_RECONCILIATION_CONFIRMED'
+              : 'WRITER_CLAIM_RECONCILIATION_DISMISSED',
+          details: `Staff ${decision}ed reconciliation review ${reviewId}`,
+          device: 'Web Browser',
+        });
+
+        res.json({ ok: true, ...resultObj });
+      } catch (err) {
+        console.error('Resolve reconciliation review error:', err);
+        res.status(500).json({ error: 'Failed to resolve reconciliation review.' });
+      }
+    }
+  );
 
   // ---------- PUBLIC AGGREGATE MEDICAL CLAIM ANALYTICS (NO PII / NO RAW ROWS) ----------
   app.get('/api/claims/analytics', setNoStore, async (req: Request, res: Response) => {
@@ -6194,6 +7268,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         availableMonths: [],
         summary: { totalClaims: 0, totalClaimed: 0, totalPassed: 0, totalPending: 0 },
         breakdown: [],
+        writerPendingUnitClaims: { count: 0, totalAmount: 0 },
         lastUpdated: null,
         source: 'Medical Register (Excel Upload)',
       } satisfies PublicClaimAnalyticsResponse);
@@ -6202,7 +7277,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
     try {
       // Strictly query minimal non-PII columns only
-      const [primaryRes, latestHistRes] = await Promise.all([
+      const [primaryRes, latestHistRes, writerPendingRes] = await Promise.all([
         fetchAllPrimaryMedicalClaims(
           admin,
           'claim_key, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at'
@@ -6223,6 +7298,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             return null;
           }
         })(),
+        fetchPendingUnitWriterClaimsAnalytics(admin, hydrateWriterFallbackClaimItems, {
+          year: yearFilter,
+          month: monthFilter,
+        }),
       ]);
 
       let sanitizedRows: AnalyticsClaimInputRow[] = [];
@@ -6291,12 +7370,209 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         latestHistoryTs || null
       );
 
+      if (writerPendingRes.years.length > 0) {
+        analytics.availableYears = Array.from(
+          new Set([...analytics.availableYears, ...writerPendingRes.years])
+        ).sort((a, b) => b - a);
+      }
+      if (writerPendingRes.months.length > 0) {
+        analytics.availableMonths = Array.from(
+          new Set([...(analytics.availableMonths || []), ...writerPendingRes.months])
+        ).sort((a, b) => a - b);
+      }
+      analytics.writerPendingUnitClaims = writerPendingRes.summary;
+
       res.json(analytics);
     } catch (err) {
       console.error('Public claim analytics error:', err);
       res.status(500).json({ error: 'Unable to load medical claim analytics at this time.' });
     }
   });
+
+  // ---------- WRITER READ-ONLY COY MEDICAL CLAIM STATUS & DASHBOARD ----------
+  app.get(
+    '/api/writer/coy-claim-status',
+    setNoStore,
+    requireSupabaseAuth,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const auth = req.sbAuth!;
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      const reader = admin || auth.client;
+
+      const assignedCoy = normalizeCoyLabel((auth.profile as { coy?: unknown }).coy);
+      if (auth.profile.role !== 'writer' || auth.profile.status !== 'active' || !assignedCoy) {
+        try {
+          await reader.from('audit_logs').insert({
+            user_id: auth.uid,
+            username: auth.profile.username,
+            action: 'UNAUTHORIZED_COY_CLAIMS_ACCESS',
+            details: `Denied Coy Medical Claim Status access to ${auth.profile.username} (role=${auth.profile.role}, status=${auth.profile.status})`,
+            device: 'Web Browser',
+          });
+        } catch {
+          // ignore non-fatal audit log error
+        }
+        res.status(403).json({
+          error: 'Access denied. Active Company Writer privileges with an assigned Coy are required.',
+        });
+        return;
+      }
+
+      // Enforce strict server-side Coy isolation — block any cross-Coy query attempts
+      const rawRequestedCoy = String(req.query.coy || '').trim();
+      if (rawRequestedCoy) {
+        const requestedCoy = normalizeCoyLabel(rawRequestedCoy);
+        if (!requestedCoy || requestedCoy !== assignedCoy) {
+          try {
+            await reader.from('audit_logs').insert({
+              user_id: auth.uid,
+              username: auth.profile.username,
+              action: 'UNAUTHORIZED_COY_CLAIMS_ACCESS',
+              details: `Writer ${auth.profile.username} (${assignedCoy}) attempted cross-Coy access for "${rawRequestedCoy}"`,
+              device: 'Web Browser',
+            });
+          } catch {
+            // ignore non-fatal audit log error
+          }
+          res.status(403).json({
+            error: `Access denied. You are only authorized to view medical claim status for ${assignedCoy}.`,
+          });
+          return;
+        }
+      }
+
+      const rawYear = String(req.query.year ?? 'all').trim().toLowerCase();
+      let yearFilter: number | 'all' = 'all';
+      if (rawYear && rawYear !== 'all') {
+        if (!/^\d{4}$/.test(rawYear)) {
+          res.status(400).json({ error: 'Invalid calendar year filter.' });
+          return;
+        }
+        const parsedYear = Number(rawYear);
+        if (parsedYear < 2000 || parsedYear > 2100) {
+          res.status(400).json({ error: 'Invalid calendar year filter.' });
+          return;
+        }
+        yearFilter = parsedYear;
+      }
+
+      try {
+        const coyPersonnel = await loadCoyNominalRollPersonnel(reader, assignedCoy);
+
+        // Build lookup variants for all Coy CISF Nos. (preserves leading-zero and legacy matches)
+        const variantToCanonical = new Map<string, string>();
+        for (const p of coyPersonnel) {
+          const variants = buildCisfLookupVariants(p.cisfNo);
+          for (const v of variants) {
+            if (!variantToCanonical.has(v)) {
+              variantToCanonical.set(v, p.cisfNo);
+            }
+          }
+        }
+        const allVariants = Array.from(variantToCanonical.keys());
+
+        // Select ONLY non-account columns from medical_claims — NEVER account_hash
+        const rawClaims: Array<Record<string, unknown>> = [];
+        let primaryTableMissing = false;
+
+        if (allVariants.length > 0) {
+          const chunkSize = 250;
+          for (let i = 0; i < allVariants.length; i += chunkSize) {
+            const chunk = allVariants.slice(i, i + chunkSize);
+            let offset = 0;
+            const pageSize = 1000;
+            while (true) {
+              const { data, error } = await reader
+                .from('medical_claims')
+                .select(
+                  'id, claim_key, sub_bill_no, cisf_no, cisf_no_norm, rank, personnel_name, patient_relation, amount_claimed, amount_passed, claim_ref, claim_status_override, remarks, hospital_name, source_row, created_at, updated_at'
+                )
+                .in('cisf_no_norm', chunk)
+                .range(offset, offset + pageSize - 1);
+
+              if (error) {
+                if (isMissingClaimColumnOrTableError(error) || isMissingClaimTableError(error)) {
+                  primaryTableMissing = true;
+                  break;
+                }
+                throw error;
+              }
+              const batch = (data || []) as Array<Record<string, unknown>>;
+              rawClaims.push(...batch);
+              if (batch.length < pageSize) break;
+              offset += pageSize;
+            }
+            if (primaryTableMissing) break;
+          }
+
+          // Fallback to user_work buckets if primary medical_claims table is unavailable
+          if (primaryTableMissing) {
+            const [adminBuckets, userBuckets] = await Promise.all([
+              fallbackLoadClaimBuckets(reader, WORK_CLAIM_PREFIX),
+              fallbackLoadClaimBuckets(reader, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+            ]);
+            for (const bucket of [...adminBuckets, ...userBuckets]) {
+              const claimsArr = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+              for (const c of claimsArr) {
+                const cisfNorm = normalizeCisfNo(String(c.cisf_no_norm || c.cisf_no || ''));
+                if (!variantToCanonical.has(cisfNorm)) continue;
+                rawClaims.push({
+                  id: c.id || c.claim_key || '',
+                  claim_key: c.claim_key || c.id || '',
+                  sub_bill_no: c.sub_bill_no || '',
+                  cisf_no: c.cisf_no || cisfNorm,
+                  cisf_no_norm: cisfNorm,
+                  rank: c.rank || '-',
+                  personnel_name: c.personnel_name || '',
+                  patient_relation: c.patient_relation || '',
+                  amount_claimed: Number(c.amount_claimed) || 0,
+                  amount_passed: Number(c.amount_passed) || 0,
+                  claim_ref: c.claim_ref || '',
+                  claim_status_override: c.claim_status_override || '',
+                  remarks: c.remarks || '',
+                  hospital_name: c.hospital_name || '',
+                  source_row: Number(c.source_row) || 0,
+                  created_at: c.created_at || bucket.created_at || '',
+                  updated_at: c.updated_at || c.created_at || bucket.updated_at || '',
+                });
+              }
+            }
+          }
+        }
+
+        let latestHistoryTs: string | null = null;
+        try {
+          const histRes = await reader
+            .from('claim_import_history')
+            .select('created_at')
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (histRes.data && (histRes.data as { created_at?: string }).created_at) {
+            latestHistoryTs = String((histRes.data as { created_at?: string }).created_at);
+          }
+        } catch {
+          // ignore if claim_import_history hasn't been migrated yet
+        }
+
+        const payload = buildCoyMedicalClaimStatusResponse(
+          assignedCoy,
+          coyPersonnel,
+          rawClaims,
+          yearFilter,
+          latestHistoryTs
+        );
+
+        res.json(payload);
+      } catch (err) {
+        console.error('Coy medical claim status error:', err);
+        res.status(500).json({
+          error: `Unable to load medical claim status for ${assignedCoy}.`,
+        });
+      }
+    }
+  );
 }
 
 export interface AnalyticsClaimInputRow {
@@ -6543,4 +7819,555 @@ export function computeClaimRegisterAnalytics(
     source: 'Medical Register (Excel Upload)',
   };
 }
+
+const ELIGIBLE_WRITER_UNIT_PENDING_STATUSES = new Set([
+  'forwarded',
+  'under review',
+  'accepted',
+]);
+
+function extractIsoYearMonthIst(tsRaw: unknown): { year: number; month: number } | null {
+  const str = String(tsRaw || '').trim();
+  if (!str) return null;
+  const ms = Date.parse(str);
+  if (!Number.isFinite(ms)) return null;
+  const ist = new Date(ms + 330 * 60 * 1000);
+  const year = ist.getUTCFullYear();
+  const month = ist.getUTCMonth() + 1;
+  if (year < 2000 || year > 2100 || month < 1 || month > 12) return null;
+  return { year, month };
+}
+
+export function computePendingUnitWriterClaimsSummary(
+  writerApps: Array<Record<string, unknown>>,
+  confirmedExportClaimIds: Set<string>,
+  reconciledClaimIds: Set<string>,
+  filters: { year?: number | 'all'; month?: number | 'all' } = {}
+): {
+  summary: PublicWriterPendingUnitSummary;
+  years: number[];
+  months: number[];
+} {
+  const yearFilter: number | 'all' =
+    typeof filters.year === 'number' && Number.isFinite(filters.year) ? filters.year : 'all';
+  const monthFilter: number | 'all' =
+    typeof filters.month === 'number' && Number.isFinite(filters.month) ? filters.month : 'all';
+
+  const seenGlobalClaimIds = new Set<string>();
+  const yearsSet = new Set<number>();
+  const monthsSet = new Set<number>();
+  let count = 0;
+  let totalAmount = 0;
+
+  for (const app of writerApps) {
+    if (!app || typeof app !== 'object') continue;
+    const appId = String(app.id || '').trim();
+    if (!appId) continue;
+
+    const statusNorm = String(app.status || '').trim().toLowerCase();
+    if (!ELIGIBLE_WRITER_UNIT_PENDING_STATUSES.has(statusNorm)) continue;
+
+    const ym = extractIsoYearMonthIst(
+      app.forwarded_at ??
+        app.forwardedAt ??
+        app.updated_at ??
+        app.updatedAt ??
+        app.created_at ??
+        app.createdAt
+    );
+
+    const rawItems = Array.isArray(app.claim_items ?? app.claimItems)
+      ? ((app.claim_items ?? app.claimItems) as unknown[])
+      : [];
+    const sourceItems =
+      rawItems.length > 0
+        ? rawItems
+        : [
+            {
+              id: `${appId}-1`,
+              cisfNo: app.cisf_no ?? app.cisfNo,
+              amountClaimed: app.amount_claimed ?? app.amountClaimed,
+            },
+          ];
+
+    const seenItemIdsInApp = new Set<string>();
+    for (let idx = 0; idx < sourceItems.length; idx += 1) {
+      const raw = sourceItems[idx];
+      if (!raw || typeof raw !== 'object') continue;
+      const obj = raw as Record<string, unknown>;
+      const ord = idx + 1;
+      const baseId = String(obj.id || `${appId}-${ord}`).trim() || `${appId}-${ord}`;
+      const effectiveItemId = seenItemIdsInApp.has(baseId) ? `${baseId}-${ord}` : baseId;
+      seenItemIdsInApp.add(effectiveItemId);
+
+      const cisfNo = normalizeCisfNo(String(obj.cisfNo ?? obj.cisf_no ?? ''));
+      const amountClaimed = roundCurrency(
+        Math.max(0, Number(obj.amountClaimed ?? obj.amount_claimed ?? 0) || 0)
+      );
+      if (!cisfNo || amountClaimed <= 0) continue;
+
+      const claimId = `${appId}::${effectiveItemId}`;
+      if (seenGlobalClaimIds.has(claimId)) continue;
+      seenGlobalClaimIds.add(claimId);
+
+      if (confirmedExportClaimIds.has(claimId) || reconciledClaimIds.has(claimId)) {
+        continue;
+      }
+
+      if (ym) {
+        yearsSet.add(ym.year);
+        if (yearFilter === 'all' || ym.year === yearFilter) {
+          monthsSet.add(ym.month);
+        }
+      }
+
+      if (yearFilter !== 'all' || monthFilter !== 'all') {
+        if (!ym) continue;
+        if (yearFilter !== 'all' && ym.year !== yearFilter) continue;
+        if (monthFilter !== 'all' && ym.month !== monthFilter) continue;
+      }
+
+      count += 1;
+      totalAmount = roundCurrency(totalAmount + amountClaimed);
+    }
+  }
+
+  return {
+    summary: { count, totalAmount },
+    years: Array.from(yearsSet).sort((a, b) => b - a),
+    months: Array.from(monthsSet).sort((a, b) => a - b),
+  };
+}
+
+async function fetchPendingUnitWriterClaimsAnalytics(
+  admin: SupabaseClient,
+  hydrateItemsFn: (client: SupabaseClient, apps: Array<Record<string, unknown>>) => Promise<void>,
+  filters: { year?: number | 'all'; month?: number | 'all' }
+): Promise<{
+  summary: PublicWriterPendingUnitSummary;
+  years: number[];
+  months: number[];
+}> {
+  const PAGE_SIZE = 1000;
+  const ELIGIBLE_DB_STATUSES: WriterClaimStatus[] = ['Forwarded', 'Under Review', 'Accepted'];
+
+  try {
+    const loadEligibleApps = async (): Promise<Array<Record<string, unknown>>> => {
+      const apps: Array<Record<string, unknown>> = [];
+      let offset = 0;
+      let tableMissing = false;
+
+      while (true) {
+        const { data, error } = await admin
+          .from('writer_claims')
+          .select(
+            'id, status, claim_items, amount_claimed, cisf_no, forwarded_at, created_at, updated_at'
+          )
+          .in('status', ELIGIBLE_DB_STATUSES)
+          .range(offset, offset + PAGE_SIZE - 1);
+
+        if (error) {
+          if (isMissingClaimTableError(error)) {
+            tableMissing = true;
+            break;
+          }
+          throw error;
+        }
+
+        const batch = (data || []) as Array<Record<string, unknown>>;
+        apps.push(...batch);
+        if (batch.length < PAGE_SIZE) break;
+        offset += PAGE_SIZE;
+      }
+
+      if (tableMissing) {
+        let wOffset = 0;
+        while (true) {
+          const { data: workRows, error: workErr } = await admin
+            .from('user_work')
+            .select('id, content, updated_at')
+            .ilike('id', '__writer_claim__::%')
+            .range(wOffset, wOffset + PAGE_SIZE - 1);
+          if (workErr) throw workErr;
+          const batch = (workRows || []) as Array<{
+            id?: string;
+            content?: Record<string, unknown>;
+            updated_at?: string;
+          }>;
+          for (const w of batch) {
+            const c = w.content;
+            if (!c || typeof c !== 'object') continue;
+            const status = String(c.status || '') as WriterClaimStatus;
+            if (!ELIGIBLE_DB_STATUSES.includes(status)) continue;
+            apps.push({
+              id: c.id,
+              status: c.status,
+              claim_items: c.claimItems ?? c.claim_items,
+              amount_claimed: c.amountClaimed ?? c.amount_claimed,
+              cisf_no: c.cisfNo ?? c.cisf_no,
+              forwarded_at: c.forwardedAt ?? c.forwarded_at,
+              created_at: c.createdAt ?? c.created_at,
+              updated_at: c.updatedAt ?? c.updated_at ?? w.updated_at,
+            });
+          }
+          if (batch.length < PAGE_SIZE) break;
+          wOffset += PAGE_SIZE;
+        }
+      }
+
+      if (apps.length > 0) {
+        await hydrateItemsFn(admin, apps);
+      }
+      return apps;
+    };
+
+    const loadConfirmedExportClaimIds = async (): Promise<Set<string>> => {
+      const confirmed = new Set<string>();
+      let offset = 0;
+      let tableMissing = false;
+
+      while (true) {
+        const { data, error } = await admin
+          .from('writer_exported_claims')
+          .select('claim_id, import_status')
+          .eq('import_status', 'confirmed')
+          .range(offset, offset + PAGE_SIZE - 1);
+
+        if (error) {
+          if (isMissingClaimTableError(error)) {
+            tableMissing = true;
+            break;
+          }
+          throw error;
+        }
+
+        const batch = (data || []) as Array<{ claim_id?: string; import_status?: string }>;
+        for (const row of batch) {
+          const cid = String(row.claim_id || '').trim();
+          if (cid && row.import_status === 'confirmed') {
+            confirmed.add(cid);
+          }
+        }
+        if (batch.length < PAGE_SIZE) break;
+        offset += PAGE_SIZE;
+      }
+
+      if (tableMissing) {
+        let wOffset = 0;
+        const prefix = '__writer_export_claim__::';
+        while (true) {
+          const { data: workRows, error: workErr } = await admin
+            .from('user_work')
+            .select('id, content')
+            .ilike('id', `${prefix}%`)
+            .range(wOffset, wOffset + PAGE_SIZE - 1);
+          if (workErr) break;
+          const batch = (workRows || []) as Array<{
+            id?: string;
+            content?: Record<string, unknown>;
+          }>;
+          for (const w of batch) {
+            const c = w.content || {};
+            const importStatus = String(c.importStatus ?? c.import_status ?? '').trim();
+            if (importStatus !== 'confirmed') continue;
+            const rawId = String(w.id || '');
+            const cid = String(
+              c.claimId ??
+                c.claim_id ??
+                (rawId.startsWith(prefix) ? rawId.slice(prefix.length) : '')
+            ).trim();
+            if (cid) confirmed.add(cid);
+          }
+          if (batch.length < PAGE_SIZE) break;
+          wOffset += PAGE_SIZE;
+        }
+      }
+
+      return confirmed;
+    };
+
+    const loadReconciledClaimIds = async (): Promise<Set<string>> => {
+      const reconciled = new Set<string>();
+      let offset = 0;
+
+      while (true) {
+        const { data, error } = await admin
+          .from('writer_claim_reconciliations')
+          .select('claim_id')
+          .range(offset, offset + PAGE_SIZE - 1);
+
+        if (error) {
+          if (isMissingClaimTableError(error)) {
+            break;
+          }
+          throw error;
+        }
+
+        const batch = (data || []) as Array<{ claim_id?: string }>;
+        for (const row of batch) {
+          const cid = String(row.claim_id || '').trim();
+          if (cid) reconciled.add(cid);
+        }
+        if (batch.length < PAGE_SIZE) break;
+        offset += PAGE_SIZE;
+      }
+
+      return reconciled;
+    };
+
+    const [apps, confirmedIds, reconciledIds] = await Promise.all([
+      loadEligibleApps(),
+      loadConfirmedExportClaimIds(),
+      loadReconciledClaimIds(),
+    ]);
+
+    return computePendingUnitWriterClaimsSummary(apps, confirmedIds, reconciledIds, filters);
+  } catch (err) {
+    console.warn(
+      'Pending unit writer claims analytics skipped:',
+      err instanceof Error ? err.message : 'Unexpected query error'
+    );
+    return {
+      summary: { count: 0, totalAmount: 0 },
+      years: [],
+      months: [],
+    };
+  }
+}
+
+function extractClaimDisplayDateAndYear(
+  remarks: string,
+  createdAt?: string,
+  updatedAt?: string
+): { claimDate: string; claimYear: number | null } {
+  const ym = extractRemarksDateYearMonth(remarks);
+  if (ym && ym.year >= 2000 && ym.year <= 2100) {
+    const dtMatch = remarks.match(/(?:^|[^a-z])dt\.?\s*[:\-]?\s*(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})(?!\d|\.\d)/i);
+    const formattedDate = dtMatch
+      ? `${dtMatch[1].padStart(2, '0')}.${dtMatch[2].padStart(2, '0')}.${ym.year}`
+      : String(createdAt || updatedAt || '').slice(0, 10);
+    return { claimDate: formattedDate, claimYear: ym.year };
+  }
+
+  const tsRaw = String(createdAt || updatedAt || '').trim();
+  const ms = Date.parse(tsRaw);
+  if (Number.isFinite(ms)) {
+    const d = new Date(ms);
+    const yr = d.getUTCFullYear();
+    return {
+      claimDate: tsRaw,
+      claimYear: yr >= 2000 && yr <= 2100 ? yr : null,
+    };
+  }
+  return { claimDate: '-', claimYear: null };
+}
+
+export function buildCoyMedicalClaimStatusResponse(
+  coy: CoyName,
+  coyPersonnel: NominalRollEntry[],
+  rawClaims: Array<Record<string, unknown>>,
+  yearFilter: number | 'all' = 'all',
+  latestImportCreatedAt: string | null = null
+): CoyMedicalClaimStatusResponse {
+  // Deduplicate Nominal Roll personnel strictly by canonical 9-digit CISF No.
+  const personnelMap = new Map<string, NominalRollEntry>();
+  const variantToCanonical = new Map<string, string>();
+  for (const p of coyPersonnel) {
+    const cleanCisf = normalizeCisfNineDigitsStrict(p.cisfNo);
+    if (!cleanCisf) continue;
+    if (!personnelMap.has(cleanCisf)) {
+      personnelMap.set(cleanCisf, { ...p, cisfNo: cleanCisf, coy });
+    }
+    for (const v of buildCisfLookupVariants(cleanCisf)) {
+      if (!variantToCanonical.has(v)) {
+        variantToCanonical.set(v, cleanCisf);
+      }
+    }
+  }
+
+  // Deduplicate medical claims defensively by claim_key (never double-count)
+  const dedupedClaims = new Map<string, Record<string, unknown>>();
+  const anonymousClaims: Array<Record<string, unknown>> = [];
+  for (const row of rawClaims) {
+    const key = String(row.claim_key || row.id || '').trim();
+    if (!key) {
+      anonymousClaims.push(row);
+      continue;
+    }
+    const existing = dedupedClaims.get(key);
+    if (!existing) {
+      dedupedClaims.set(key, row);
+    } else {
+      const prevTs = Date.parse(String(existing.updated_at || existing.created_at || '')) || 0;
+      const nextTs = Date.parse(String(row.updated_at || row.created_at || '')) || 0;
+      const prevPassed = Number(existing.amount_passed) || 0;
+      const nextPassed = Number(row.amount_passed) || 0;
+      if (nextTs > prevTs || (nextTs === prevTs && nextPassed > prevPassed)) {
+        dedupedClaims.set(key, row);
+      }
+    }
+  }
+
+  const allUniqueClaims = [...dedupedClaims.values(), ...anonymousClaims];
+  const yearsSet = new Set<number>();
+  let latestMs = 0;
+
+  if (latestImportCreatedAt) {
+    const histMs = Date.parse(latestImportCreatedAt);
+    if (Number.isFinite(histMs) && histMs > latestMs) latestMs = histMs;
+  }
+
+  const claimsByPersonnel = new Map<string, CoyMedicalClaimDetailItem[]>();
+
+  for (const row of allUniqueClaims) {
+    const norm = normalizeCisfNo(String(row.cisf_no_norm || row.cisf_no || ''));
+    const canonicalCisf = variantToCanonical.get(norm);
+    if (!canonicalCisf) continue;
+
+    const remarks = String(row.remarks || '').trim();
+    const override = String(row.claim_status_override || '').trim();
+    const createdAt = String(row.created_at || '');
+    const updatedAt = String(row.updated_at || createdAt || '');
+    const rowMs = Date.parse(updatedAt || createdAt);
+    if (Number.isFinite(rowMs) && rowMs > latestMs) latestMs = rowMs;
+
+    const { claimDate, claimYear } = extractClaimDisplayDateAndYear(remarks, createdAt, updatedAt);
+    if (claimYear !== null) {
+      yearsSet.add(claimYear);
+    }
+
+    if (yearFilter !== 'all' && claimYear !== yearFilter) {
+      continue;
+    }
+
+    const amountClaimed = roundCurrency(Math.max(0, Number(row.amount_claimed) || 0));
+    const amountPassed = roundCurrency(Math.max(0, Number(row.amount_passed) || 0));
+    const evalRes = evaluatePortalClaimStatusAndAmounts(amountClaimed, amountPassed, override, remarks);
+
+    let detailStatus: CoyMedicalClaimDetailItem['status'];
+    if (evalRes.claimStatus === 'Returned') {
+      detailStatus = 'Returned';
+    } else if (evalRes.claimStatus === 'Passed') {
+      detailStatus = 'Passed';
+    } else if (
+      amountPassed <= 0 &&
+      (override.toLowerCase() === 'under process' || /\bunder\s*(?:review|process|verification)\b/i.test(remarks))
+    ) {
+      detailStatus = 'Under Review';
+    } else {
+      detailStatus = 'Pending';
+    }
+
+    const remainingAmount =
+      detailStatus === 'Returned'
+        ? 0
+        : roundCurrency(Math.max(0, amountClaimed - amountPassed));
+
+    const detail: CoyMedicalClaimDetailItem = {
+      id: String(row.id || row.claim_key || `${canonicalCisf}-${row.source_row || 0}`),
+      subBillNo: String(row.sub_bill_no || row.claim_ref || '-').trim() || '-',
+      hospitalName: String(row.hospital_name || '').trim() || '-',
+      patientRelation: String(row.patient_relation || '').trim() || '-',
+      amountClaimed,
+      amountPassed,
+      remainingAmount,
+      status: detailStatus,
+      claimDate,
+      claimYear,
+      remarks: remarks || '-',
+    };
+
+    const list = claimsByPersonnel.get(canonicalCisf) || [];
+    list.push(detail);
+    claimsByPersonnel.set(canonicalCisf, list);
+  }
+
+  let personnelWithClaims = 0;
+  let totalMedicalClaims = 0;
+  let activeMedicalClaims = 0;
+  let totalClaimedAmount = 0;
+  let totalPassedAmount = 0;
+  let totalPendingAmount = 0;
+  let totalReturnedClaims = 0;
+
+  const personnelRows: CoyPersonnelClaimSummaryRow[] = [];
+
+  for (const p of personnelMap.values()) {
+    const pMs = Date.parse(String(p.updatedAt || ''));
+    if (Number.isFinite(pMs) && pMs > latestMs) latestMs = pMs;
+
+    const claims = claimsByPersonnel.get(p.cisfNo) || [];
+    const returnedClaims = claims.filter((c) => c.status === 'Returned');
+    const activeClaims = claims.filter((c) => c.status !== 'Returned');
+
+    const claimedAmount = roundCurrency(
+      activeClaims.reduce((sum, c) => sum + c.amountClaimed, 0)
+    );
+    const passedAmount = roundCurrency(
+      activeClaims.reduce((sum, c) => sum + c.amountPassed, 0)
+    );
+    const pendingAmount = roundCurrency(
+      activeClaims.reduce((sum, c) => sum + c.remainingAmount, 0)
+    );
+
+    let status: CoyPersonnelClaimStatus;
+    if (claims.length === 0) {
+      status = 'No Claims';
+    } else if (activeClaims.length === 0 && returnedClaims.length > 0) {
+      status = 'Returned';
+    } else if (pendingAmount > 0) {
+      const allUnderReview =
+        passedAmount <= 0 && activeClaims.every((c) => c.status === 'Under Review');
+      status = allUnderReview ? 'Under Review' : 'Pending';
+    } else if (passedAmount > 0 || activeClaims.every((c) => c.status === 'Passed')) {
+      status = 'Passed';
+    } else {
+      status = 'Pending';
+    }
+
+    if (claims.length > 0) personnelWithClaims += 1;
+    totalMedicalClaims += claims.length;
+    activeMedicalClaims += activeClaims.length;
+    totalReturnedClaims += returnedClaims.length;
+    totalClaimedAmount = roundCurrency(totalClaimedAmount + claimedAmount);
+    totalPassedAmount = roundCurrency(totalPassedAmount + passedAmount);
+    totalPendingAmount = roundCurrency(totalPendingAmount + pendingAmount);
+
+    personnelRows.push({
+      cisfNo: p.cisfNo,
+      rank: p.rank || '-',
+      fullName: p.fullName || '-',
+      coy,
+      ...(p.isNewArrival ? { isNewArrival: true } : {}),
+      totalClaims: claims.length,
+      returnedClaimsCount: returnedClaims.length,
+      claimedAmount,
+      passedAmount,
+      pendingAmount,
+      status,
+      claims,
+    });
+  }
+
+  return {
+    ok: true,
+    coy,
+    availableYears: Array.from(yearsSet).sort((a, b) => b - a),
+    selectedYear: yearFilter,
+    summary: {
+      coy,
+      totalCoyPersonnel: personnelRows.length,
+      personnelWithClaims,
+      totalMedicalClaims,
+      activeMedicalClaims,
+      totalClaimedAmount,
+      totalPassedAmount,
+      totalPendingAmount,
+      totalReturnedClaims,
+    },
+    personnel: personnelRows,
+    lastUpdated: latestMs > 0 ? new Date(latestMs).toISOString() : null,
+  };
+}
+
 

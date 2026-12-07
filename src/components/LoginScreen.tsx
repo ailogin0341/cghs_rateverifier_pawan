@@ -25,14 +25,22 @@ import {
 import guardApronImg from '../assets/images/cisf_guard_apron_1795940332419.jpg';
 import medicalHeroImg from '../assets/images/cisf_medical_healthcare_1795940332405.jpg';
 import cisfLogoPng from '../../image/logo-cisf.png';
+import {
+  PublicWriterContact,
+  PublicWriterContactsGroup,
+  WRITER_COY_OPTIONS,
+} from '../types/cghs';
+import { safeParseJsonResponse } from '../utils/safeJson';
 import { MedicalClaimAnalytics } from './MedicalClaimAnalytics';
 
 interface LoginScreenProps {
   needsInitialAdmin?: boolean;
+  localWritersFallback?: PublicWriterContact[];
   onLogin: (
     username: string,
     password: string,
-    rememberMe: boolean
+    rememberMe: boolean,
+    loginMode?: 'admin' | 'user' | 'writer'
   ) => Promise<{ ok: boolean; error?: string; lockedMessage?: string }>;
   onOpenForgot: () => void;
   onOpenRegister: () => void;
@@ -40,7 +48,7 @@ interface LoginScreenProps {
   onOpenClaimStatus?: () => void;
 }
 
-type SignInMode = 'admin' | 'user' | null;
+type SignInMode = 'admin' | 'user' | 'writer' | null;
 
 function CisfEmblemSvg() {
   return (
@@ -173,8 +181,234 @@ function FeatureChecklistItem({
   );
 }
 
+function CoyWriterContactsTicker({
+  localWritersFallback,
+}: {
+  localWritersFallback?: PublicWriterContact[];
+}) {
+  const [writers, setWriters] = useState<PublicWriterContact[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [isPaused, setIsPaused] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+
+    const buildFallbackWriters = (): PublicWriterContact[] => {
+      const list = Array.isArray(localWritersFallback) ? localWritersFallback : [];
+      const ordered: PublicWriterContact[] = [];
+      for (const coy of WRITER_COY_OPTIONS) {
+        const matches = list
+          .filter((w) => w.coy === coy && Boolean(w.fullName) && Boolean(w.mobile))
+          .map((w) => ({ fullName: w.fullName, coy: w.coy, mobile: w.mobile }))
+          .sort((a, b) => a.fullName.localeCompare(b.fullName));
+        ordered.push(...matches);
+      }
+      return ordered;
+    };
+
+    const loadContacts = async () => {
+      try {
+        const resp = await fetch('/api/public/writers/contacts', { cache: 'no-store' });
+        const { data, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          writersByCoy?: PublicWriterContactsGroup[];
+          groups?: PublicWriterContactsGroup[];
+          writers?: PublicWriterContact[];
+        }>(resp);
+        if (!active) return;
+
+        const sourceGroups = Array.isArray(data?.writersByCoy)
+          ? data.writersByCoy
+          : Array.isArray(data?.groups)
+            ? data.groups
+            : null;
+
+        if (resp.ok && isJson && data?.ok) {
+          const ordered: PublicWriterContact[] = [];
+          if (sourceGroups) {
+            for (const coy of WRITER_COY_OPTIONS) {
+              const found = sourceGroups.find((g) => g.coy === coy);
+              if (Array.isArray(found?.writers)) {
+                for (const w of found.writers) {
+                  if (w?.fullName && w?.mobile) {
+                    ordered.push({ fullName: w.fullName, coy, mobile: w.mobile });
+                  }
+                }
+              }
+            }
+          } else if (Array.isArray(data?.writers)) {
+            for (const coy of WRITER_COY_OPTIONS) {
+              for (const w of data.writers) {
+                if (w?.coy === coy && w?.fullName && w?.mobile) {
+                  ordered.push({ fullName: w.fullName, coy, mobile: w.mobile });
+                }
+              }
+            }
+          }
+          setWriters(ordered);
+        } else {
+          setWriters(buildFallbackWriters());
+        }
+      } catch {
+        if (active) {
+          setWriters(buildFallbackWriters());
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    void loadContacts();
+
+    const onRefreshEvent = () => {
+      void loadContacts();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void loadContacts();
+    };
+
+    window.addEventListener('focus', onRefreshEvent);
+    window.addEventListener('cisf:writers-updated', onRefreshEvent);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadContacts();
+      }
+    }, 15000);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('cisf-writer-contacts');
+        channel.onmessage = () => {
+          void loadContacts();
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onRefreshEvent);
+      window.removeEventListener('cisf:writers-updated', onRefreshEvent);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(pollId);
+      if (channel) channel.close();
+    };
+  }, [localWritersFallback]);
+
+  // Repeat inside each half when list is short so both halves always fill desktop width cleanly with zero gaps
+  const segmentRepeatCount = writers.length > 0 ? Math.max(1, Math.ceil(6 / writers.length)) : 0;
+  const segmentItems: PublicWriterContact[] = [];
+  for (let i = 0; i < segmentRepeatCount; i++) {
+    segmentItems.push(...writers);
+  }
+
+  const speedClass =
+    segmentItems.length > 16
+      ? 'cisf-writer-marquee-track-lg'
+      : segmentItems.length > 8
+        ? 'cisf-writer-marquee-track-md'
+        : '';
+
+  const renderTickerSegment = (prefix: string, ariaHidden?: boolean) => (
+    <div
+      className="flex items-center shrink-0"
+      aria-hidden={ariaHidden || undefined}
+    >
+      {segmentItems.map((w, idx) => {
+        const sanitizedTel = w.mobile.replace(/[^\d+]/g, '');
+        return (
+          <span
+            key={`${prefix}-${w.coy}-${w.fullName}-${idx}`}
+            className="inline-flex items-center whitespace-nowrap shrink-0 text-xs sm:text-[13px]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <span className="font-extrabold text-[#FACC15] tracking-wide">{w.coy}</span>
+              <span className="text-white/45 font-normal" aria-hidden="true">|</span>
+              <span className="font-semibold text-white">{w.fullName}</span>
+              <span className="text-white/45 font-normal" aria-hidden="true">|</span>
+              {sanitizedTel ? (
+                <a
+                  href={`tel:${sanitizedTel}`}
+                  tabIndex={ariaHidden ? -1 : undefined}
+                  className="font-mono font-bold text-white hover:text-[#FACC15] transition-colors tabular-nums"
+                >
+                  {w.mobile}
+                </a>
+              ) : (
+                <span className="font-mono font-bold text-white tabular-nums">{w.mobile}</span>
+              )}
+            </span>
+            <span
+              className="text-[#FACC15]/75 mx-4 sm:mx-6 select-none font-bold"
+              aria-hidden="true"
+            >
+              •
+            </span>
+          </span>
+        );
+      })}
+    </div>
+  );
+
+  return (
+    <section aria-label="Company Writer Contact Ticker" className="w-full max-w-full">
+      <div className="h-[42px] sm:h-[44px] w-full max-w-full rounded-xl border border-[#1D3B6E] bg-gradient-to-r from-[#071D3E] via-[#0D2E61] to-[#081F44] shadow-sm overflow-hidden flex items-center">
+        {/* Fixed Left Label */}
+        <div className="shrink-0 z-10 h-full px-3 sm:px-4 bg-[#071833] border-r-2 border-[#FACC15] flex items-center gap-2">
+          <Phone className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
+          <span className="font-display text-[11px] sm:text-xs font-extrabold tracking-wider text-[#FACC15] uppercase whitespace-nowrap">
+            COY WRITERS
+          </span>
+        </div>
+
+        {/* Continuous Right-to-Left River-Flow Viewport */}
+        <div
+          className="cisf-writer-marquee-viewport flex-1 min-w-0 h-full overflow-hidden flex items-center relative select-none"
+          onMouseEnter={() => setIsPaused(true)}
+          onMouseLeave={() => setIsPaused(false)}
+          onTouchStart={() => setIsPaused(true)}
+          onTouchEnd={() => setIsPaused(false)}
+          onTouchCancel={() => setIsPaused(false)}
+        >
+          {loading ? (
+            <div className="px-4 text-xs text-slate-200 whitespace-nowrap truncate">
+              Loading approved Company Writers...
+            </div>
+          ) : writers.length === 0 ? (
+            <div className="px-4 text-xs sm:text-[13px] font-medium text-white whitespace-nowrap truncate">
+              No registered Company Writer available at present.
+            </div>
+          ) : (
+            <>
+              <div
+                className="pointer-events-none absolute inset-y-0 left-0 w-4 sm:w-6 bg-gradient-to-r from-[#092146] to-transparent z-10"
+                aria-hidden="true"
+              />
+              <div
+                className="pointer-events-none absolute inset-y-0 right-0 w-4 sm:w-6 bg-gradient-to-l from-[#081F44] to-transparent z-10"
+                aria-hidden="true"
+              />
+              <div
+                className={`cisf-writer-marquee-track ${speedClass} ${isPaused ? 'is-paused' : ''}`}
+              >
+                {renderTickerSegment('primary')}
+                {renderTickerSegment('duplicate', true)}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function LoginScreen({
   needsInitialAdmin = false,
+  localWritersFallback,
   onLogin,
   onOpenForgot,
   onOpenRegister,
@@ -182,7 +416,6 @@ export function LoginScreen({
   onOpenClaimStatus,
 }: LoginScreenProps) {
   const [signInMode, setSignInMode] = useState<SignInMode>(null);
-  const [writerNoticeOpen, setWriterNoticeOpen] = useState(false);
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -196,18 +429,17 @@ export function LoginScreen({
   const [medImgError, setMedImgError] = useState(false);
 
   useEffect(() => {
-    if (!signInMode && !writerNoticeOpen) return;
+    if (!signInMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSignInMode(null);
-        setWriterNoticeOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [signInMode, writerNoticeOpen]);
+  }, [signInMode]);
 
-  const openSignInModal = (mode: 'admin' | 'user') => {
+  const openSignInModal = (mode: 'admin' | 'user' | 'writer') => {
     setErrorMsg(null);
     setLockoutMsg(null);
     setSignInMode(mode);
@@ -226,7 +458,12 @@ export function LoginScreen({
 
     setSubmitting(true);
     try {
-      const result = await onLogin(trimmedUser, password, rememberMe);
+      const result = await onLogin(
+        trimmedUser,
+        password,
+        rememberMe,
+        signInMode ?? undefined
+      );
       if (!result.ok) {
         if (result.lockedMessage) {
           setLockoutMsg(result.lockedMessage);
@@ -480,7 +717,7 @@ export function LoginScreen({
               </div>
             </article>
 
-            {/* ---------- CARD 4: WRITER LOGIN (COMING SOON) ---------- */}
+            {/* ---------- CARD 4: WRITER LOGIN ---------- */}
             <article className="bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow flex flex-col overflow-hidden">
               <div className="bg-gradient-to-br from-[#FB920B] to-[#D96802] text-white px-5 py-4 flex items-center gap-3.5 min-h-[92px]">
                 <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
@@ -490,44 +727,43 @@ export function LoginScreen({
                   <h3 className="font-display text-lg font-extrabold leading-tight">
                     Writer Login
                   </h3>
-                  <p className="text-sm font-bold text-amber-50 mt-0.5">
-                    Coming Soon...
+                  <p className="text-xs font-medium text-amber-50 mt-0.5">
+                    Company Writer Access
                   </p>
                 </div>
               </div>
 
-              <div className="bg-[#FDE047] text-slate-900 text-xs font-extrabold text-center py-1 px-3 border-b border-amber-300">
-                Upcoming Features:
-              </div>
-
               <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-                <ul className="space-y-2">
+                <ul className="space-y-2.5">
                   <FeatureChecklistItem
-                    text="Medical Bill Received by Individuals"
+                    text="Receive Personnel Medical Bills"
                     circleClass="bg-[#E07A06]"
                   />
                   <FeatureChecklistItem
-                    text="Upload Scanned Medical Claim"
+                    text="Fill & Manage Claim Details"
                     circleClass="bg-[#E07A06]"
                   />
                   <FeatureChecklistItem
-                    text="Forward to Unit Office"
+                    text="Forward to Unit Administration"
                     circleClass="bg-[#E07A06]"
                   />
                 </ul>
 
                 <button
                   type="button"
-                  onClick={() => setWriterNoticeOpen(true)}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#FDECD2] hover:bg-[#FCE0B8] text-slate-800 border border-[#F5CBA7] font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                  onClick={() => openSignInModal('writer')}
+                  className="w-full py-2.5 px-4 rounded-lg bg-[#D96802] hover:bg-[#B45309] text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D96802]"
                 >
-                  <Hourglass className="w-4 h-4 text-amber-800 shrink-0" />
-                  <span>Stay Tuned...</span>
+                  <LogIn className="w-4 h-4 shrink-0" />
+                  <span>Writer Login</span>
                 </button>
               </div>
             </article>
           </div>
         </section>
+
+        {/* SECTION B1: COY WRITERS HORIZONTAL CONTACT TICKER */}
+        <CoyWriterContactsTicker localWritersFallback={localWritersFallback} />
 
         {/* SECTION C: NEW USER REGISTRATION BANNER */}
         <section aria-label="New User Registration">
@@ -543,7 +779,7 @@ export function LoginScreen({
                     New User Registration
                   </h3>
                   <p className="text-xs sm:text-sm text-cyan-50 mt-1">
-                    New to the portal? Register here to access medical claim services
+                    New to the portal? Register here as a User or Company Writer
                   </p>
                 </div>
               </div>
@@ -672,7 +908,7 @@ export function LoginScreen({
         </div>
       </footer>
 
-      {/* ==================== SIGN-IN MODAL (ADMIN & USER LOGIN) ==================== */}
+      {/* ==================== SIGN-IN MODAL (ADMIN, USER & WRITER LOGIN) ==================== */}
       {signInMode && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-4"
@@ -687,28 +923,38 @@ export function LoginScreen({
           >
             {/* Modal Header */}
             <div
-              className={`px-6 py-4 text-white flex items-center justify-between gap-3 ${
+              className={`px-6 py-4 text-white flex items-center justify-between gap-3 border-b-4 border-[#FACC15] ${
                 signInMode === 'admin'
-                  ? 'bg-gradient-to-r from-[#1360B5] to-[#0B3E7D] border-b-4 border-[#FACC15]'
-                  : 'bg-gradient-to-r from-[#1FA94B] to-[#117A34] border-b-4 border-[#FACC15]'
+                  ? 'bg-gradient-to-r from-[#1360B5] to-[#0B3E7D]'
+                  : signInMode === 'writer'
+                    ? 'bg-gradient-to-r from-[#FB920B] to-[#D96802]'
+                    : 'bg-gradient-to-r from-[#1FA94B] to-[#117A34]'
               }`}
             >
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
                   {signInMode === 'admin' ? (
                     <UserCog className="w-5 h-5" />
+                  ) : signInMode === 'writer' ? (
+                    <SquarePen className="w-5 h-5" />
                   ) : (
                     <UserRound className="w-5 h-5" />
                   )}
                 </div>
                 <div>
                   <h2 id="portal-signin-heading" className="font-display text-lg font-extrabold leading-tight">
-                    {signInMode === 'admin' ? 'Admin Login' : 'User Login'}
+                    {signInMode === 'admin'
+                      ? 'Admin Login'
+                      : signInMode === 'writer'
+                        ? 'Writer Login'
+                        : 'User Login'}
                   </h2>
                   <p className="text-xs text-white/90">
                     {signInMode === 'admin'
                       ? 'Administrator access to claim data & portal controls'
-                      : 'Sign in with your approved account credentials'}
+                      : signInMode === 'writer'
+                        ? 'Sign in with your approved Writer credentials'
+                        : 'Sign in with your approved account credentials'}
                   </p>
                 </div>
               </div>
@@ -825,7 +1071,9 @@ export function LoginScreen({
                 className={`w-full py-2.5 px-4 rounded-lg text-sm font-semibold text-white transition-colors flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-60 ${
                   signInMode === 'admin'
                     ? 'bg-[#0B4D9B] hover:bg-[#083B78]'
-                    : 'bg-[#169B42] hover:bg-[#117A34]'
+                    : signInMode === 'writer'
+                      ? 'bg-[#D96802] hover:bg-[#B45309]'
+                      : 'bg-[#169B42] hover:bg-[#117A34]'
                 }`}
               >
                 <LogIn className="w-4 h-4 shrink-0" />
@@ -860,76 +1108,6 @@ export function LoginScreen({
                 )}
               </div>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* ==================== WRITER LOGIN COMING SOON MODAL ==================== */}
-      {writerNoticeOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-4"
-          onClick={() => setWriterNoticeOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="writer-coming-soon-heading"
-            onClick={(e) => e.stopPropagation()}
-            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden"
-          >
-            <div className="bg-gradient-to-r from-[#FB920B] to-[#D96802] text-white px-6 py-4 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
-                  <SquarePen className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 id="writer-coming-soon-heading" className="font-display text-lg font-extrabold">
-                    Writer Login
-                  </h2>
-                  <p className="text-xs font-semibold text-amber-50">Coming Soon...</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setWriterNoticeOpen(false)}
-                aria-label="Close Writer Login notice"
-                className="p-1.5 rounded-lg text-white/85 hover:text-white hover:bg-white/15"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-6 space-y-4">
-              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5 text-xs sm:text-sm text-amber-950 font-medium">
-                The Writer Login module is currently under development and will be enabled soon.
-              </div>
-              <div>
-                <div className="text-xs font-bold uppercase tracking-wide text-slate-500 mb-2">
-                  Upcoming Features
-                </div>
-                <ul className="space-y-2">
-                  <FeatureChecklistItem
-                    text="Medical Bill Received by Individuals"
-                    circleClass="bg-[#E07A06]"
-                  />
-                  <FeatureChecklistItem
-                    text="Upload Scanned Medical Claim"
-                    circleClass="bg-[#E07A06]"
-                  />
-                  <FeatureChecklistItem
-                    text="Forward to Unit Office"
-                    circleClass="bg-[#E07A06]"
-                  />
-                </ul>
-              </div>
-              <button
-                type="button"
-                onClick={() => setWriterNoticeOpen(false)}
-                className="w-full py-2.5 px-4 rounded-lg bg-[#0B2347] hover:bg-[#102E5C] text-white font-bold text-sm transition-colors"
-              >
-                Stay Tuned
-              </button>
-            </div>
           </div>
         </div>
       )}

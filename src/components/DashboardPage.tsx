@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Building2,
   Calculator,
   Check,
   Clock,
@@ -10,11 +11,29 @@ import {
   IndianRupee,
   MinusCircle,
   Plus,
+  RefreshCw,
+  Send,
   UserCheck,
   X,
 } from 'lucide-react';
-import { AppPage, BillRecord, SystemConfig, User } from '../types/cghs';
+import {
+  AppPage,
+  BillRecord,
+  SystemConfig,
+  User,
+  WriterClaimStatus,
+  WriterClaimSubmission,
+} from '../types/cghs';
 import { computeWard, inr } from '../utils/calculations';
+import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
+import {
+  getApplicationGrandTotal,
+  getApplicationTotalClaims,
+  notifyWriterClaimsUpdated,
+  readLocalWriterClaims,
+  WRITER_CLAIM_STATUS_BADGE,
+  writeLocalWriterClaims,
+} from './WriterDashboardPage';
 
 interface DashboardPageProps {
   currentUser: User;
@@ -22,11 +41,14 @@ interface DashboardPageProps {
   masterCount: number;
   config: SystemConfig;
   users?: User[];
+  supabaseEnabled?: boolean;
+  sbFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   onApproveUser?: (username: string) => Promise<boolean>;
-  onRejectUser?: (username: string) => Promise<boolean>;
+  onRejectUser?: (username: string, remarks?: string) => Promise<boolean>;
   onNavigate: (page: AppPage) => void;
   onLoadBillForEdit: (billId: string) => void;
   onLogAudit: (action: string, details: string) => void;
+  onToast?: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
 export function DashboardPage({
@@ -35,11 +57,14 @@ export function DashboardPage({
   masterCount,
   config,
   users = [],
+  supabaseEnabled = false,
+  sbFetch,
   onApproveUser,
   onRejectUser,
   onNavigate,
   onLoadBillForEdit,
   onLogAudit,
+  onToast,
 }: DashboardPageProps) {
   const [basicPay, setBasicPay] = useState('');
   const [cityClass, setCityClass] = useState('Y');
@@ -47,26 +72,175 @@ export function DashboardPage({
   const [facility, setFacility] = useState('NABH');
   const [wardOverride, setWardOverride] = useState('');
   const [processingUsername, setProcessingUsername] = useState<string | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<User | null>(null);
+  const [rejectRemarks, setRejectRemarks] = useState('');
 
-  const pendingUsers =
-    currentUser.role === 'admin'
-      ? users
-          .filter((u) => u.status === 'pending')
-          .slice()
-          .sort(
-            (a, b) =>
-              new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-          )
-      : [];
+  const [forwardedClaims, setForwardedClaims] = useState<WriterClaimSubmission[]>([]);
+  const [claimsLoading, setClaimsLoading] = useState(false);
+  const [reviewClaimTarget, setReviewClaimTarget] = useState<{
+    claim: WriterClaimSubmission;
+    nextStatus: WriterClaimStatus;
+  } | null>(null);
+  const [unitReviewNote, setUnitReviewNote] = useState('');
+  const [updatingClaim, setUpdatingClaim] = useState(false);
 
-  const handleReviewUser = async (username: string, decision: 'approve' | 'reject') => {
-    const handler = decision === 'approve' ? onApproveUser : onRejectUser;
-    if (!handler || processingUsername) return;
+  const isUnitStaff = currentUser.role === 'admin' || currentUser.role === 'user';
+
+  const loadForwardedClaims = useCallback(async () => {
+    if (!isUnitStaff) return;
+    setClaimsLoading(true);
+    try {
+      if (!supabaseEnabled || !sbFetch) {
+        setForwardedClaims(readLocalWriterClaims().filter((c) => c.status !== 'Received'));
+        return;
+      }
+      const resp = await sbFetch('/api/writer/claims');
+      const { data, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        claims?: WriterClaimSubmission[];
+      }>(resp);
+      if (resp.ok && isJson && Array.isArray(data?.claims)) {
+        setForwardedClaims(data.claims.filter((c) => c.status !== 'Received'));
+      }
+    } catch {
+      // ignore non-fatal fetch error on dashboard
+    } finally {
+      setClaimsLoading(false);
+    }
+  }, [isUnitStaff, supabaseEnabled, sbFetch]);
+
+  useEffect(() => {
+    void loadForwardedClaims();
+  }, [loadForwardedClaims]);
+
+  useEffect(() => {
+    if (!isUnitStaff || typeof window === 'undefined') return;
+    const onRefreshEvent = () => {
+      void loadForwardedClaims();
+    };
+    window.addEventListener('cisf:writer-claims-updated', onRefreshEvent);
+    let ch: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        ch = new BroadcastChannel('cisf-writer-claims');
+        ch.onmessage = onRefreshEvent;
+      } catch {
+        ch = null;
+      }
+    }
+    return () => {
+      window.removeEventListener('cisf:writer-claims-updated', onRefreshEvent);
+      if (ch) ch.close();
+    };
+  }, [isUnitStaff, loadForwardedClaims]);
+
+  const pendingUsers = isUnitStaff
+    ? users
+        .filter((u) => {
+          if (u.status !== 'pending') return false;
+          if (u.username.toLowerCase() === currentUser.username.toLowerCase()) return false;
+          if (currentUser.role === 'admin') return true;
+          return u.role === 'writer';
+        })
+        .slice()
+        .sort(
+          (a, b) =>
+            new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+        )
+    : [];
+
+  const handleApproveUserClick = async (username: string) => {
+    if (!onApproveUser || processingUsername) return;
     setProcessingUsername(username);
     try {
-      await handler(username);
+      await onApproveUser(username);
     } finally {
       setProcessingUsername(null);
+    }
+  };
+
+  const handleConfirmRejectUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectTarget || !onRejectUser || processingUsername) return;
+    const username = rejectTarget.username;
+    setProcessingUsername(username);
+    try {
+      const ok = await onRejectUser(username, rejectRemarks.trim() || undefined);
+      if (ok) {
+        setRejectTarget(null);
+        setRejectRemarks('');
+      }
+    } finally {
+      setProcessingUsername(null);
+    }
+  };
+
+  const handleConfirmClaimReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewClaimTarget || updatingClaim) return;
+    const { claim, nextStatus } = reviewClaimTarget;
+    const note = unitReviewNote.trim();
+    const nowIso = new Date().toISOString();
+    setUpdatingClaim(true);
+    try {
+      if (!supabaseEnabled || !sbFetch) {
+        const all = readLocalWriterClaims();
+        const updated: WriterClaimSubmission = {
+          ...claim,
+          status: nextStatus,
+          reviewedBy: currentUser.username,
+          reviewedAt: nowIso,
+          unitRemarks: note || claim.unitRemarks,
+          updatedAt: nowIso,
+          statusHistory: [
+            ...(claim.statusHistory || []),
+            {
+              status: nextStatus,
+              by: currentUser.username,
+              at: nowIso,
+              remarks: note || `Marked ${nextStatus} by Unit Administration`,
+            },
+          ],
+        };
+        writeLocalWriterClaims(all.map((c) => (c.id === claim.id ? updated : c)));
+        setForwardedClaims((prev) => prev.map((c) => (c.id === claim.id ? updated : c)));
+        notifyWriterClaimsUpdated();
+        onLogAudit('WRITER_CLAIM_REVIEW', `Marked claim ${claim.billNo} as ${nextStatus}`);
+        onToast?.(`Claim ${claim.billNo} marked ${nextStatus}.`, 'success');
+        setReviewClaimTarget(null);
+        setUnitReviewNote('');
+        return;
+      }
+
+      const resp = await sbFetch(`/api/writer/claims/${encodeURIComponent(claim.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          status: nextStatus,
+          unitRemarks: note,
+        }),
+      });
+      const { data, rawText, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        claim?: WriterClaimSubmission;
+        error?: string;
+      }>(resp);
+      if (!resp.ok || !isJson || !data?.claim) {
+        onToast?.(
+          extractSafeApiError(resp, data, rawText, 'Unable to update forwarded claim status.'),
+          'error'
+        );
+        return;
+      }
+      setForwardedClaims((prev) => prev.map((c) => (c.id === claim.id ? data.claim! : c)));
+      notifyWriterClaimsUpdated();
+      onLogAudit('WRITER_CLAIM_REVIEW', `Marked claim ${claim.billNo} as ${nextStatus}`);
+      onToast?.(`Claim ${claim.billNo} marked ${nextStatus}.`, 'success');
+      setReviewClaimTarget(null);
+      setUnitReviewNote('');
+    } catch {
+      onToast?.('Network error while updating claim.', 'error');
+    } finally {
+      setUpdatingClaim(false);
     }
   };
 
@@ -104,14 +278,16 @@ export function DashboardPage({
 
   return (
     <div className="space-y-6">
-      {/* Admin Pending Registration Requests */}
-      {currentUser.role === 'admin' && (
+      {/* Pending Registration Requests (Admin: Users & Writers; Active User: Writers only) */}
+      {isUnitStaff && (
         <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4 flex-wrap">
             <div className="flex items-center gap-2.5">
               <UserCheck className="w-4 h-4 text-amber-700" />
               <h3 className="font-display font-bold text-slate-900 text-base">
-                Pending User Registration Requests
+                {currentUser.role === 'admin'
+                  ? 'Pending Registration Requests (Users & Writers)'
+                  : 'Pending Writer Registration Requests'}
               </h3>
               <span className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded tabular-nums">
                 {pendingUsers.length} Pending
@@ -122,14 +298,18 @@ export function DashboardPage({
               onClick={() => onNavigate('userMgmt')}
               className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
             >
-              Manage All Users
+              {currentUser.role === 'admin' ? 'Manage All Users' : 'Manage Writer Approvals'}
             </button>
           </div>
 
           {pendingUsers.length === 0 ? (
             <div className="px-5 py-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
               <Clock className="w-4 h-4 text-slate-400" />
-              <span>No pending user registration requests right now.</span>
+              <span>
+                {currentUser.role === 'admin'
+                  ? 'No pending user or writer registration requests right now.'
+                  : 'No pending Writer registration requests right now.'}
+              </span>
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -137,8 +317,9 @@ export function DashboardPage({
                 <thead className="bg-slate-50 text-slate-600 text-xs font-semibold border-b border-slate-200">
                   <tr>
                     <th className="px-4 py-3 text-left">Applicant</th>
+                    <th className="px-4 py-3 text-left">Role / Coy</th>
                     <th className="px-4 py-3 text-left">Username</th>
-                    <th className="px-4 py-3 text-left">Email & Mobile</th>
+                    <th className="px-4 py-3 text-left">Email &amp; Mobile</th>
                     <th className="px-4 py-3 text-left">Requested On</th>
                     <th className="px-4 py-3 text-left">Status</th>
                     <th className="px-4 py-3 text-right">Decision</th>
@@ -149,7 +330,32 @@ export function DashboardPage({
                     const isBusy = processingUsername === u.username;
                     return (
                       <tr key={u.username} className="hover:bg-slate-50">
-                        <td className="px-4 py-3 font-medium text-slate-900">{u.fullName}</td>
+                        <td className="px-4 py-3">
+                          <div className="font-medium text-slate-900">{u.fullName}</div>
+                          {(u.rank || u.cisfNo) && (
+                            <div className="text-[11px] font-mono text-slate-500">
+                              {u.rank || ''}
+                              {u.rank && u.cisfNo ? ' · ' : ''}
+                              {u.cisfNo ? `CISF ${u.cisfNo}` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded capitalize font-semibold ${
+                              u.role === 'writer'
+                                ? 'bg-amber-100 text-amber-900'
+                                : 'bg-slate-100 text-slate-800'
+                            }`}
+                          >
+                            {u.role}
+                          </span>
+                          {u.coy && (
+                            <div className="text-[11px] font-bold text-[#0B2347] mt-1">
+                              {u.coy}
+                            </div>
+                          )}
+                        </td>
                         <td className="px-4 py-3 font-mono text-xs text-slate-800">{u.username}</td>
                         <td className="px-4 py-3 text-xs text-slate-600">
                           <div>{u.email || '—'}</div>
@@ -168,7 +374,7 @@ export function DashboardPage({
                             <button
                               type="button"
                               disabled={Boolean(processingUsername)}
-                              onClick={() => void handleReviewUser(u.username, 'approve')}
+                              onClick={() => void handleApproveUserClick(u.username)}
                               className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg inline-flex items-center gap-1"
                             >
                               <Check className="w-3.5 h-3.5" />
@@ -177,7 +383,10 @@ export function DashboardPage({
                             <button
                               type="button"
                               disabled={Boolean(processingUsername)}
-                              onClick={() => void handleReviewUser(u.username, 'reject')}
+                              onClick={() => {
+                                setRejectTarget(u);
+                                setRejectRemarks('');
+                              }}
                               className="px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1"
                             >
                               <X className="w-3.5 h-3.5" />
@@ -476,6 +685,275 @@ export function DashboardPage({
           </div>
         )}
       </section>
+
+      {/* Forwarded Claims from Coy Writers (Unit Administration Review) */}
+      {isUnitStaff && (
+        <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-2.5">
+              <Send className="w-4 h-4 text-[#D96802]" />
+              <h3 className="font-display font-bold text-slate-900 text-base">
+                Forwarded Claims from Coy Writers
+              </h3>
+              <span className="text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded tabular-nums">
+                {forwardedClaims.filter((c) => c.status === 'Forwarded').length} Newly Forwarded
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadForwardedClaims()}
+              className="text-xs font-medium text-blue-700 hover:underline inline-flex items-center gap-1"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${claimsLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          {forwardedClaims.length === 0 ? (
+            <div className="px-5 py-6 text-center text-xs text-slate-500">
+              No claims have been forwarded by Company Writers yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 text-slate-600 text-xs font-semibold border-b border-slate-200">
+                  <tr>
+                    <th className="px-4 py-3 text-left">Coy / Writer</th>
+                    <th className="px-4 py-3 text-left">Personnel</th>
+                    <th className="px-4 py-3 text-left">Hospital &amp; Bill</th>
+                    <th className="px-4 py-3 text-right">Amount</th>
+                    <th className="px-4 py-3 text-left">Status</th>
+                    <th className="px-4 py-3 text-right">Unit Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {forwardedClaims.slice(0, 15).map((claim) => {
+                    const badge = WRITER_CLAIM_STATUS_BADGE[claim.status];
+                    const itemCount = getApplicationTotalClaims(claim);
+                    const grandTotal = getApplicationGrandTotal(claim);
+                    return (
+                      <tr key={claim.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-3 text-xs">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">
+                            <Building2 className="w-3 h-3" />
+                            {claim.writerCoy}
+                          </span>
+                          <div className="text-slate-600 mt-0.5">{claim.writerName}</div>
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <div className="font-semibold text-slate-900">
+                            {claim.rank} {claim.personnelName}
+                            {itemCount > 1 && (
+                              <span className="ml-1.5 text-[11px] font-semibold text-blue-700">
+                                (+{itemCount - 1} more)
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-slate-500">
+                            CISF {claim.cisfNo} · {itemCount} claim{itemCount === 1 ? '' : 's'}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <div className="font-medium text-slate-900">{claim.hospitalName}</div>
+                          <div className="font-mono text-slate-500">
+                            {claim.billNo} {claim.billDate ? `· ${claim.billDate}` : ''}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold tabular-nums text-slate-900">
+                          {inr(grandTotal)}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-full font-semibold border ${badge.bg} ${badge.text} ${badge.border}`}
+                          >
+                            {claim.status}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {claim.status === 'Forwarded' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReviewClaimTarget({ claim, nextStatus: 'Under Review' });
+                                  setUnitReviewNote('');
+                                }}
+                                className="px-2 py-1 text-xs font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 rounded"
+                              >
+                                Under Review
+                              </button>
+                            )}
+                            {(claim.status === 'Forwarded' || claim.status === 'Under Review') && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReviewClaimTarget({ claim, nextStatus: 'Accepted' });
+                                    setUnitReviewNote('');
+                                  }}
+                                  className="px-2 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded"
+                                >
+                                  Accept
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReviewClaimTarget({ claim, nextStatus: 'Returned' });
+                                    setUnitReviewNote('');
+                                  }}
+                                  className="px-2 py-1 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded"
+                                >
+                                  Return
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Reject Registration Confirmation Modal */}
+      {rejectTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setRejectTarget(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-6"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-display text-lg font-bold text-slate-900">
+                Reject {rejectTarget.role === 'writer' ? 'Writer' : 'User'} Registration
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmRejectUser} className="space-y-3">
+              <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-900">
+                Rejecting <strong>{rejectTarget.fullName}</strong> (
+                <span className="font-mono">{rejectTarget.username}</span>
+                {rejectTarget.coy ? ` · ${rejectTarget.coy}` : ''}) will deny portal access.
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-700 mb-1 block">
+                  Rejection Remarks (Optional)
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={300}
+                  value={rejectRemarks}
+                  onChange={(e) => setRejectRemarks(e.target.value)}
+                  placeholder="Optional reason for rejection..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRejectTarget(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={Boolean(processingUsername)}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg"
+                >
+                  {processingUsername ? 'Rejecting...' : 'Confirm Reject'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Unit Claim Review Note Modal */}
+      {reviewClaimTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setReviewClaimTarget(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-6"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-display text-lg font-bold text-slate-900">
+                Mark Claim as {reviewClaimTarget.nextStatus}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setReviewClaimTarget(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmClaimReview} className="space-y-3">
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs text-slate-800">
+                Bill <span className="font-mono font-semibold">{reviewClaimTarget.claim.billNo}</span> for{' '}
+                <strong>
+                  {reviewClaimTarget.claim.rank} {reviewClaimTarget.claim.personnelName}
+                </strong>{' '}
+                ({reviewClaimTarget.claim.writerCoy})
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-700 mb-1 block">
+                  Unit Office Note / Remarks (Optional)
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={300}
+                  value={unitReviewNote}
+                  onChange={(e) => setUnitReviewNote(e.target.value)}
+                  placeholder="Optional remark for the Company Writer..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setReviewClaimTarget(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={updatingClaim}
+                  className={`px-4 py-2 text-xs font-semibold text-white rounded-lg disabled:opacity-50 ${
+                    reviewClaimTarget.nextStatus === 'Accepted'
+                      ? 'bg-emerald-700 hover:bg-emerald-800'
+                      : reviewClaimTarget.nextStatus === 'Returned'
+                        ? 'bg-red-600 hover:bg-red-700'
+                        : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
+                >
+                  {updatingClaim ? 'Updating...' : `Confirm ${reviewClaimTarget.nextStatus}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

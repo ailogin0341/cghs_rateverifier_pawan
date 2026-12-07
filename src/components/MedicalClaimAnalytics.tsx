@@ -4,9 +4,11 @@ import {
   Calendar,
   CheckCircle2,
   Coins,
+  FileClock,
   FileSpreadsheet,
   FileText,
   Hourglass,
+  IndianRupee,
   RefreshCw,
 } from 'lucide-react';
 import type {
@@ -18,6 +20,8 @@ import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 
 const ANALYTICS_EVENT_NAME = 'cisf-claims-register-updated';
 const ANALYTICS_CHANNEL_NAME = 'cisf-claims-analytics-sync';
+const WRITER_CLAIMS_EVENT_NAME = 'cisf:writer-claims-updated';
+const WRITER_CLAIMS_CHANNEL_NAME = 'cisf-writer-claims';
 
 export function notifyClaimsRegisterUpdated(): void {
   if (typeof window === 'undefined') return;
@@ -532,6 +536,57 @@ function Pie3DChart({
   );
 }
 
+function PendingUnitWriterSummaryPanel({
+  count,
+  totalAmount,
+}: {
+  count: number;
+  totalAmount: number;
+}) {
+  return (
+    <div
+      aria-label="Coy Writer Claims – Not Yet Received in Unit"
+      className="rounded-xl border border-dashed border-amber-400 bg-gradient-to-b from-amber-50/75 to-orange-50/75 overflow-hidden shadow-2xs"
+    >
+      <div className="bg-gradient-to-r from-amber-500 via-amber-500 to-orange-500 px-3.5 py-2 flex items-center gap-2">
+        <FileClock className="w-4 h-4 text-amber-50 shrink-0" />
+        <h4 className="font-display text-xs sm:text-sm font-bold text-white tracking-tight leading-snug">
+          Coy Writer Claims – Not Yet Received in Unit
+        </h4>
+      </div>
+      <div className="p-3 sm:p-3.5 grid grid-cols-2 gap-2.5 sm:gap-3">
+        <div className="rounded-lg border border-amber-200/80 bg-white/90 px-2.5 sm:px-3 py-2.5 flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-amber-100 text-amber-700 border border-amber-200/80 flex items-center justify-center shrink-0">
+            <FileText className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[11px] font-semibold text-amber-900/80 leading-tight">
+              No. of Claims
+            </div>
+            <div className="mt-0.5 font-display text-base sm:text-lg font-extrabold text-amber-950 tabular-nums">
+              {count.toLocaleString('en-IN')}
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-orange-200/80 bg-white/90 px-2.5 sm:px-3 py-2.5 flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-orange-100 text-orange-700 border border-orange-200/80 flex items-center justify-center shrink-0">
+            <IndianRupee className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[11px] font-semibold text-amber-900/80 leading-tight">
+              Total Amount (₹)
+            </div>
+            <div className="mt-0.5 font-display text-base sm:text-lg font-extrabold text-orange-700 tabular-nums truncate">
+              {formatInrFull(totalAmount)}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function MedicalClaimAnalytics() {
   const [selectedYear, setSelectedYear] = useState<string>('all');
   const [selectedMonth, setSelectedMonth] = useState<string>('all');
@@ -604,6 +659,7 @@ export function MedicalClaimAnalytics() {
 
     const onCustomEvent = () => triggerSync();
     window.addEventListener(ANALYTICS_EVENT_NAME, onCustomEvent);
+    window.addEventListener(WRITER_CLAIMS_EVENT_NAME, onCustomEvent);
 
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
@@ -614,20 +670,26 @@ export function MedicalClaimAnalytics() {
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
 
     let bc: BroadcastChannel | null = null;
+    let writerBc: BroadcastChannel | null = null;
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         bc = new BroadcastChannel(ANALYTICS_CHANNEL_NAME);
         bc.onmessage = () => triggerSync();
+        writerBc = new BroadcastChannel(WRITER_CLAIMS_CHANNEL_NAME);
+        writerBc.onmessage = () => triggerSync();
       }
     } catch {
       bc = null;
+      writerBc = null;
     }
 
     return () => {
       window.removeEventListener(ANALYTICS_EVENT_NAME, onCustomEvent);
+      window.removeEventListener(WRITER_CLAIMS_EVENT_NAME, onCustomEvent);
       window.removeEventListener('focus', onVisibilityOrFocus);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       if (bc) bc.close();
+      if (writerBc) writerBc.close();
     };
   }, [loadAnalytics]);
 
@@ -689,6 +751,15 @@ export function MedicalClaimAnalytics() {
     );
     return breakdown.length > 0 ? allSum : summary.totalClaimed;
   }, [breakdown, summary.totalClaimed]);
+  const writerPending = useMemo(() => {
+    const rawCount = Number(analytics?.writerPendingUnitClaims?.count);
+    const rawAmount = Number(analytics?.writerPendingUnitClaims?.totalAmount);
+    return {
+      count: Number.isFinite(rawCount) && rawCount > 0 ? Math.trunc(rawCount) : 0,
+      totalAmount:
+        Number.isFinite(rawAmount) && rawAmount > 0 ? Math.round(rawAmount * 100) / 100 : 0,
+    };
+  }, [analytics?.writerPendingUnitClaims]);
   const hasFilters = selectedYear !== 'all' || selectedMonth !== 'all';
 
   return (
@@ -918,32 +989,39 @@ export function MedicalClaimAnalytics() {
 
               {/* Chart & Summary Table OR Empty State */}
               {summary.totalClaims === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-6 py-10 text-center space-y-2.5">
-                  <div className="w-12 h-12 rounded-full bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center mx-auto">
-                    <FileSpreadsheet className="w-6 h-6" />
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-6 py-10 text-center space-y-2.5">
+                    <div className="w-12 h-12 rounded-full bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center mx-auto">
+                      <FileSpreadsheet className="w-6 h-6" />
+                    </div>
+                    <h4 className="font-display text-base font-bold text-slate-800">
+                      {hasFilters
+                        ? 'No Medical Claims Recorded for Selected Period'
+                        : 'No Medical Register Records Uploaded Yet'}
+                    </h4>
+                    <p className="text-xs sm:text-sm text-slate-600 max-w-md mx-auto">
+                      {hasFilters
+                        ? 'Try selecting a different Calendar Year or Month, or reset the filter to view all live register claims.'
+                        : 'Live claim analytics will appear automatically once an authorized administrator or user uploads the Medical Claim Register Excel file.'}
+                    </p>
+                    {hasFilters && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedYear('all');
+                          setSelectedMonth('all');
+                        }}
+                        className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0B4D9B] hover:bg-[#083B78] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Show All Register Records
+                      </button>
+                    )}
                   </div>
-                  <h4 className="font-display text-base font-bold text-slate-800">
-                    {hasFilters
-                      ? 'No Medical Claims Recorded for Selected Period'
-                      : 'No Medical Register Records Uploaded Yet'}
-                  </h4>
-                  <p className="text-xs sm:text-sm text-slate-600 max-w-md mx-auto">
-                    {hasFilters
-                      ? 'Try selecting a different Calendar Year or Month, or reset the filter to view all live register claims.'
-                      : 'Live claim analytics will appear automatically once an authorized administrator or user uploads the Medical Claim Register Excel file.'}
-                  </p>
-                  {hasFilters && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedYear('all');
-                        setSelectedMonth('all');
-                      }}
-                      className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0B4D9B] hover:bg-[#083B78] text-white text-xs font-semibold cursor-pointer"
-                    >
-                      Show All Register Records
-                    </button>
-                  )}
+
+                  <PendingUnitWriterSummaryPanel
+                    count={writerPending.count}
+                    totalAmount={writerPending.totalAmount}
+                  />
                 </div>
               ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
@@ -1089,6 +1167,12 @@ export function MedicalClaimAnalytics() {
                         </table>
                       </div>
                     </div>
+
+                    {/* Coy Writer Claims – Not Yet Received in Unit (Immediately below Grand Total) */}
+                    <PendingUnitWriterSummaryPanel
+                      count={writerPending.count}
+                      totalAmount={writerPending.totalAmount}
+                    />
 
                     {/* Footer Source & Last Updated Metadata */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1 text-xs text-slate-700">

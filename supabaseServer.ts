@@ -2,6 +2,26 @@ import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { attachClaimPortalServer } from './claimPortalServer.ts';
+import { attachNominalRollServer, lookupNominalRollEntry } from './nominalRollServer.ts';
+import { attachWriterExcelExportServer } from './writerExcelExportServer.ts';
+
+export const VALID_WRITER_COYS = [
+  'HQrs-Coy',
+  'OPS-Coy',
+  'A-Coy',
+  'B-Coy',
+  'C-Coy',
+  'Tower-Coy',
+] as const;
+
+export type WriterCoy = (typeof VALID_WRITER_COYS)[number];
+
+export interface ApprovalHistoryRecord {
+  decision: 'approved' | 'rejected' | 'status_updated';
+  by: string;
+  at: string;
+  remarks?: string;
+}
 
 export interface SupabaseAuthContext {
   uid: string;
@@ -13,8 +33,14 @@ export interface SupabaseAuthContext {
     fullName: string;
     email: string;
     mobile?: string;
-    role: 'admin' | 'user';
+    role: 'admin' | 'user' | 'writer';
     status: 'active' | 'inactive' | 'pending' | 'rejected';
+    cisfNo?: string;
+    rank?: string;
+    coy?: WriterCoy | string;
+    contactConsent?: boolean;
+    rejectionRemarks?: string | null;
+    approvalHistory?: ApprovalHistoryRecord[];
     mustChangePassword: boolean;
     registeredVia: 'self' | 'admin';
     reviewedAt?: string | null;
@@ -97,16 +123,137 @@ function getBearer(req: Request): string {
 
 type ProfileApprovalStatus = 'active' | 'inactive' | 'pending' | 'rejected';
 
+const WRITER_META_WORK_PREFIX = '__writer_meta__::';
+const WRITER_CLAIM_WORK_PREFIX = '__writer_claim__::';
+const WRITER_CLAIM_ITEMS_WORK_PREFIX = '__writer_claim_items__::';
+
+function normalizeWriterCoy(raw: unknown): WriterCoy | null {
+  const val = String(raw || '').trim();
+  return (VALID_WRITER_COYS as readonly string[]).includes(val) ? (val as WriterCoy) : null;
+}
+
+function normalizeCisfNineDigits(raw: unknown): string | null {
+  const cleaned = String(raw || '').replace(/\s+/g, '').trim();
+  return /^\d{9}$/.test(cleaned) ? cleaned : null;
+}
+
+function isSchemaFallbackError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code || '').toUpperCase();
+  const msg = String((err as { message?: unknown }).message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === '42P01' ||
+    code === '23514' ||
+    code === 'PGRST204' ||
+    code === 'PGRST205' ||
+    msg.includes('column') ||
+    msg.includes('constraint') ||
+    msg.includes('check constraint') ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache')
+  );
+}
+
+function parseApprovalHistory(raw: unknown): ApprovalHistoryRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ApprovalHistoryRecord[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const decision =
+      rec.decision === 'approved' || rec.decision === 'rejected' || rec.decision === 'status_updated'
+        ? rec.decision
+        : null;
+    const by = typeof rec.by === 'string' ? rec.by.trim() : '';
+    const at = typeof rec.at === 'string' ? rec.at.trim() : '';
+    if (!decision || !by || !at) continue;
+    const remarks = typeof rec.remarks === 'string' && rec.remarks.trim() ? rec.remarks.trim() : undefined;
+    out.push({ decision, by, at, ...(remarks ? { remarks } : {}) });
+  }
+  return out;
+}
+
+async function loadWriterMetaMap(admin: SupabaseClient | null): Promise<Map<string, Record<string, unknown>>> {
+  const map = new Map<string, Record<string, unknown>>();
+  if (!admin) return map;
+  try {
+    const { data, error } = await admin
+      .from('user_work')
+      .select('id, user_id, content')
+      .like('id', `${WRITER_META_WORK_PREFIX}%`);
+    if (error || !Array.isArray(data)) return map;
+    for (const row of data) {
+      const uid = String((row as Record<string, unknown>).user_id || '').trim();
+      const content = (row as Record<string, unknown>).content;
+      if (uid && content && typeof content === 'object') {
+        map.set(uid, content as Record<string, unknown>);
+      }
+    }
+  } catch {
+    // ignore fallback read errors
+  }
+  return map;
+}
+
+async function loadWriterMetaForUid(
+  client: SupabaseClient | null,
+  uid: string
+): Promise<Record<string, unknown> | null> {
+  if (!client || !uid) return null;
+  try {
+    const { data, error } = await client
+      .from('user_work')
+      .select('content')
+      .eq('id', `${WRITER_META_WORK_PREFIX}${uid}`)
+      .maybeSingle();
+    if (error || !data || typeof data.content !== 'object' || !data.content) return null;
+    return data.content as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function saveWriterMetaWorkBestEffort(
+  writer: SupabaseClient | null,
+  uid: string,
+  meta: Record<string, unknown>
+) {
+  if (!writer || !uid) return;
+  try {
+    await writer.from('user_work').upsert(
+      {
+        id: `${WRITER_META_WORK_PREFIX}${uid}`,
+        user_id: uid,
+        title: '__WRITER_ACCOUNT_META__',
+        content: meta,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
 function mapProfileRow(
   row: Record<string, unknown>,
   fallbackMobile?: string,
-  authApprovalMeta?: unknown
+  authApprovalMeta?: unknown,
+  authUserMeta?: Record<string, unknown>,
+  writerMetaFallback?: Record<string, unknown> | null
 ) {
   const rowMobile = typeof row.mobile === 'string' && row.mobile.trim() ? row.mobile.trim() : '';
-  const mobile = rowMobile || fallbackMobile || '';
+  const workMobile =
+    typeof writerMetaFallback?.mobile === 'string' && writerMetaFallback.mobile.trim()
+      ? writerMetaFallback.mobile.trim()
+      : '';
+  const mobile = rowMobile || fallbackMobile || workMobile || '';
   const rawStatus = String(row.status || '').toLowerCase();
   const rowApproval = String(row.approval_status || '').toLowerCase();
-  const metaApproval = String(authApprovalMeta || '').toLowerCase();
+  const metaApproval = String(
+    authApprovalMeta ?? authUserMeta?.approval_status ?? writerMetaFallback?.approvalStatus ?? ''
+  ).toLowerCase();
   const registeredVia = (row.registered_via === 'admin' ? 'admin' : 'self') as 'self' | 'admin';
   const lastLogin = typeof row.last_login === 'string' ? row.last_login : null;
 
@@ -129,18 +276,80 @@ function mapProfileRow(
     }
   }
 
+  const rawRole = String(row.role || '').toLowerCase();
+  const metaRole = String(
+    authUserMeta?.account_role || writerMetaFallback?.role || ''
+  ).toLowerCase();
+  const role: 'admin' | 'user' | 'writer' =
+    rawRole === 'admin'
+      ? 'admin'
+      : rawRole === 'writer' || metaRole === 'writer'
+        ? 'writer'
+        : 'user';
+
+  const cisfNo =
+    (typeof row.cisf_no === 'string' && row.cisf_no.trim()) ||
+    (typeof writerMetaFallback?.cisfNo === 'string' && writerMetaFallback.cisfNo.trim()) ||
+    (typeof authUserMeta?.cisf_no === 'string' && authUserMeta.cisf_no.trim()) ||
+    '';
+  const rank =
+    (typeof row.rank === 'string' && row.rank.trim()) ||
+    (typeof writerMetaFallback?.rank === 'string' && writerMetaFallback.rank.trim()) ||
+    (typeof authUserMeta?.rank === 'string' && authUserMeta.rank.trim()) ||
+    '';
+  const coy =
+    normalizeWriterCoy(row.coy) ||
+    normalizeWriterCoy(writerMetaFallback?.coy) ||
+    normalizeWriterCoy(authUserMeta?.coy) ||
+    '';
+  const contactConsent = Boolean(
+    row.contact_consent ?? writerMetaFallback?.contactConsent ?? authUserMeta?.contact_consent
+  );
+  const rejectionRemarks =
+    (typeof row.rejection_remarks === 'string' && row.rejection_remarks.trim()) ||
+    (typeof writerMetaFallback?.rejectionRemarks === 'string' &&
+      writerMetaFallback.rejectionRemarks.trim()) ||
+    (typeof authUserMeta?.rejection_remarks === 'string' && authUserMeta.rejection_remarks.trim()) ||
+    null;
+  const rowHistory = parseApprovalHistory(row.approval_history);
+  const workHistory = parseApprovalHistory(writerMetaFallback?.approvalHistory);
+  const metaHistory = parseApprovalHistory(authUserMeta?.approval_history);
+  const approvalHistory =
+    rowHistory.length >= workHistory.length && rowHistory.length >= metaHistory.length
+      ? rowHistory
+      : workHistory.length >= metaHistory.length
+        ? workHistory
+        : metaHistory;
+
+  const reviewedAt =
+    (typeof row.reviewed_at === 'string' && row.reviewed_at) ||
+    (typeof writerMetaFallback?.reviewedAt === 'string' && writerMetaFallback.reviewedAt) ||
+    (typeof authUserMeta?.reviewed_at === 'string' && authUserMeta.reviewed_at) ||
+    null;
+  const reviewedBy =
+    (typeof row.reviewed_by === 'string' && row.reviewed_by) ||
+    (typeof writerMetaFallback?.reviewedBy === 'string' && writerMetaFallback.reviewedBy) ||
+    (typeof authUserMeta?.reviewed_by === 'string' && authUserMeta.reviewed_by) ||
+    null;
+
   return {
     id: String(row.id || ''),
     username: String(row.username || ''),
     fullName: String(row.full_name || row.username || 'User'),
     email: String(row.email || ''),
     ...(mobile ? { mobile } : {}),
-    role: (row.role === 'admin' ? 'admin' : 'user') as 'admin' | 'user',
+    role,
     status,
+    ...(cisfNo ? { cisfNo } : {}),
+    ...(rank ? { rank } : {}),
+    ...(coy ? { coy } : {}),
+    ...(role === 'writer' || contactConsent ? { contactConsent } : {}),
+    ...(rejectionRemarks ? { rejectionRemarks } : {}),
+    ...(approvalHistory.length > 0 ? { approvalHistory } : {}),
     mustChangePassword: Boolean(row.must_change_password),
     registeredVia,
-    reviewedAt: typeof row.reviewed_at === 'string' ? row.reviewed_at : null,
-    reviewedBy: typeof row.reviewed_by === 'string' ? row.reviewed_by : null,
+    reviewedAt,
+    reviewedBy,
     lastLogin,
     createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
   };
@@ -152,7 +361,11 @@ async function setProfileApprovalStatusBestEffort(
   uid: string,
   targetStatus: ProfileApprovalStatus,
   reviewerUsername?: string,
-  extraProfileUpdates: Record<string, unknown> = {}
+  extraProfileUpdates: Record<string, unknown> = {},
+  options?: {
+    rejectionRemarks?: string | null;
+    decision?: 'approved' | 'rejected' | 'status_updated';
+  }
 ) {
   const approvalLabel =
     targetStatus === 'active'
@@ -164,14 +377,63 @@ async function setProfileApprovalStatusBestEffort(
           : 'approved';
   const nowIso = new Date().toISOString();
 
+  const { data: currentProf } = await writer
+    .from('profiles')
+    .select('*')
+    .eq('id', uid)
+    .maybeSingle();
+
+  let existingAuthMeta: Record<string, unknown> = {};
   if (admin && uid) {
     try {
       const { data: existingAuth } = await admin.auth.admin.getUserById(uid);
+      existingAuthMeta = (existingAuth?.user?.user_metadata || {}) as Record<string, unknown>;
+    } catch {
+      existingAuthMeta = {};
+    }
+  }
+  const existingWorkMeta = await loadWriterMetaForUid(admin || writer, uid);
+
+  const prevHistory =
+    parseApprovalHistory(currentProf?.approval_history).length > 0
+      ? parseApprovalHistory(currentProf?.approval_history)
+      : parseApprovalHistory(existingWorkMeta?.approvalHistory).length > 0
+        ? parseApprovalHistory(existingWorkMeta?.approvalHistory)
+        : parseApprovalHistory(existingAuthMeta?.approval_history);
+
+  const nextHistory = [...prevHistory];
+  if (reviewerUsername && options?.decision) {
+    nextHistory.push({
+      decision: options.decision,
+      by: reviewerUsername,
+      at: nowIso,
+      ...(options.rejectionRemarks ? { remarks: options.rejectionRemarks } : {}),
+    });
+  }
+
+  const nextRejectionRemarks =
+    options?.rejectionRemarks !== undefined
+      ? options.rejectionRemarks || null
+      : targetStatus === 'active'
+        ? null
+        : (currentProf?.rejection_remarks as string | null | undefined) ?? null;
+
+  if (admin && uid) {
+    try {
       await admin.auth.admin.updateUserById(uid, {
         ...(targetStatus === 'active' ? { email_confirm: true } : {}),
         user_metadata: {
-          ...(existingAuth?.user?.user_metadata || {}),
+          ...existingAuthMeta,
           approval_status: approvalLabel,
+          ...(reviewerUsername ? { reviewed_at: nowIso, reviewed_by: reviewerUsername } : {}),
+          ...(options?.rejectionRemarks !== undefined || targetStatus === 'active'
+            ? { rejection_remarks: nextRejectionRemarks }
+            : {}),
+          ...(nextHistory.length > 0 ? { approval_history: nextHistory } : {}),
+          ...(extraProfileUpdates.role ? { account_role: extraProfileUpdates.role } : {}),
+          ...(extraProfileUpdates.coy !== undefined ? { coy: extraProfileUpdates.coy } : {}),
+          ...(extraProfileUpdates.cisf_no !== undefined ? { cisf_no: extraProfileUpdates.cisf_no } : {}),
+          ...(extraProfileUpdates.rank !== undefined ? { rank: extraProfileUpdates.rank } : {}),
         },
       });
     } catch {
@@ -179,11 +441,41 @@ async function setProfileApprovalStatusBestEffort(
     }
   }
 
+  if (
+    existingWorkMeta ||
+    extraProfileUpdates.role === 'writer' ||
+    String(currentProf?.role || '').toLowerCase() === 'writer' ||
+    String(existingAuthMeta?.account_role || '').toLowerCase() === 'writer'
+  ) {
+    await saveWriterMetaWorkBestEffort(admin || writer, uid, {
+      ...(existingWorkMeta || {}),
+      role: String(
+        extraProfileUpdates.role ||
+          currentProf?.role ||
+          existingAuthMeta?.account_role ||
+          existingWorkMeta?.role ||
+          'writer'
+      ),
+      ...(extraProfileUpdates.coy !== undefined ? { coy: extraProfileUpdates.coy } : {}),
+      ...(extraProfileUpdates.cisf_no !== undefined ? { cisfNo: extraProfileUpdates.cisf_no } : {}),
+      ...(extraProfileUpdates.rank !== undefined ? { rank: extraProfileUpdates.rank } : {}),
+      approvalStatus: approvalLabel,
+      reviewedAt: reviewerUsername ? nowIso : existingWorkMeta?.reviewedAt || null,
+      reviewedBy: reviewerUsername || existingWorkMeta?.reviewedBy || null,
+      rejectionRemarks: nextRejectionRemarks,
+      approvalHistory: nextHistory,
+    });
+  }
+
   const richUpdate: Record<string, unknown> = {
     ...extraProfileUpdates,
     status: targetStatus,
     approval_status: approvalLabel,
     ...(reviewerUsername ? { reviewed_at: nowIso, reviewed_by: reviewerUsername } : {}),
+    ...(options?.rejectionRemarks !== undefined || targetStatus === 'active'
+      ? { rejection_remarks: nextRejectionRemarks }
+      : {}),
+    ...(nextHistory.length > 0 ? { approval_history: nextHistory } : {}),
   };
 
   const { data: richData, error: richErr } = await writer
@@ -197,10 +489,18 @@ async function setProfileApprovalStatusBestEffort(
     return richData as Record<string, unknown>;
   }
 
-  // Fallback for live databases where profiles_status_check or approval_status hasn't been migrated yet
+  // Fallback for live databases where profiles_status_check, profiles_role_check, or new columns haven't been migrated yet
   const legacyStatus = targetStatus === 'active' ? 'active' : 'inactive';
   const legacyUpdate: Record<string, unknown> = {
-    ...extraProfileUpdates,
+    ...(typeof extraProfileUpdates.full_name === 'string'
+      ? { full_name: extraProfileUpdates.full_name }
+      : {}),
+    ...(typeof extraProfileUpdates.email === 'string' ? { email: extraProfileUpdates.email } : {}),
+    ...(extraProfileUpdates.role === 'admin' || extraProfileUpdates.role === 'user'
+      ? { role: extraProfileUpdates.role }
+      : extraProfileUpdates.role === 'writer'
+        ? { role: 'user' }
+        : {}),
     status: legacyStatus,
   };
   const { data: legacyData, error: legacyErr } = await writer
@@ -736,6 +1036,9 @@ export function isSupabaseConfiguredOnServer(): boolean {
   return Boolean(url && anonKey && !isSecretKeyFormat(anonKey));
 }
 
+const revokedDeletedUids = new Set<string>();
+const deletingSelfAccounts = new Set<string>();
+
 async function resolveAuthenticatedContext(req: AuthedRequest, res: Response): Promise<boolean> {
   const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
   if (!url || !anonKey || isSecretKeyFormat(anonKey)) {
@@ -754,6 +1057,10 @@ async function resolveAuthenticatedContext(req: AuthedRequest, res: Response): P
     const { data: userData, error: userErr } = await anon.auth.getUser(token);
     if (userErr || !userData.user) {
       res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return false;
+    }
+    if (revokedDeletedUids.has(userData.user.id)) {
+      res.status(401).json({ error: 'This account has been deleted and login access has been permanently revoked.' });
       return false;
     }
 
@@ -778,13 +1085,16 @@ async function resolveAuthenticatedContext(req: AuthedRequest, res: Response): P
       return false;
     }
 
+    const writerMeta = await loadWriterMetaForUid(reader, userData.user.id);
     const metaMobile = normalizeMobileNumber(
       String(userData.user.user_metadata?.mobile || userData.user.phone || '')
     );
     const profile = mapProfileRow(
       profileRow as Record<string, unknown>,
       metaMobile || undefined,
-      userData.user.user_metadata?.approval_status
+      userData.user.user_metadata?.approval_status,
+      (userData.user.user_metadata || {}) as Record<string, unknown>,
+      writerMeta
     );
 
     if (adminClient && profile.role === 'admin' && !adminRoleResult.error) {
@@ -793,11 +1103,17 @@ async function resolveAuthenticatedContext(req: AuthedRequest, res: Response): P
 
     if (profile.status !== 'active') {
       const denialMsg =
-        profile.status === 'pending'
-          ? 'Your account is Pending Administrator Approval.'
-          : profile.status === 'rejected'
-            ? 'Your registration request was rejected by an Administrator.'
-            : 'Account is inactive. Contact Administrator.';
+        profile.role === 'writer'
+          ? profile.status === 'pending'
+            ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+            : profile.status === 'rejected'
+              ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
+              : 'Your Writer Account is currently inactive. Please contact your Unit Administration.'
+          : profile.status === 'pending'
+            ? 'Your account is Pending Administrator Approval.'
+            : profile.status === 'rejected'
+              ? 'Your registration request was rejected by an Administrator.'
+              : 'Account is inactive. Contact Administrator.';
       res.status(403).json({ error: denialMsg });
       return false;
     }
@@ -886,6 +1202,22 @@ export function attachSupabaseServer(app: Express) {
   const requireAdminRole = (req: AuthedRequest, res: Response, next: NextFunction) => {
     if (!req.sbAuth || req.sbAuth.profile.role !== 'admin') {
       res.status(403).json({ error: 'Administrator privileges required.' });
+      return;
+    }
+    next();
+  };
+
+  const rejectWriterRole = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.sbAuth || req.sbAuth.profile.role === 'writer') {
+      res.status(403).json({ error: 'Access denied for Writer accounts.' });
+      return;
+    }
+    next();
+  };
+
+  const requireUnitStaffRole = (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.sbAuth || (req.sbAuth.profile.role !== 'admin' && req.sbAuth.profile.role !== 'user')) {
+      res.status(403).json({ error: 'Unit Administration or User privileges required.' });
       return;
     }
     next();
@@ -1374,6 +1706,364 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
+  // ---------- WRITER REGISTRATION ----------
+  app.post('/api/supabase/auth/register-writer', requireSupabaseConfigured, async (req: Request, res: Response) => {
+    const ipLimit = consumeIpRateLimit(registerIpRateWindow, `regw:${getRequestIp(req)}`, 10, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      res.status(429).json({
+        error: `Too many registration requests. Please try again after ${Math.ceil(ipLimit.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    const {
+      cisfNo,
+      rank,
+      fullName,
+      coy,
+      mobile,
+      email,
+      username,
+      password,
+      confirmPassword,
+      contactConsent,
+    } = req.body as {
+      cisfNo?: string;
+      rank?: string;
+      fullName?: string;
+      coy?: string;
+      mobile?: string;
+      email?: string;
+      username?: string;
+      password?: string;
+      confirmPassword?: string;
+      contactConsent?: boolean;
+    };
+
+    const cleanCisfNo = normalizeCisfNineDigits(cisfNo);
+    const cleanRank = String(rank || '').trim();
+    const cleanName = String(fullName || '').trim();
+    const cleanCoy = normalizeWriterCoy(coy);
+    const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanUsername = String(username || '').trim();
+    const rawPassword = String(password || '');
+    const rawConfirm = String(confirmPassword || '');
+
+    if (!cleanCisfNo) {
+      res.status(400).json({ error: 'CISF Number must be an exact 9-digit number.' });
+      return;
+    }
+    if (!cleanRank || cleanRank.length < 2) {
+      res.status(400).json({ error: 'Rank is required.' });
+      return;
+    }
+    if (!cleanName || cleanName.length < 2) {
+      res.status(400).json({ error: 'Full Name is required.' });
+      return;
+    }
+    if (!cleanCoy) {
+      res.status(400).json({
+        error: 'Coy must be selected from HQrs-Coy, OPS-Coy, A-Coy, B-Coy, C-Coy, or Tower-Coy.',
+      });
+      return;
+    }
+    if (!normalizedMobile) {
+      res.status(400).json({
+        error: 'Enter a valid 10-digit Indian mobile number (or E.164 format like +919876543210).',
+      });
+      return;
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanUsername)) {
+      res.status(400).json({
+        error: 'Username must be 3-32 characters (letters, numbers, ., _, -).',
+      });
+      return;
+    }
+    const pwdErr = isStrongPassword(rawPassword);
+    if (pwdErr) {
+      res.status(400).json({ error: pwdErr });
+      return;
+    }
+    if (rawConfirm && rawPassword !== rawConfirm) {
+      res.status(400).json({ error: 'Password and confirm password do not match.' });
+      return;
+    }
+    if (contactConsent !== true) {
+      res.status(400).json({
+        error:
+          'You must accept the consent notice confirming your Name, Coy, and Mobile Number will be displayed on the Home Page after approval.',
+      });
+      return;
+    }
+
+    const anon = createAnonClient(url, anonKey);
+    const admin = createAdminClient(url, serviceRoleKey);
+
+    try {
+      let createdUserId = '';
+      let needsEmailConfirm = false;
+
+      if (admin) {
+        const [{ data: existingUsername }, { data: authUsersData }, writerMetaMap] = await Promise.all([
+          admin.from('profiles').select('id').ilike('username', cleanUsername).maybeSingle(),
+          admin.auth.admin.listUsers({ page: 1, perPage: 1000 }),
+          loadWriterMetaMap(admin),
+        ]);
+
+        if (existingUsername) {
+          res.status(409).json({ error: 'Username already exists. Choose a different username.' });
+          return;
+        }
+        const existingEmail = (authUsersData?.users || []).some(
+          (u) => String(u.email || '').toLowerCase() === cleanEmail
+        );
+        if (existingEmail) {
+          res.status(409).json({
+            error: 'An account with this email already exists. Please sign in instead.',
+          });
+          return;
+        }
+        const duplicateMobile = (authUsersData?.users || []).some((u) => {
+          const metaMob = normalizeMobileNumber(String(u.user_metadata?.mobile || u.phone || ''));
+          return metaMob === normalizedMobile;
+        });
+        if (duplicateMobile) {
+          res.status(409).json({
+            error: 'This mobile number is already registered with another account.',
+          });
+          return;
+        }
+        const duplicateCisfInMeta = (authUsersData?.users || []).some(
+          (u) => normalizeCisfNineDigits(u.user_metadata?.cisf_no) === cleanCisfNo
+        );
+        let duplicateCisfInProfiles = false;
+        try {
+          const { data: profByCisf } = await admin
+            .from('profiles')
+            .select('id')
+            .eq('cisf_no', cleanCisfNo)
+            .maybeSingle();
+          duplicateCisfInProfiles = Boolean(profByCisf?.id);
+        } catch {
+          duplicateCisfInProfiles = false;
+        }
+        const duplicateCisfInWork = Array.from(writerMetaMap.values()).some(
+          (wm) => normalizeCisfNineDigits(wm.cisfNo) === cleanCisfNo
+        );
+        if (duplicateCisfInMeta || duplicateCisfInProfiles || duplicateCisfInWork) {
+          res.status(409).json({
+            error: 'An account with this 9-digit CISF Number is already registered.',
+          });
+          return;
+        }
+
+        const { data: created, error: createErr } = await admin.auth.admin.createUser({
+          email: cleanEmail,
+          password: rawPassword,
+          email_confirm: true,
+          user_metadata: {
+            username: cleanUsername,
+            full_name: cleanName,
+            mobile: normalizedMobile,
+            account_role: 'writer',
+            cisf_no: cleanCisfNo,
+            rank: cleanRank,
+            coy: cleanCoy,
+            contact_consent: true,
+            approval_status: 'pending',
+          },
+        });
+        if (createErr || !created.user) {
+          console.error('Register writer createUser error:', createErr);
+          res.status(400).json({ error: 'Unable to create Writer account with provided details.' });
+          return;
+        }
+        createdUserId = created.user.id;
+      } else {
+        const { data: signUpData, error: signUpErr } = await anon.auth.signUp({
+          email: cleanEmail,
+          password: rawPassword,
+          options: {
+            data: {
+              username: cleanUsername,
+              full_name: cleanName,
+              mobile: normalizedMobile,
+              account_role: 'writer',
+              cisf_no: cleanCisfNo,
+              rank: cleanRank,
+              coy: cleanCoy,
+              contact_consent: true,
+              approval_status: 'pending',
+            },
+          },
+        });
+        if (signUpErr || !signUpData.user) {
+          res.status(400).json({ error: 'Unable to register Writer account. Verify inputs and try again.' });
+          return;
+        }
+        if (Array.isArray(signUpData.user.identities) && signUpData.user.identities.length === 0) {
+          res.status(409).json({ error: 'An account with this email already exists.' });
+          return;
+        }
+        createdUserId = signUpData.user.id;
+        needsEmailConfirm = !signUpData.session;
+      }
+
+      if (admin) {
+        const writerProfilePayload = {
+          id: createdUserId,
+          username: cleanUsername,
+          full_name: cleanName,
+          email: cleanEmail,
+          mobile: normalizedMobile,
+          role: 'writer',
+          status: 'pending',
+          approval_status: 'pending',
+          registered_via: 'self',
+          cisf_no: cleanCisfNo,
+          rank: cleanRank,
+          coy: cleanCoy,
+          contact_consent: true,
+        };
+        const { error: richUpsertErr } = await admin
+          .from('profiles')
+          .upsert(writerProfilePayload, { onConflict: 'id' });
+
+        if (richUpsertErr && isSchemaFallbackError(richUpsertErr)) {
+          await admin.from('profiles').upsert(
+            {
+              id: createdUserId,
+              username: cleanUsername,
+              full_name: cleanName,
+              email: cleanEmail,
+              role: 'user',
+              status: 'inactive',
+              registered_via: 'self',
+            },
+            { onConflict: 'id' }
+          );
+        }
+
+        await saveWriterMetaWorkBestEffort(admin, createdUserId, {
+          role: 'writer',
+          cisfNo: cleanCisfNo,
+          rank: cleanRank,
+          coy: cleanCoy,
+          mobile: normalizedMobile,
+          contactConsent: true,
+          approvalStatus: 'pending',
+          approvalHistory: [],
+        });
+
+        await setProfileApprovalStatusBestEffort(admin, admin, createdUserId, 'pending', undefined, {
+          role: 'writer',
+          cisf_no: cleanCisfNo,
+          rank: cleanRank,
+          coy: cleanCoy,
+          contact_consent: true,
+        });
+        await setProfileMobileBestEffort(admin, createdUserId, normalizedMobile);
+
+        await admin.from('audit_logs').insert({
+          user_id: createdUserId,
+          username: cleanUsername,
+          action: 'WRITER_REGISTER_PENDING',
+          details: `New Writer registration submitted by ${cleanUsername} (${cleanCoy}) - Pending Approval`,
+          device: 'Web Browser',
+        });
+      }
+
+      res.json({
+        ok: true,
+        needsEmailConfirm,
+        requireApproval: true,
+        approvalStatus: 'pending',
+        message:
+          'Writer Registration submitted! Your account is Pending Approval. You can sign in after approval by Admin or Unit User.',
+      });
+    } catch (err) {
+      console.error('Supabase writer register error:', err);
+      res.status(500).json({ error: 'Failed to register Writer account.' });
+    }
+  });
+
+  // ---------- PUBLIC COY-WISE WRITER CONTACT DETAILS ----------
+  app.get('/api/public/writers/contacts', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.json({
+        ok: true,
+        writersByCoy: VALID_WRITER_COYS.map((coy) => ({ coy, writers: [] })),
+        writers: [],
+      });
+      return;
+    }
+
+    try {
+      const [{ data: profRows, error: profErr }, { data: authUsersData }, writerMetaMap] =
+        await Promise.all([
+          admin.from('profiles').select('*').order('full_name', { ascending: true }),
+          admin.auth.admin.listUsers({ page: 1, perPage: 1000 }),
+          loadWriterMetaMap(admin),
+        ]);
+
+      if (profErr) throw profErr;
+
+      const authMetaByUid = new Map<string, Record<string, unknown>>();
+      const mobileByUid = new Map<string, string>();
+      for (const au of authUsersData?.users || []) {
+        authMetaByUid.set(au.id, (au.user_metadata || {}) as Record<string, unknown>);
+        const mob = normalizeMobileNumber(String(au.user_metadata?.mobile || au.phone || ''));
+        if (mob) mobileByUid.set(au.id, mob);
+      }
+
+      const activeWriters: Array<{ fullName: string; coy: WriterCoy; mobile: string }> = [];
+      for (const row of profRows || []) {
+        const uid = String((row as Record<string, unknown>).id || '');
+        const authMeta = authMetaByUid.get(uid);
+        const mapped = mapProfileRow(
+          row as Record<string, unknown>,
+          mobileByUid.get(uid),
+          authMeta?.approval_status,
+          authMeta,
+          writerMetaMap.get(uid) || null
+        );
+        const validCoy = normalizeWriterCoy(mapped.coy);
+        if (mapped.role === 'writer' && mapped.status === 'active' && validCoy && mapped.mobile) {
+          activeWriters.push({
+            fullName: mapped.fullName,
+            coy: validCoy,
+            mobile: mapped.mobile,
+          });
+        }
+      }
+
+      const writersByCoy = VALID_WRITER_COYS.map((coy) => ({
+        coy,
+        writers: activeWriters
+          .filter((w) => w.coy === coy)
+          .sort((a, b) => a.fullName.localeCompare(b.fullName)),
+      }));
+
+      res.json({
+        ok: true,
+        writersByCoy,
+        writers: activeWriters,
+      });
+    } catch (err) {
+      console.error('Public writer contacts fetch error:', err);
+      res.status(500).json({ error: 'Unable to load Coy-wise Writer contact details.' });
+    }
+  });
+
   app.post('/api/supabase/auth/login', requireSupabaseConfigured, async (req: Request, res: Response) => {
     const clientIp = getRequestIp(req);
     const ipLimit = consumeIpRateLimit(loginIpRateWindow, clientIp, 25, 15 * 60 * 1000);
@@ -1385,10 +2075,11 @@ export function attachSupabaseServer(app: Express) {
     }
 
     const { url, anonKey, serviceRoleKey, initialAdminEmail } = getSupabaseEnv();
-    const { identifier, password, device } = req.body as {
+    const { identifier, password, device, loginMode } = req.body as {
       identifier?: string;
       password?: string;
       device?: string;
+      loginMode?: 'admin' | 'user' | 'writer';
     };
 
     const rawIdentifier = String(identifier || '').trim();
@@ -1569,13 +2260,16 @@ export function attachSupabaseServer(app: Express) {
         return;
       }
 
+      const writerMeta = await loadWriterMetaForUid(reader, authData.user.id);
       const metaMobile = normalizeMobileNumber(
         String(authData.user.user_metadata?.mobile || authData.user.phone || '')
       );
       const profile = mapProfileRow(
         profileRow as Record<string, unknown>,
         metaMobile || undefined,
-        authData.user.user_metadata?.approval_status
+        authData.user.user_metadata?.approval_status,
+        (authData.user.user_metadata || {}) as Record<string, unknown>,
+        writerMeta
       );
 
       if (!ensuredInitialAdmin && admin && profile.role === 'admin' && !adminRoleResult.error) {
@@ -1585,10 +2279,16 @@ export function attachSupabaseServer(app: Express) {
       if (profile.status !== 'active') {
         const denyReason =
           profile.status === 'pending'
-            ? 'Account pending Administrator approval'
+            ? profile.role === 'writer'
+              ? 'Writer registration pending approval'
+              : 'Account pending Administrator approval'
             : profile.status === 'rejected'
-              ? 'Registration request rejected'
-              : 'Account deactivated';
+              ? profile.role === 'writer'
+                ? 'Writer registration rejected'
+                : 'Registration request rejected'
+              : profile.role === 'writer'
+                ? 'Writer account inactive'
+                : 'Account deactivated';
         await (admin || userClient).from('login_history').insert({
           user_id: authData.user.id,
           username: profile.username,
@@ -1597,20 +2297,45 @@ export function attachSupabaseServer(app: Express) {
           device: cleanDevice,
         });
         const denyError =
-          profile.status === 'pending'
-            ? 'Your account is Pending Administrator Approval. You can sign in once an Administrator approves your request.'
-            : profile.status === 'rejected'
-              ? 'Your registration request was rejected by an Administrator. Access denied.'
-              : 'Your account has been deactivated by an Administrator.';
+          profile.role === 'writer'
+            ? profile.status === 'pending'
+              ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+              : profile.status === 'rejected'
+                ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
+                : 'Your Writer Account is currently inactive. Please contact your Unit Administration.'
+            : profile.status === 'pending'
+              ? 'Your account is Pending Administrator Approval. You can sign in once an Administrator approves your request.'
+              : profile.status === 'rejected'
+                ? 'Your registration request was rejected by an Administrator. Access denied.'
+                : 'Your account has been deactivated by an Administrator.';
         const denyCode =
-          profile.status === 'pending'
-            ? 'PENDING_APPROVAL'
-            : profile.status === 'rejected'
-              ? 'ACCOUNT_REJECTED'
-              : 'ACCOUNT_INACTIVE';
+          profile.role === 'writer'
+            ? profile.status === 'pending'
+              ? 'WRITER_PENDING_APPROVAL'
+              : profile.status === 'rejected'
+                ? 'WRITER_REJECTED'
+                : 'WRITER_INACTIVE'
+            : profile.status === 'pending'
+              ? 'PENDING_APPROVAL'
+              : profile.status === 'rejected'
+                ? 'ACCOUNT_REJECTED'
+                : 'ACCOUNT_INACTIVE';
         res.status(403).json({
           error: denyError,
           code: denyCode,
+        });
+        return;
+      }
+
+      if (loginMode === 'writer' && profile.role !== 'writer') {
+        res.status(403).json({
+          error: 'This login portal is exclusively for approved Writer accounts. Please use Admin Login or User Login.',
+        });
+        return;
+      }
+      if ((loginMode === 'admin' || loginMode === 'user') && profile.role === 'writer') {
+        res.status(403).json({
+          error: 'Writer accounts must sign in through the Writer Login portal on the home page.',
         });
         return;
       }
@@ -1632,7 +2357,7 @@ export function attachSupabaseServer(app: Express) {
           user_id: authData.user.id,
           username: profile.username,
           action: 'LOGIN_SUCCESS',
-          details: `User ${profile.username} signed in`,
+          details: `${profile.role === 'writer' ? 'Writer' : 'User'} ${profile.username} signed in`,
           device: cleanDevice,
         }),
       ]);
@@ -1672,6 +2397,10 @@ export function attachSupabaseServer(app: Express) {
         res.status(401).json({ error: 'Session refresh expired. Please sign in again.' });
         return;
       }
+      if (revokedDeletedUids.has(data.user.id)) {
+        res.status(401).json({ error: 'This account has been deleted and login access has been permanently revoked.' });
+        return;
+      }
 
       const admin = createAdminClient(url, serviceRoleKey);
       const userClient = createUserClient(url, anonKey, data.session.access_token);
@@ -1685,19 +2414,28 @@ export function attachSupabaseServer(app: Express) {
         res.status(403).json({ error: 'Account profile not found.' });
         return;
       }
+      const writerMeta = await loadWriterMetaForUid(admin || userClient, data.user.id);
       const profile = mapProfileRow(
         profRow as Record<string, unknown>,
         undefined,
-        data.user.user_metadata?.approval_status
+        data.user.user_metadata?.approval_status,
+        (data.user.user_metadata || {}) as Record<string, unknown>,
+        writerMeta
       );
       if (profile.status !== 'active') {
         res.status(403).json({
           error:
-            profile.status === 'pending'
-              ? 'Your account is Pending Administrator Approval.'
-              : profile.status === 'rejected'
-                ? 'Your registration request was rejected by an Administrator.'
-                : 'Account is inactive.',
+            profile.role === 'writer'
+              ? profile.status === 'pending'
+                ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+                : profile.status === 'rejected'
+                  ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
+                  : 'Your Writer Account is currently inactive. Please contact your Unit Administration.'
+              : profile.status === 'pending'
+                ? 'Your account is Pending Administrator Approval.'
+                : profile.status === 'rejected'
+                  ? 'Your registration request was rejected by an Administrator.'
+                  : 'Account is inactive.',
         });
         return;
       }
@@ -1842,6 +2580,224 @@ export function attachSupabaseServer(app: Express) {
       res.status(500).json({ error: 'Failed to update password in Supabase Auth.' });
     }
   });
+
+  // ---------- VOLUNTARY SELF ACCOUNT DELETION (AUTHENTICATED USERS & WRITERS ONLY) ----------
+  const handleSelfDeleteAccount = async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const uid = auth.uid;
+    const role = auth.profile.role;
+
+    // Never allow Administrator self-deletion or deleting any other user's account
+    if (role !== 'user' && role !== 'writer') {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (admin) {
+        await admin.from('audit_logs').insert({
+          user_id: uid,
+          username: auth.profile.username,
+          action: 'ACCESS_DENIED',
+          details: `Blocked disallowed self-deletion attempt by ${role} account ${auth.profile.username}`,
+          device: 'Web Browser',
+        });
+      }
+      res.status(403).json({
+        error: 'Self-account deletion is restricted to approved Users and Writers. Administrator accounts cannot be self-deleted.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      acknowledged?: unknown;
+      confirmText?: unknown;
+      currentPassword?: unknown;
+      targetUserId?: unknown;
+      targetUsername?: unknown;
+    };
+
+    // Reject explicit cross-account deletion attempts if a client tries to pass another identifier
+    if (
+      (typeof body.targetUserId === 'string' && body.targetUserId.trim() && body.targetUserId.trim() !== uid) ||
+      (typeof body.targetUsername === 'string' &&
+        body.targetUsername.trim() &&
+        body.targetUsername.trim().toLowerCase() !== auth.profile.username.toLowerCase())
+    ) {
+      res.status(403).json({ error: 'Unauthorized: You may only delete your own authenticated account.' });
+      return;
+    }
+
+    if (body.acknowledged !== true) {
+      res.status(400).json({
+        error: 'You must confirm the mandatory acknowledgment checkbox before deleting your account.',
+      });
+      return;
+    }
+
+    if (String(body.confirmText || '').trim() !== 'DELETE') {
+      res.status(400).json({
+        error: 'Please type DELETE in uppercase to confirm permanent account deletion.',
+      });
+      return;
+    }
+
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    if (!currentPassword) {
+      res.status(400).json({
+        error: 'Current password reauthentication is required before deleting your account.',
+      });
+      return;
+    }
+
+    if (deletingSelfAccounts.has(uid)) {
+      res.status(409).json({ error: 'Account deletion is already being processed.' });
+      return;
+    }
+
+    const { url, anonKey, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    if (!admin) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required on the server for secure account deletion.',
+      });
+      return;
+    }
+
+    deletingSelfAccounts.add(uid);
+    try {
+      // 1. Reauthenticate active user identity directly against Supabase Auth
+      const anon = createAnonClient(url, anonKey);
+      const { data: reauthData, error: reauthErr } = await anon.auth.signInWithPassword({
+        email: auth.email,
+        password: currentPassword,
+      });
+      if (reauthErr || !reauthData.session || !reauthData.user || reauthData.user.id !== uid) {
+        res.status(401).json({
+          error: 'Current password verification failed. Please enter your valid current password.',
+        });
+        return;
+      }
+
+      // 2. Preserve all official administrative, claim, nominal roll, and bill records by detaching user_id FKs cleanly
+      const preserveChecks: Array<{
+        table: string;
+        action: () => PromiseLike<{ error: { message?: string; code?: string } | null }>;
+      }> = [
+        {
+          table: 'writer_claims',
+          action: () =>
+            admin
+              .from('writer_claims')
+              .update({ writer_user_id: null })
+              .eq('writer_user_id', uid),
+        },
+        {
+          table: 'bills',
+          action: () => admin.from('bills').update({ user_id: null }).eq('user_id', uid),
+        },
+        {
+          table: 'bill_documents',
+          action: () => admin.from('bill_documents').update({ user_id: null }).eq('user_id', uid),
+        },
+        {
+          table: 'user_work',
+          action: () =>
+            admin
+              .from('user_work')
+              .update({ user_id: null })
+              .eq('user_id', uid)
+              .neq('id', `${WRITER_META_WORK_PREFIX}${uid}`)
+              .neq('id', `active-draft-${uid}`),
+        },
+      ];
+
+      for (const check of preserveChecks) {
+        const { error: detachErr } = await check.action();
+        if (detachErr && !isSchemaFallbackError(detachErr)) {
+          console.error(`Self-delete official record preservation failed on ${check.table}:`, detachErr);
+          res.status(409).json({
+            error:
+              'Account deletion paused to protect existing official records. Please ask your Administrator to run the non-destructive SQL migration (supabase_self_account_deletion.sql).',
+          });
+          return;
+        }
+      }
+
+      // 3. Remove only active login/profile/draft/auth-metadata rows (never official claims/bills/nominal roll/exports)
+      await Promise.allSettled([
+        admin.from('user_work').delete().eq('id', `${WRITER_META_WORK_PREFIX}${uid}`),
+        admin.from('user_work').delete().eq('id', `active-draft-${uid}`),
+        admin.from('user_drafts').delete().eq('user_id', uid),
+        admin.from('camera_scan_sessions').delete().eq('owner_user_id', uid),
+      ]);
+
+      const nowIso = new Date().toISOString();
+      const roleLabel = role === 'writer' ? 'Writer' : 'User';
+      const coyNote = auth.profile.coy ? `, ${auth.profile.coy}` : '';
+
+      // 4. Write minimal audit history (account identifier, role, deletion timestamp, voluntary self-deletion action)
+      await admin.from('audit_logs').insert({
+        user_id: null,
+        username: auth.profile.username,
+        action: 'SELF_ACCOUNT_DELETE',
+        details: `Voluntary self-account deletion by ${roleLabel} ${auth.profile.username}${coyNote} at ${nowIso}. Existing official records preserved.`,
+        device: 'Web Browser',
+      });
+
+      try {
+        await admin.from('deleted_accounts_audit').insert({
+          deleted_user_id: uid,
+          account_identifier: auth.profile.username,
+          role,
+          coy: auth.profile.coy || null,
+          action: 'SELF_ACCOUNT_DELETE',
+          deleted_at: nowIso,
+        });
+      } catch {
+        // Optional audit table if migration has not created deleted_accounts_audit yet
+      }
+
+      // 5. Delete profile and revoke active sessions + Supabase Auth credentials
+      const { error: profDelErr } = await admin.from('profiles').delete().eq('id', uid);
+      if (profDelErr) throw profDelErr;
+
+      revokedDeletedUids.add(uid);
+
+      try {
+        await admin.auth.admin.signOut(auth.accessToken, 'global');
+      } catch {
+        // Ignore if session signOut already invalidated
+      }
+      try {
+        await admin.auth.admin.signOut(reauthData.session.access_token, 'global');
+      } catch {
+        // Ignore
+      }
+
+      const { error: authDelErr } = await admin.auth.admin.deleteUser(uid);
+      if (authDelErr) {
+        console.error('Self-delete auth.admin.deleteUser error:', authDelErr);
+        res.status(500).json({
+          error: 'Profile access removed, but credential cleanup failed. Please contact Administrator.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        deleted: true,
+        deletedAt: nowIso,
+        message:
+          'Your account has been permanently deleted and login access has been revoked. Previously submitted official records remain preserved.',
+      });
+    } catch (err) {
+      console.error('Self-account deletion error:', err);
+      res.status(500).json({ error: 'Unable to delete account right now. Please try again.' });
+    } finally {
+      deletingSelfAccounts.delete(uid);
+    }
+  };
+
+  app.post('/api/supabase/auth/self-delete', requireSupabaseAuth, handleSelfDeleteAccount);
+  app.delete('/api/supabase/auth/self-delete', requireSupabaseAuth, handleSelfDeleteAccount);
 
   // ---------- FORGOT PASSWORD VIA REGISTERED MOBILE MATCH (NO OTP REQUIRED) ----------
   app.post('/api/supabase/auth/forgot/verify-mobile', requireSupabaseConfigured, async (req: Request, res: Response) => {
@@ -2400,7 +3356,7 @@ export function attachSupabaseServer(app: Express) {
   };
 
   // ---------- DEDICATED PARALLEL CGHS RATES MASTER ENDPOINT ----------
-  app.get('/api/supabase/rates', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+  app.get('/api/supabase/rates', requireSupabaseAuth, rejectWriterRole, async (req: AuthedRequest, res: Response) => {
     try {
       const cghsMaster = await fetchAllCghsRates(req.sbAuth!.client);
       res.json({ ok: true, cghsMaster });
@@ -2415,11 +3371,27 @@ export function attachSupabaseServer(app: Express) {
     const auth = req.sbAuth!;
     const client = auth.client;
     const isAdmin = auth.profile.role === 'admin';
+    const isWriter = auth.profile.role === 'writer';
     const skipRates = req.query.skipRates === '1' || req.query.skipRates === 'true';
+
+    if (isWriter) {
+      res.json({
+        profile: auth.profile,
+        bills: [],
+        cghsMaster: [],
+        config: null,
+        importHistory: [],
+        users: [auth.profile],
+        auditLog: [],
+        loginHistory: [],
+        savedDraft: null,
+      });
+      return;
+    }
 
     try {
       const { url, serviceRoleKey } = getSupabaseEnv();
-      const adminClient = isAdmin ? createAdminClient(url, serviceRoleKey) : null;
+      const adminClient = createAdminClient(url, serviceRoleKey);
 
       const [
         cghsMaster,
@@ -2428,6 +3400,7 @@ export function attachSupabaseServer(app: Express) {
         draftRes,
         importRes,
         adminData,
+        writerData,
       ] = await Promise.all([
         skipRates ? Promise.resolve<Array<Record<string, unknown>> | null>(null) : fetchAllCghsRates(client),
         client.from('bills').select('*').order('audit_date', { ascending: false }),
@@ -2442,6 +3415,14 @@ export function attachSupabaseServer(app: Express) {
               adminClient
                 ? adminClient.auth.admin.listUsers({ page: 1, perPage: 1000 })
                 : Promise.resolve({ data: null }),
+              loadWriterMetaMap(adminClient),
+            ])
+          : Promise.resolve(null),
+        !isAdmin && adminClient
+          ? Promise.all([
+              adminClient.from('profiles').select('*').order('created_at', { ascending: false }),
+              adminClient.auth.admin.listUsers({ page: 1, perPage: 1000 }),
+              loadWriterMetaMap(adminClient),
             ])
           : Promise.resolve(null),
       ]);
@@ -2502,10 +3483,12 @@ export function attachSupabaseServer(app: Express) {
       let loginHistory: Array<Record<string, unknown>> = [];
 
       if (isAdmin && adminData) {
-        const [usersRes, auditRes, loginRes, authListRes] = adminData;
+        const [usersRes, auditRes, loginRes, authListRes, writerMetaMap] = adminData;
         const mobileByUid = new Map<string, string>();
         const approvalByUid = new Map<string, unknown>();
+        const authMetaByUid = new Map<string, Record<string, unknown>>();
         for (const au of authListRes?.data?.users || []) {
+          authMetaByUid.set(au.id, (au.user_metadata || {}) as Record<string, unknown>);
           const mob = normalizeMobileNumber(String(au.user_metadata?.mobile || au.phone || ''));
           if (mob) mobileByUid.set(au.id, mob);
           if (au.user_metadata?.approval_status !== undefined) {
@@ -2513,13 +3496,16 @@ export function attachSupabaseServer(app: Express) {
           }
         }
         if (usersRes.data) {
-          users = usersRes.data.map((u: Record<string, unknown>) =>
-            mapProfileRow(
+          users = usersRes.data.map((u: Record<string, unknown>) => {
+            const uid = String(u.id || '');
+            return mapProfileRow(
               u,
-              mobileByUid.get(String(u.id || '')),
-              approvalByUid.get(String(u.id || ''))
-            )
-          );
+              mobileByUid.get(uid),
+              approvalByUid.get(uid),
+              authMetaByUid.get(uid),
+              writerMetaMap.get(uid) || null
+            );
+          });
         }
         if (auditRes.data) {
           auditLog = auditRes.data.map((a: Record<string, unknown>) => ({
@@ -2538,6 +3524,34 @@ export function attachSupabaseServer(app: Express) {
             reason: String(l.reason || ''),
             device: String(l.device || ''),
           }));
+        }
+      } else if (!isAdmin && writerData) {
+        const [usersRes, authListRes, writerMetaMap] = writerData;
+        const mobileByUid = new Map<string, string>();
+        const approvalByUid = new Map<string, unknown>();
+        const authMetaByUid = new Map<string, Record<string, unknown>>();
+        for (const au of authListRes?.data?.users || []) {
+          authMetaByUid.set(au.id, (au.user_metadata || {}) as Record<string, unknown>);
+          const mob = normalizeMobileNumber(String(au.user_metadata?.mobile || au.phone || ''));
+          if (mob) mobileByUid.set(au.id, mob);
+          if (au.user_metadata?.approval_status !== undefined) {
+            approvalByUid.set(au.id, au.user_metadata.approval_status);
+          }
+        }
+        if (usersRes.data) {
+          const writerOnly = usersRes.data
+            .map((u: Record<string, unknown>) => {
+              const uid = String(u.id || '');
+              return mapProfileRow(
+                u,
+                mobileByUid.get(uid),
+                approvalByUid.get(uid),
+                authMetaByUid.get(uid),
+                writerMetaMap.get(uid) || null
+              );
+            })
+            .filter((u) => u.role === 'writer');
+          users = [auth.profile, ...writerOnly.filter((w) => w.id !== auth.profile.id)];
         }
       }
 
@@ -2606,7 +3620,7 @@ export function attachSupabaseServer(app: Express) {
   });
 
   // ---------- USER IN-PROGRESS WORK / DRAFT TEXT-ONLY SYNC ----------
-  app.put('/api/supabase/draft', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+  app.put('/api/supabase/draft', requireSupabaseAuth, rejectWriterRole, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
     const { draft } = req.body as { draft?: Record<string, unknown> };
     if (!draft || typeof draft !== 'object') {
@@ -2659,7 +3673,7 @@ export function attachSupabaseServer(app: Express) {
   });
 
   // ---------- BILLS CRUD (UID-PRESERVING; TEXT & AUDIT DATA ONLY — NO IMAGE STORAGE) ----------
-  app.post('/api/supabase/bills', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/supabase/bills', requireSupabaseAuth, rejectWriterRole, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
     const { bill } = req.body as { bill?: Record<string, unknown> };
     if (!bill || !bill.id || !bill.billRef) {
@@ -2789,7 +3803,7 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
-  app.delete('/api/supabase/bills/:id', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+  app.delete('/api/supabase/bills/:id', requireSupabaseAuth, rejectWriterRole, async (req: AuthedRequest, res: Response) => {
     const auth = req.sbAuth!;
     const billId = String(req.params.id || '').trim();
     if (!billId) {
@@ -2936,7 +3950,207 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
-  // ---------- ADMIN USER MANAGEMENT ----------
+  // ---------- ADMIN USER MANAGEMENT & ROLE-SCOPED WRITER APPROVALS ----------
+  async function handleAccountDecision(
+    req: AuthedRequest,
+    res: Response,
+    decision: 'approve' | 'reject',
+    writerEndpointOnly: boolean
+  ) {
+    const targetUsername = String(req.params.username || '').trim();
+    if (!targetUsername) {
+      res.status(400).json({ error: 'Target username is required.' });
+      return;
+    }
+
+    const { remarks } = (req.body || {}) as { remarks?: string };
+    const cleanRemarks = typeof remarks === 'string' ? remarks.trim().slice(0, 400) : '';
+
+    if (targetUsername.toLowerCase() === req.sbAuth!.profile.username.toLowerCase()) {
+      res.status(403).json({ error: 'Self-approval or self-rejection is not permitted.' });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const writer = admin || req.sbAuth!.client;
+
+    try {
+      const [{ data: targetRow, error: findErr }, writerMetaMap] = await Promise.all([
+        writer.from('profiles').select('*').ilike('username', targetUsername).maybeSingle(),
+        loadWriterMetaMap(admin),
+      ]);
+      if (findErr) throw findErr;
+      if (!targetRow) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      if (String(targetRow.id) === req.sbAuth!.uid) {
+        res.status(403).json({ error: 'Self-approval or self-rejection is not permitted.' });
+        return;
+      }
+
+      let targetAuthMeta: Record<string, unknown> = {};
+      if (admin) {
+        try {
+          const { data: au } = await admin.auth.admin.getUserById(String(targetRow.id));
+          targetAuthMeta = (au?.user?.user_metadata || {}) as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+      }
+      const mappedTarget = mapProfileRow(
+        targetRow as Record<string, unknown>,
+        undefined,
+        targetAuthMeta?.approval_status,
+        targetAuthMeta,
+        writerMetaMap.get(String(targetRow.id)) || null
+      );
+
+      if (writerEndpointOnly && mappedTarget.role !== 'writer') {
+        res.status(403).json({
+          error: 'Access denied. Users can only approve or reject Writer registration requests.',
+        });
+        return;
+      }
+
+      if (req.sbAuth!.profile.role !== 'admin' && req.sbAuth!.profile.role !== 'user') {
+        res.status(403).json({ error: 'Access denied.' });
+        return;
+      }
+
+      if (req.sbAuth!.profile.role === 'user' && mappedTarget.role !== 'writer') {
+        res.status(403).json({
+          error: 'Access denied. Authenticated users can only review Writer registration requests.',
+        });
+        return;
+      }
+
+      if (decision === 'reject' && String(targetRow.username || '').toLowerCase() === 'admin') {
+        res.status(400).json({ error: 'Cannot reject primary system admin.' });
+        return;
+      }
+
+      const nextStatus: ProfileApprovalStatus = decision === 'approve' ? 'active' : 'rejected';
+      const updatedRow = await setProfileApprovalStatusBestEffort(
+        writer,
+        admin,
+        String(targetRow.id),
+        nextStatus,
+        req.sbAuth!.profile.username,
+        mappedTarget.role === 'writer' ? { role: 'writer' } : {},
+        {
+          decision: decision === 'approve' ? 'approved' : 'rejected',
+          rejectionRemarks: decision === 'reject' ? cleanRemarks || null : null,
+        }
+      );
+
+      if (admin) {
+        await syncAdminRoleBestEffort(
+          admin,
+          String(targetRow.id),
+          decision === 'approve' && mappedTarget.role === 'admin'
+        );
+      }
+
+      const auditAction =
+        mappedTarget.role === 'writer'
+          ? decision === 'approve'
+            ? 'WRITER_APPROVE'
+            : 'WRITER_REJECT'
+          : decision === 'approve'
+            ? 'USER_APPROVE'
+            : 'USER_REJECT';
+      const actorLabel = req.sbAuth!.profile.role === 'admin' ? 'Administrator' : 'User';
+      const remarksNote = decision === 'reject' && cleanRemarks ? ` (Remarks: ${cleanRemarks})` : '';
+
+      await (admin || writer).from('audit_logs').insert({
+        user_id: req.sbAuth!.uid,
+        username: req.sbAuth!.profile.username,
+        action: auditAction,
+        details: `${actorLabel} ${req.sbAuth!.profile.username} ${decision}d ${mappedTarget.role} registration for ${String(targetRow.username)}${remarksNote}`,
+        device: 'Web Browser',
+      });
+
+      const finalUser = mapProfileRow(
+        updatedRow || (targetRow as Record<string, unknown>),
+        mappedTarget.mobile,
+        nextStatus === 'active' ? 'approved' : 'rejected',
+        {
+          ...targetAuthMeta,
+          account_role: mappedTarget.role,
+          cisf_no: mappedTarget.cisfNo,
+          rank: mappedTarget.rank,
+          coy: mappedTarget.coy,
+          contact_consent: mappedTarget.contactConsent,
+          rejection_remarks: decision === 'reject' ? cleanRemarks || null : null,
+        },
+        await loadWriterMetaForUid(admin || writer, String(targetRow.id))
+      );
+
+      res.json({ ok: true, user: finalUser });
+    } catch (err) {
+      console.error(`Account ${decision} error:`, err);
+      res.status(500).json({ error: `Failed to ${decision} registration request.` });
+    }
+  }
+
+  app.get('/api/supabase/writers/requests', requireSupabaseAuth, requireUnitStaffRole, async (req: AuthedRequest, res: Response) => {
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const reader = admin || req.sbAuth!.client;
+
+    try {
+      const [{ data: rows, error }, authListRes, writerMetaMap] = await Promise.all([
+        reader.from('profiles').select('*').order('created_at', { ascending: false }),
+        admin
+          ? admin.auth.admin.listUsers({ page: 1, perPage: 1000 })
+          : Promise.resolve({ data: null }),
+        loadWriterMetaMap(admin),
+      ]);
+      if (error) throw error;
+
+      const mobileByUid = new Map<string, string>();
+      const approvalByUid = new Map<string, unknown>();
+      const authMetaByUid = new Map<string, Record<string, unknown>>();
+      for (const au of authListRes?.data?.users || []) {
+        authMetaByUid.set(au.id, (au.user_metadata || {}) as Record<string, unknown>);
+        const mob = normalizeMobileNumber(String(au.user_metadata?.mobile || au.phone || ''));
+        if (mob) mobileByUid.set(au.id, mob);
+        if (au.user_metadata?.approval_status !== undefined) {
+          approvalByUid.set(au.id, au.user_metadata.approval_status);
+        }
+      }
+
+      const writers = (rows || [])
+        .map((r: Record<string, unknown>) => {
+          const uid = String(r.id || '');
+          return mapProfileRow(
+            r,
+            mobileByUid.get(uid),
+            approvalByUid.get(uid),
+            authMetaByUid.get(uid),
+            writerMetaMap.get(uid) || null
+          );
+        })
+        .filter((u) => u.role === 'writer');
+
+      res.json({ ok: true, writers });
+    } catch (err) {
+      console.error('Fetch writer requests error:', err);
+      res.status(500).json({ error: 'Failed to load Writer registration requests.' });
+    }
+  });
+
+  app.post('/api/supabase/writers/:username/approve', requireSupabaseAuth, requireUnitStaffRole, async (req: AuthedRequest, res: Response) => {
+    await handleAccountDecision(req, res, 'approve', true);
+  });
+
+  app.post('/api/supabase/writers/:username/reject', requireSupabaseAuth, requireUnitStaffRole, async (req: AuthedRequest, res: Response) => {
+    await handleAccountDecision(req, res, 'reject', true);
+  });
+
   app.post('/api/supabase/admin/users', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
     const { url, serviceRoleKey } = getSupabaseEnv();
     const admin = createAdminClient(url, serviceRoleKey);
@@ -2947,14 +4161,17 @@ export function attachSupabaseServer(app: Express) {
       return;
     }
 
-    const { username, fullName, email, mobile, password, role, status } = req.body as {
+    const { username, fullName, email, mobile, password, role, status, coy, cisfNo, rank } = req.body as {
       username?: string;
       fullName?: string;
       email?: string;
       mobile?: string;
       password?: string;
-      role?: 'admin' | 'user';
+      role?: 'admin' | 'user' | 'writer';
       status?: ProfileApprovalStatus;
+      coy?: string;
+      cisfNo?: string;
+      rank?: string;
     };
 
     const cleanUsername = String(username || '').trim();
@@ -2962,11 +4179,26 @@ export function attachSupabaseServer(app: Express) {
     const cleanEmail = String(email || '').trim().toLowerCase();
     const normalizedMobile = normalizeMobileNumber(String(mobile || ''));
     const rawPassword = String(password || '');
+    const targetRole: 'admin' | 'user' | 'writer' =
+      role === 'admin' ? 'admin' : role === 'writer' ? 'writer' : 'user';
+    const cleanCoy = normalizeWriterCoy(coy);
+    const cleanCisfNo = cisfNo ? normalizeCisfNineDigits(cisfNo) : null;
+    const cleanRank = String(rank || '').trim();
 
     if (!cleanUsername || !cleanName || !cleanEmail || !normalizedMobile || !rawPassword) {
       res.status(400).json({
         error: 'Username, full name, email, valid mobile number, and password are required.',
       });
+      return;
+    }
+    if (targetRole === 'writer' && !cleanCoy) {
+      res.status(400).json({
+        error: 'Valid Coy selection is required for Writer accounts.',
+      });
+      return;
+    }
+    if (cisfNo && !cleanCisfNo) {
+      res.status(400).json({ error: 'CISF Number must be 9 digits.' });
       return;
     }
     const pwdErr = isStrongPassword(rawPassword);
@@ -2988,6 +4220,11 @@ export function attachSupabaseServer(app: Express) {
           username: cleanUsername,
           full_name: cleanName,
           mobile: normalizedMobile,
+          account_role: targetRole,
+          ...(cleanCoy ? { coy: cleanCoy } : {}),
+          ...(cleanCisfNo ? { cisf_no: cleanCisfNo } : {}),
+          ...(cleanRank ? { rank: cleanRank } : {}),
+          ...(targetRole === 'writer' ? { contact_consent: true } : {}),
           approval_status:
             targetStatus === 'pending'
               ? 'pending'
@@ -3008,22 +4245,61 @@ export function attachSupabaseServer(app: Express) {
           username: cleanUsername,
           full_name: cleanName,
           email: cleanEmail,
-          role: role === 'admin' ? 'admin' : 'user',
+          role: targetRole,
           status: targetStatus === 'active' ? 'active' : 'inactive',
           registered_via: 'admin',
+          ...(cleanCoy ? { coy: cleanCoy } : {}),
+          ...(cleanCisfNo ? { cisf_no: cleanCisfNo } : {}),
+          ...(cleanRank ? { rank: cleanRank } : {}),
+          ...(targetRole === 'writer' ? { contact_consent: true } : {}),
         },
         { onConflict: 'id' }
       );
-      if (profErr) throw profErr;
+      if (profErr && isSchemaFallbackError(profErr)) {
+        const { error: fallbackErr } = await admin.from('profiles').upsert(
+          {
+            id: created.user.id,
+            username: cleanUsername,
+            full_name: cleanName,
+            email: cleanEmail,
+            role: targetRole === 'admin' ? 'admin' : 'user',
+            status: targetStatus === 'active' ? 'active' : 'inactive',
+            registered_via: 'admin',
+          },
+          { onConflict: 'id' }
+        );
+        if (fallbackErr) throw fallbackErr;
+      } else if (profErr) {
+        throw profErr;
+      }
+
+      if (targetRole === 'writer') {
+        await saveWriterMetaWorkBestEffort(admin, created.user.id, {
+          role: 'writer',
+          cisfNo: cleanCisfNo || '',
+          rank: cleanRank,
+          coy: cleanCoy,
+          mobile: normalizedMobile,
+          contactConsent: true,
+          approvalStatus: targetStatus === 'active' ? 'approved' : targetStatus,
+        });
+      }
+
       await setProfileApprovalStatusBestEffort(
         admin,
         admin,
         created.user.id,
         targetStatus,
-        req.sbAuth!.profile.username
+        req.sbAuth!.profile.username,
+        {
+          role: targetRole,
+          ...(cleanCoy ? { coy: cleanCoy } : {}),
+          ...(cleanCisfNo ? { cisf_no: cleanCisfNo } : {}),
+          ...(cleanRank ? { rank: cleanRank } : {}),
+        }
       );
       await setProfileMobileBestEffort(admin, created.user.id, normalizedMobile);
-      await syncAdminRoleBestEffort(admin, created.user.id, role === 'admin' && targetStatus === 'active');
+      await syncAdminRoleBestEffort(admin, created.user.id, targetRole === 'admin' && targetStatus === 'active');
 
       res.json({ ok: true, id: created.user.id });
     } catch (err) {
@@ -3033,126 +4309,24 @@ export function attachSupabaseServer(app: Express) {
   });
 
   app.post('/api/supabase/admin/users/:username/approve', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
-    const targetUsername = String(req.params.username || '').trim();
-    if (!targetUsername) {
-      res.status(400).json({ error: 'Target username is required.' });
-      return;
-    }
-
-    const { url, serviceRoleKey } = getSupabaseEnv();
-    const admin = createAdminClient(url, serviceRoleKey);
-    const writer = admin || req.sbAuth!.client;
-
-    try {
-      const { data: targetRow, error: findErr } = await writer
-        .from('profiles')
-        .select('*')
-        .ilike('username', targetUsername)
-        .maybeSingle();
-      if (findErr) throw findErr;
-      if (!targetRow) {
-        res.status(404).json({ error: 'User not found.' });
-        return;
-      }
-
-      const updatedRow = await setProfileApprovalStatusBestEffort(
-        writer,
-        admin,
-        String(targetRow.id),
-        'active',
-        req.sbAuth!.profile.username
-      );
-      if (admin && targetRow.role === 'admin') {
-        await syncAdminRoleBestEffort(admin, String(targetRow.id), true);
-      }
-      await writer.from('audit_logs').insert({
-        user_id: req.sbAuth!.uid,
-        username: req.sbAuth!.profile.username,
-        action: 'USER_APPROVE',
-        details: `Administrator ${req.sbAuth!.profile.username} approved registration for ${String(targetRow.username)}`,
-        device: 'Web Browser',
-      });
-
-      res.json({
-        ok: true,
-        user: mapProfileRow(updatedRow || targetRow, undefined, 'approved'),
-      });
-    } catch (err) {
-      console.error('Admin approve user error:', err);
-      res.status(500).json({ error: 'Failed to approve user account.' });
-    }
+    await handleAccountDecision(req, res, 'approve', false);
   });
 
   app.post('/api/supabase/admin/users/:username/reject', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
-    const targetUsername = String(req.params.username || '').trim();
-    if (!targetUsername) {
-      res.status(400).json({ error: 'Target username is required.' });
-      return;
-    }
-    if (targetUsername.toLowerCase() === req.sbAuth!.profile.username.toLowerCase()) {
-      res.status(400).json({ error: 'Cannot reject your own active Administrator account.' });
-      return;
-    }
-
-    const { url, serviceRoleKey } = getSupabaseEnv();
-    const admin = createAdminClient(url, serviceRoleKey);
-    const writer = admin || req.sbAuth!.client;
-
-    try {
-      const { data: targetRow, error: findErr } = await writer
-        .from('profiles')
-        .select('*')
-        .ilike('username', targetUsername)
-        .maybeSingle();
-      if (findErr) throw findErr;
-      if (!targetRow) {
-        res.status(404).json({ error: 'User not found.' });
-        return;
-      }
-      if (
-        String(targetRow.id) === req.sbAuth!.uid ||
-        String(targetRow.username || '').toLowerCase() === 'admin'
-      ) {
-        res.status(400).json({ error: 'Cannot reject primary system admin or your own active account.' });
-        return;
-      }
-
-      const updatedRow = await setProfileApprovalStatusBestEffort(
-        writer,
-        admin,
-        String(targetRow.id),
-        'rejected',
-        req.sbAuth!.profile.username
-      );
-      if (admin) {
-        await syncAdminRoleBestEffort(admin, String(targetRow.id), false);
-      }
-      await writer.from('audit_logs').insert({
-        user_id: req.sbAuth!.uid,
-        username: req.sbAuth!.profile.username,
-        action: 'USER_REJECT',
-        details: `Administrator ${req.sbAuth!.profile.username} rejected registration for ${String(targetRow.username)}`,
-        device: 'Web Browser',
-      });
-
-      res.json({
-        ok: true,
-        user: mapProfileRow(updatedRow || targetRow, undefined, 'rejected'),
-      });
-    } catch (err) {
-      console.error('Admin reject user error:', err);
-      res.status(500).json({ error: 'Failed to reject user account.' });
-    }
+    await handleAccountDecision(req, res, 'reject', false);
   });
 
   app.put('/api/supabase/admin/users/:username', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
     const targetUsername = String(req.params.username || '').trim();
-    const { role, status, fullName, email, mobile } = req.body as {
-      role?: 'admin' | 'user';
+    const { role, status, fullName, email, mobile, coy, cisfNo, rank } = req.body as {
+      role?: 'admin' | 'user' | 'writer';
       status?: ProfileApprovalStatus;
       fullName?: string;
       email?: string;
       mobile?: string;
+      coy?: string;
+      cisfNo?: string;
+      rank?: string;
     };
     if (!targetUsername) {
       res.status(400).json({ error: 'Target username is required.' });
@@ -3176,9 +4350,28 @@ export function attachSupabaseServer(app: Express) {
       }
 
       const extraUpdates: Record<string, unknown> = {};
-      if (role === 'admin' || role === 'user') extraUpdates.role = role;
+      if (role === 'admin' || role === 'user' || role === 'writer') extraUpdates.role = role;
       if (typeof fullName === 'string' && fullName.trim()) extraUpdates.full_name = fullName.trim();
       if (typeof email === 'string' && email.trim()) extraUpdates.email = email.trim().toLowerCase();
+      if (typeof coy === 'string' && coy.trim()) {
+        const cleanCoy = normalizeWriterCoy(coy);
+        if (!cleanCoy) {
+          res.status(400).json({ error: 'Invalid Coy selection.' });
+          return;
+        }
+        extraUpdates.coy = cleanCoy;
+      }
+      if (typeof cisfNo === 'string' && cisfNo.trim()) {
+        const cleanCisf = normalizeCisfNineDigits(cisfNo);
+        if (!cleanCisf) {
+          res.status(400).json({ error: 'CISF Number must be 9 digits.' });
+          return;
+        }
+        extraUpdates.cisf_no = cleanCisf;
+      }
+      if (typeof rank === 'string' && rank.trim()) {
+        extraUpdates.rank = rank.trim();
+      }
 
       let updatedProf: Record<string, unknown> | null = existingProf as Record<string, unknown>;
       if (status === 'active' || status === 'inactive' || status === 'pending' || status === 'rejected') {
@@ -3188,7 +4381,8 @@ export function attachSupabaseServer(app: Express) {
           String(existingProf.id),
           status,
           req.sbAuth!.profile.username,
-          extraUpdates
+          extraUpdates,
+          { decision: 'status_updated' }
         );
       } else if (Object.keys(extraUpdates).length > 0) {
         const { data: upd, error: updErr } = await writer
@@ -3197,15 +4391,44 @@ export function attachSupabaseServer(app: Express) {
           .eq('id', existingProf.id)
           .select('*')
           .maybeSingle();
-        if (updErr) throw updErr;
+        if (updErr && !isSchemaFallbackError(updErr)) throw updErr;
         if (upd) updatedProf = upd as Record<string, unknown>;
+
+        if (admin) {
+          const existingWorkMeta = await loadWriterMetaForUid(admin, String(existingProf.id));
+          if (existingWorkMeta || extraUpdates.role === 'writer' || existingProf.role === 'writer') {
+            await saveWriterMetaWorkBestEffort(admin, String(existingProf.id), {
+              ...(existingWorkMeta || {}),
+              ...(extraUpdates.role ? { role: extraUpdates.role } : {}),
+              ...(extraUpdates.coy !== undefined ? { coy: extraUpdates.coy } : {}),
+              ...(extraUpdates.cisf_no !== undefined ? { cisfNo: extraUpdates.cisf_no } : {}),
+              ...(extraUpdates.rank !== undefined ? { rank: extraUpdates.rank } : {}),
+            });
+          }
+          try {
+            const { data: existingAuth } = await admin.auth.admin.getUserById(String(existingProf.id));
+            await admin.auth.admin.updateUserById(String(existingProf.id), {
+              user_metadata: {
+                ...(existingAuth?.user?.user_metadata || {}),
+                ...(extraUpdates.role ? { account_role: extraUpdates.role } : {}),
+                ...(extraUpdates.coy !== undefined ? { coy: extraUpdates.coy } : {}),
+                ...(extraUpdates.cisf_no !== undefined ? { cisf_no: extraUpdates.cisf_no } : {}),
+                ...(extraUpdates.rank !== undefined ? { rank: extraUpdates.rank } : {}),
+              },
+            });
+          } catch {
+            // ignore
+          }
+        }
       }
 
-      if (admin && updatedProf?.id && (role === 'admin' || role === 'user' || status)) {
+      if (admin && updatedProf?.id && (role === 'admin' || role === 'user' || role === 'writer' || status)) {
+        const effectiveRole = role || updatedProf.role;
+        const effectiveStatus = status || updatedProf.status;
         await syncAdminRoleBestEffort(
           admin,
           String(updatedProf.id),
-          updatedProf.role === 'admin' && updatedProf.status === 'active'
+          effectiveRole === 'admin' && effectiveStatus === 'active'
         );
       }
 
@@ -3219,6 +4442,13 @@ export function attachSupabaseServer(app: Express) {
           },
         });
         await setProfileMobileBestEffort(admin, String(updatedProf.id), normalizedMobile);
+        const existingWorkMeta = await loadWriterMetaForUid(admin, String(updatedProf.id));
+        if (existingWorkMeta) {
+          await saveWriterMetaWorkBestEffort(admin, String(updatedProf.id), {
+            ...existingWorkMeta,
+            mobile: normalizedMobile,
+          });
+        }
       }
 
       res.json({ ok: true });
@@ -3312,6 +4542,11 @@ export function attachSupabaseServer(app: Express) {
           return;
         }
         await syncAdminRoleBestEffort(admin, String(prof.id), false);
+        try {
+          await admin.from('user_work').delete().eq('id', `${WRITER_META_WORK_PREFIX}${String(prof.id)}`);
+        } catch {
+          // ignore
+        }
         await admin.from('profiles').delete().eq('id', String(prof.id));
         await admin.auth.admin.deleteUser(String(prof.id));
         await admin.from('audit_logs').insert({
@@ -3327,6 +4562,1051 @@ export function attachSupabaseServer(app: Express) {
       console.error('Admin delete user error:', err);
       res.status(500).json({ error: 'Failed to delete user account.' });
     }
+  });
+
+  // ---------- WRITER CLAIM INTAKE & UNIT ADMINISTRATION FORWARDING ----------
+  const writerSubmissionCache = new Map<string, { claim: Record<string, unknown>; at: number }>();
+  const writerInflightKeys = new Set<string>();
+
+  const sanitizeWriterClaimItemsRaw = (
+    rawList: unknown,
+    fallbackIdPrefix: string
+  ): Array<{
+    id: string;
+    cisfNo: string;
+    rank: string;
+    personnelName: string;
+    hospitalName: string;
+    patientRelation: string;
+    amountClaimed: number;
+  }> => {
+    if (!Array.isArray(rawList)) return [];
+    const items: Array<{
+      id: string;
+      cisfNo: string;
+      rank: string;
+      personnelName: string;
+      hospitalName: string;
+      patientRelation: string;
+      amountClaimed: number;
+    }> = [];
+    for (let i = 0; i < rawList.length; i++) {
+      const it = rawList[i];
+      if (!it || typeof it !== 'object') continue;
+      const obj = it as Record<string, unknown>;
+      const amt = Number(obj.amountClaimed ?? obj.amount_claimed);
+      items.push({
+        id: String(obj.id || `${fallbackIdPrefix}-${i + 1}`),
+        cisfNo: String(obj.cisfNo ?? obj.cisf_no ?? ''),
+        rank: String(obj.rank || ''),
+        personnelName: String(obj.personnelName ?? obj.personnel_name ?? ''),
+        hospitalName: String(obj.hospitalName ?? obj.hospital_name ?? ''),
+        patientRelation: String(obj.patientRelation ?? obj.patient_relation ?? 'Self'),
+        amountClaimed: Number.isFinite(amt) ? Math.round(amt * 100) / 100 : 0,
+      });
+    }
+    return items;
+  };
+
+  const mapWriterClaimRow = (
+    row: Record<string, unknown>,
+    fallbackItems?: Array<{
+      id: string;
+      cisfNo: string;
+      rank: string;
+      personnelName: string;
+      hospitalName: string;
+      patientRelation: string;
+      amountClaimed: number;
+    }>
+  ) => {
+    const id = String(row.id || '');
+    const rawColItems = sanitizeWriterClaimItemsRaw(row.claim_items ?? row.claimItems, id);
+    const baseItem = {
+      id: `${id || 'claim'}-1`,
+      cisfNo: String(row.cisf_no ?? row.cisfNo ?? ''),
+      rank: String(row.rank || ''),
+      personnelName: String(row.personnel_name ?? row.personnelName ?? ''),
+      hospitalName: String(row.hospital_name ?? row.hospitalName ?? ''),
+      patientRelation: String(row.patient_relation ?? row.patientRelation ?? 'Self'),
+      amountClaimed: Number(row.amount_claimed ?? row.amountClaimed) || 0,
+    };
+    const claimItems =
+      rawColItems.length > 0
+        ? rawColItems
+        : fallbackItems && fallbackItems.length > 0
+          ? fallbackItems
+          : baseItem.cisfNo || baseItem.personnelName || baseItem.hospitalName
+            ? [baseItem]
+            : [];
+    const grandTotal =
+      claimItems.length > 0
+        ? Math.round(claimItems.reduce((s, it) => s + (Number(it.amountClaimed) || 0), 0) * 100) / 100
+        : Number(row.amount_claimed ?? row.amountClaimed) || 0;
+
+    const statusHistory = Array.isArray(row.status_history ?? row.statusHistory)
+      ? ((row.status_history ?? row.statusHistory) as Array<Record<string, unknown>>)
+      : [];
+    const status = String(row.status || 'Received');
+
+    let verificationDeclaration: Record<string, unknown> | null = null;
+    for (let i = statusHistory.length - 1; i >= 0; i -= 1) {
+      const entry = statusHistory[i];
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.declarationInvalidated === true) {
+        verificationDeclaration = null;
+        break;
+      }
+      if (entry.verificationDeclaration && typeof entry.verificationDeclaration === 'object') {
+        verificationDeclaration = entry.verificationDeclaration as Record<string, unknown>;
+        break;
+      }
+    }
+    if (!verificationDeclaration && status !== 'Received') {
+      const rawDecl = row.verification_declaration ?? row.verificationDeclaration;
+      if (rawDecl && typeof rawDecl === 'object') {
+        verificationDeclaration = rawDecl as Record<string, unknown>;
+      }
+    }
+
+    return {
+      id,
+      writerUserId: String(row.writer_user_id ?? row.writerUserId ?? ''),
+      writerUsername: String(row.writer_username ?? row.writerUsername ?? ''),
+      writerName: String(row.writer_name ?? row.writerName ?? ''),
+      writerCoy: String(row.writer_coy ?? row.writerCoy ?? ''),
+      cisfNo: claimItems[0]?.cisfNo || baseItem.cisfNo,
+      rank: claimItems[0]?.rank || baseItem.rank,
+      personnelName: claimItems[0]?.personnelName || baseItem.personnelName,
+      patientRelation: claimItems[0]?.patientRelation || baseItem.patientRelation,
+      hospitalName: claimItems[0]?.hospitalName || baseItem.hospitalName,
+      billNo: String(row.bill_no ?? row.billNo ?? ''),
+      billDate: String(row.bill_date ?? row.billDate ?? ''),
+      treatmentDetails: String(row.treatment_details ?? row.treatmentDetails ?? ''),
+      amountClaimed: grandTotal,
+      claimItems,
+      totalClaims: claimItems.length,
+      clientSubmissionId: String(row.client_submission_id ?? row.clientSubmissionId ?? '') || undefined,
+      remarks: String(row.remarks || ''),
+      status,
+      unitRemarks: String(row.unit_remarks ?? row.unitRemarks ?? ''),
+      reviewedBy: (row.reviewed_by ?? row.reviewedBy ?? null) as string | null,
+      reviewedAt: (row.reviewed_at ?? row.reviewedAt ?? null) as string | null,
+      forwardedAt: (row.forwarded_at ?? row.forwardedAt ?? null) as string | null,
+      verificationDeclaration,
+      statusHistory,
+      createdAt: String(row.created_at ?? row.createdAt ?? new Date().toISOString()),
+      updatedAt: String(row.updated_at ?? row.updatedAt ?? new Date().toISOString()),
+    };
+  };
+
+  const validateAndBuildVerificationDeclaration = (
+    rawDecl: unknown,
+    items: ReturnType<typeof sanitizeWriterClaimItemsRaw>,
+    auth: NonNullable<AuthedRequest['sbAuth']>,
+    writerCoy: string,
+    nowIso: string
+  ):
+    | { ok: true; declaration: Record<string, unknown> }
+    | { ok: false; status: number; error: string } => {
+    if (!rawDecl || typeof rawDecl !== 'object' || Array.isArray(rawDecl)) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Bulk Verification & Declaration is mandatory before forwarding medical claims.',
+      };
+    }
+
+    const declObj = rawDecl as Record<string, unknown>;
+    const checklist =
+      declObj.checklist && typeof declObj.checklist === 'object' && !Array.isArray(declObj.checklist)
+        ? (declObj.checklist as Record<string, unknown>)
+        : null;
+
+    if (!checklist) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Verification declaration checklist is missing.',
+      };
+    }
+
+    if (
+      checklist.individualSignatureAvailable !== true ||
+      checklist.amountTalliedWithBills !== true ||
+      checklist.billSummaryAvailable !== true ||
+      checklist.originalDocumentsAttached !== true
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'All 4 mandatory Bulk Verification & Declaration checkboxes must be confirmed before forwarding.',
+      };
+    }
+
+    const expectedIds = items.map((it) => it.id);
+    if (Number(declObj.totalClaimCount) !== items.length) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Claim count changed since verification. Please re-confirm the Bulk Verification & Declaration before forwarding.',
+      };
+    }
+
+    if (!Array.isArray(declObj.verifiedClaimIds) || declObj.verifiedClaimIds.length !== items.length) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Verified claim list mismatch. Please review your claims and re-confirm the Bulk Verification & Declaration.',
+      };
+    }
+
+    const submittedIds = declObj.verifiedClaimIds.map((id) => String(id || '').trim());
+    const submittedSet = new Set(submittedIds);
+    if (
+      submittedSet.size !== expectedIds.length ||
+      expectedIds.some((id) => !submittedSet.has(id))
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Claims were modified after verification. Please re-confirm the Bulk Verification & Declaration before forwarding.',
+      };
+    }
+
+    return {
+      ok: true,
+      declaration: {
+        statement: `I hereby certify that I have individually verified all ${items.length} medical claims being forwarded and confirm the following:`,
+        checklist: {
+          individualSignatureAvailable: true,
+          amountTalliedWithBills: true,
+          billSummaryAvailable: true,
+          originalDocumentsAttached: true,
+          coupleCaseDeclarationsSubmitted: Boolean(checklist.coupleCaseDeclarationsSubmitted),
+        },
+        mandatoryConfirmed: true,
+        writerUserId: auth.uid,
+        writerUsername: auth.profile.username,
+        writerName: auth.profile.fullName,
+        writerCoy,
+        verifiedClaimIds: expectedIds,
+        totalClaimCount: items.length,
+        declaredAt: nowIso,
+        forwardedAt: nowIso,
+      },
+    };
+  };
+
+  const hydrateFallbackItemsMap = async (
+    reader: SupabaseClient,
+    rows: Array<Record<string, unknown>>
+  ): Promise<Map<string, ReturnType<typeof sanitizeWriterClaimItemsRaw>>> => {
+    const out = new Map<string, ReturnType<typeof sanitizeWriterClaimItemsRaw>>();
+    const needIds = rows
+      .filter((r) => !Array.isArray(r.claim_items) || r.claim_items.length === 0)
+      .map((r) => `${WRITER_CLAIM_ITEMS_WORK_PREFIX}${String(r.id || '')}`)
+      .filter((id) => id !== WRITER_CLAIM_ITEMS_WORK_PREFIX);
+    if (needIds.length === 0) return out;
+    try {
+      for (let i = 0; i < needIds.length; i += 200) {
+        const chunk = needIds.slice(i, i + 200);
+        const { data: itemRows } = await reader
+          .from('user_work')
+          .select('id, content')
+          .in('id', chunk);
+        for (const w of itemRows || []) {
+          const wId = String((w as { id?: unknown }).id || '');
+          const claimId = wId.startsWith(WRITER_CLAIM_ITEMS_WORK_PREFIX)
+            ? wId.slice(WRITER_CLAIM_ITEMS_WORK_PREFIX.length)
+            : '';
+          const content = (w as { content?: unknown }).content as Record<string, unknown> | null;
+          if (claimId && content && Array.isArray(content.claimItems)) {
+            out.set(claimId, sanitizeWriterClaimItemsRaw(content.claimItems, claimId));
+          }
+        }
+      }
+    } catch {
+      // ignore fallback hydration errors
+    }
+    return out;
+  };
+
+  const validateAndBuildWriterClaimItems = async (
+    writer: SupabaseClient,
+    rawList: Array<Record<string, unknown>>,
+    claimIdPrefix: string
+  ): Promise<
+    | { ok: true; items: ReturnType<typeof sanitizeWriterClaimItemsRaw>; grandTotal: number }
+    | { ok: false; status: number; error: string }
+  > => {
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      return { ok: false, status: 400, error: 'At least one claim record is required in the application.' };
+    }
+    if (rawList.length > 100) {
+      return { ok: false, status: 400, error: 'Maximum 100 claim records are allowed per application.' };
+    }
+
+    const nominalCache = new Map<string, { cisfNo: string; rank: string; fullName: string }>();
+    const items: ReturnType<typeof sanitizeWriterClaimItemsRaw> = [];
+    let sum = 0;
+
+    for (let i = 0; i < rawList.length; i++) {
+      const raw = rawList[i] || {};
+      const cleanCisf = normalizeCisfNineDigits(raw.cisfNo ?? raw.cisf_no);
+      const cleanHospital = String(raw.hospitalName ?? raw.hospital_name ?? '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const cleanPatientRelation = String(raw.patientRelation ?? raw.patient_relation ?? '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const parsedAmount = Number(raw.amountClaimed ?? raw.amount_claimed ?? raw.amount);
+
+      if (!cleanCisf) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Claim #${i + 1}: CISF No. must be a 9-digit number.`,
+        };
+      }
+      if (!cleanHospital || cleanHospital.length < 2 || cleanHospital.length > 200) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Claim #${i + 1}: Name of Hospital/Laboratory must be between 2 and 200 characters.`,
+        };
+      }
+      if (!cleanPatientRelation || cleanPatientRelation.length < 2 || cleanPatientRelation.length > 160) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Claim #${i + 1}: Patient Name & Relation must be between 2 and 160 characters.`,
+        };
+      }
+      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 100_000_000) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Claim #${i + 1}: Amount must be a valid positive number.`,
+        };
+      }
+
+      let nominalEntry = nominalCache.get(cleanCisf);
+      if (!nominalEntry) {
+        const fetched = await lookupNominalRollEntry(writer, cleanCisf).catch(() => null);
+        if (!fetched || !fetched.rank || !fetched.fullName) {
+          return {
+            ok: false,
+            status: 400,
+            error: `CISF No. not found in Nominal Roll. Please contact Admin/User. (CISF ${cleanCisf})`,
+          };
+        }
+        nominalEntry = {
+          cisfNo: fetched.cisfNo,
+          rank: fetched.rank,
+          fullName: fetched.fullName,
+        };
+        nominalCache.set(cleanCisf, nominalEntry);
+      }
+
+      const roundedAmount = Math.round(parsedAmount * 100) / 100;
+      sum += roundedAmount;
+      const rawItemId = String(raw.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      items.push({
+        id: rawItemId || `${claimIdPrefix}-${i + 1}`,
+        cisfNo: nominalEntry.cisfNo,
+        rank: nominalEntry.rank,
+        personnelName: nominalEntry.fullName,
+        hospitalName: cleanHospital,
+        patientRelation: cleanPatientRelation,
+        amountClaimed: roundedAmount,
+      });
+    }
+
+    return {
+      ok: true,
+      items,
+      grandTotal: Math.round(sum * 100) / 100,
+    };
+  };
+
+  app.get('/api/writer/claims', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const reader = admin || auth.client;
+
+    try {
+      let query = reader.from('writer_claims').select('*').order('updated_at', { ascending: false });
+      if (auth.profile.role === 'writer') {
+        query = query.eq('writer_user_id', auth.uid);
+      } else {
+        query = query.neq('status', 'Received');
+      }
+      const { data, error } = await query;
+      if (!error) {
+        const rows = (data || []) as Array<Record<string, unknown>>;
+        const fallbackMap = await hydrateFallbackItemsMap(reader, rows);
+        res.json({
+          ok: true,
+          claims: rows.map((r) => mapWriterClaimRow(r, fallbackMap.get(String(r.id || '')))),
+        });
+        return;
+      }
+      if (!isSchemaFallbackError(error)) throw error;
+
+      // Fallback using user_work when writer_claims table hasn't been migrated yet
+      let workQ = reader
+        .from('user_work')
+        .select('id, user_id, content, updated_at')
+        .like('id', `${WRITER_CLAIM_WORK_PREFIX}%`)
+        .order('updated_at', { ascending: false });
+      if (auth.profile.role === 'writer') {
+        workQ = workQ.eq('user_id', auth.uid);
+      }
+      const { data: workRows, error: workErr } = await workQ;
+      if (workErr) throw workErr;
+      const claims = (workRows || [])
+        .map((w) => mapWriterClaimRow(((w as Record<string, unknown>).content || {}) as Record<string, unknown>))
+        .filter((c) => (auth.profile.role === 'writer' ? c.writerUserId === auth.uid : c.status !== 'Received'));
+      res.json({ ok: true, claims });
+    } catch (err) {
+      console.error('Fetch writer claims error:', err);
+      res.status(500).json({ error: 'Failed to load Writer medical claim submissions.' });
+    }
+  });
+
+  app.post('/api/writer/claims', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    if (auth.profile.role !== 'writer') {
+      res.status(403).json({ error: 'Only active Writer accounts can log individual medical bill intakes.' });
+      return;
+    }
+
+    const body = req.body as {
+      claims?: Array<Record<string, unknown>>;
+      clientSubmissionId?: string;
+      cisfNo?: string;
+      rank?: string;
+      personnelName?: string;
+      patientRelation?: string;
+      hospitalName?: string;
+      billNo?: string;
+      billDate?: string;
+      treatmentDetails?: string;
+      amountClaimed?: number | string;
+      remarks?: string;
+      forwardImmediately?: boolean;
+      verificationDeclaration?: unknown;
+    };
+
+    const cleanSubId = String(body.clientSubmissionId || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 80);
+    const dedupKey = cleanSubId ? `${auth.uid}:${cleanSubId}` : '';
+
+    // Prune stale in-memory submission cache entries (> 10 minutes)
+    const nowMs = Date.now();
+    if (writerSubmissionCache.size > 500) {
+      for (const [k, v] of writerSubmissionCache.entries()) {
+        if (nowMs - v.at > 10 * 60 * 1000) writerSubmissionCache.delete(k);
+      }
+    }
+
+    if (dedupKey) {
+      const cached = writerSubmissionCache.get(dedupKey);
+      if (cached && nowMs - cached.at <= 10 * 60 * 1000) {
+        res.json({ ok: true, claim: cached.claim, duplicatePrevented: true });
+        return;
+      }
+      if (writerInflightKeys.has(dedupKey)) {
+        res.status(409).json({ error: 'Application submission is already in progress. Please wait.' });
+        return;
+      }
+      writerInflightKeys.add(dedupKey);
+    }
+
+    try {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      const writer = admin || auth.client;
+
+      if (cleanSubId) {
+        const { data: dupRow, error: dupErr } = await writer
+          .from('writer_claims')
+          .select('*')
+          .eq('writer_user_id', auth.uid)
+          .eq('client_submission_id', cleanSubId)
+          .maybeSingle();
+        if (!dupErr && dupRow) {
+          const mappedDup = mapWriterClaimRow(dupRow as Record<string, unknown>);
+          writerSubmissionCache.set(dedupKey, { claim: mappedDup, at: Date.now() });
+          res.json({ ok: true, claim: mappedDup, duplicatePrevented: true });
+          return;
+        }
+      }
+
+      const claimId = `wclaim-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const rawItems: Array<Record<string, unknown>> =
+        Array.isArray(body.claims) && body.claims.length > 0
+          ? body.claims
+          : [
+              {
+                cisfNo: body.cisfNo,
+                hospitalName: body.hospitalName,
+                patientRelation: body.patientRelation,
+                amountClaimed: body.amountClaimed,
+              },
+            ];
+
+      const validation = await validateAndBuildWriterClaimItems(writer, rawItems, claimId);
+      if (validation.ok === false) {
+        res.status(validation.status).json({ error: validation.error });
+        return;
+      }
+
+      const { items, grandTotal } = validation;
+      const primary = items[0];
+      const writerCoy = normalizeWriterCoy(auth.profile.coy) || String(auth.profile.coy || '').trim();
+      if (auth.profile.role === 'writer' && !writerCoy) {
+        res.status(400).json({
+          error: 'Your Writer profile does not have a Company (Coy) assigned. Please contact Unit Admin.',
+        });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      let verificationDeclaration: Record<string, unknown> | null = null;
+      if (body.forwardImmediately) {
+        const declValidation = validateAndBuildVerificationDeclaration(
+          body.verificationDeclaration,
+          items,
+          auth,
+          writerCoy,
+          nowIso
+        );
+        if (declValidation.ok === false) {
+          res.status(declValidation.status).json({ error: declValidation.error });
+          return;
+        }
+        verificationDeclaration = declValidation.declaration;
+      }
+
+      const autoAppRef =
+        String(body.billNo || '').trim() ||
+        `APP-${nowIso.slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const cleanBillDate = String(body.billDate || '').trim() || nowIso.slice(0, 10);
+      const cleanTreatment = String(body.treatmentDetails || '').trim();
+      const cleanRemarks = String(body.remarks || '').trim();
+      const initialStatus = body.forwardImmediately ? 'Forwarded' : 'Received';
+      const history = [
+        {
+          status: 'Received',
+          by: auth.profile.username,
+          at: nowIso,
+          remarks:
+            items.length > 1
+              ? `Application created with ${items.length} medical claims`
+              : 'Medical claim received by Coy Writer',
+        },
+        ...(body.forwardImmediately
+          ? [
+              {
+                status: 'Forwarded',
+                by: auth.profile.username,
+                at: nowIso,
+                remarks: `Forwarded to Unit Administration (${items.length} claim${items.length === 1 ? '' : 's'}) with Bulk Verification & Declaration`,
+                verificationDeclaration,
+              },
+            ]
+          : []),
+      ];
+
+      const baseRecord = {
+        id: claimId,
+        writer_user_id: auth.uid,
+        writer_username: auth.profile.username,
+        writer_name: auth.profile.fullName,
+        writer_coy: writerCoy,
+        cisf_no: primary.cisfNo,
+        rank: primary.rank,
+        personnel_name: primary.personnelName,
+        patient_relation: primary.patientRelation,
+        hospital_name: primary.hospitalName,
+        bill_no: autoAppRef,
+        bill_date: cleanBillDate,
+        treatment_details: cleanTreatment,
+        amount_claimed: grandTotal,
+        remarks: cleanRemarks,
+        status: initialStatus,
+        unit_remarks: '',
+        reviewed_by: null,
+        reviewed_at: null,
+        forwarded_at: body.forwardImmediately ? nowIso : null,
+        status_history: history,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+
+      const fullRecord = {
+        ...baseRecord,
+        claim_items: items,
+        ...(cleanSubId ? { client_submission_id: cleanSubId } : {}),
+      };
+
+      let savedClaim: ReturnType<typeof mapWriterClaimRow> | null = null;
+      const { error: fullErr } = await writer.from('writer_claims').insert(fullRecord);
+      if (!fullErr) {
+        savedClaim = mapWriterClaimRow(fullRecord);
+      } else if (!isSchemaFallbackError(fullErr)) {
+        // Handle unique constraint collision on client_submission_id gracefully
+        if (cleanSubId && String((fullErr as { code?: unknown }).code || '') === '23505') {
+          const { data: existingDup } = await writer
+            .from('writer_claims')
+            .select('*')
+            .eq('writer_user_id', auth.uid)
+            .eq('client_submission_id', cleanSubId)
+            .maybeSingle();
+          if (existingDup) {
+            const mappedDup = mapWriterClaimRow(existingDup as Record<string, unknown>);
+            writerSubmissionCache.set(dedupKey, { claim: mappedDup, at: Date.now() });
+            res.json({ ok: true, claim: mappedDup, duplicatePrevented: true });
+            return;
+          }
+        }
+        throw fullErr;
+      } else {
+        // Retry core writer_claims columns + store claim_items in user_work metadata
+        const { error: baseErr } = await writer.from('writer_claims').insert(baseRecord);
+        if (!baseErr) {
+          await writer.from('user_work').upsert(
+            {
+              id: `${WRITER_CLAIM_ITEMS_WORK_PREFIX}${claimId}`,
+              user_id: auth.uid,
+              title: `${autoAppRef} (${items.length} claims)`,
+              content: { claimItems: items, clientSubmissionId: cleanSubId },
+              updated_at: nowIso,
+            },
+            { onConflict: 'id' }
+          );
+          savedClaim = mapWriterClaimRow(baseRecord, items);
+        } else if (!isSchemaFallbackError(baseErr)) {
+          throw baseErr;
+        } else {
+          const { error: workErr } = await writer.from('user_work').upsert(
+            {
+              id: `${WRITER_CLAIM_WORK_PREFIX}${claimId}`,
+              user_id: auth.uid,
+              title: `${autoAppRef} · ${primary.cisfNo}`,
+              content: fullRecord,
+              updated_at: nowIso,
+            },
+            { onConflict: 'id' }
+          );
+          if (workErr) throw workErr;
+          savedClaim = mapWriterClaimRow(fullRecord);
+        }
+      }
+
+      if (dedupKey && savedClaim) {
+        writerSubmissionCache.set(dedupKey, { claim: savedClaim, at: Date.now() });
+      }
+
+      await writer.from('audit_logs').insert({
+        user_id: auth.uid,
+        username: auth.profile.username,
+        action: body.forwardImmediately ? 'WRITER_CLAIM_FORWARD' : 'WRITER_CLAIM_RECEIVE',
+        details: `Writer ${auth.profile.username} (${writerCoy}) ${body.forwardImmediately ? 'forwarded' : 'logged'} application ${autoAppRef} (${items.length} claim${items.length === 1 ? '' : 's'}, INR ${grandTotal.toFixed(2)})`,
+        device: 'Web Browser',
+      });
+
+      res.json({ ok: true, claim: savedClaim });
+    } catch (err) {
+      console.error('Create writer claim error:', err);
+      res.status(500).json({ error: 'Failed to save Writer medical claim.' });
+    } finally {
+      if (dedupKey) writerInflightKeys.delete(dedupKey);
+    }
+  });
+
+  app.put('/api/writer/claims/:id', requireSupabaseAuth, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const claimId = String(req.params.id || '').trim();
+    if (!claimId) {
+      res.status(400).json({ error: 'Claim ID is required.' });
+      return;
+    }
+
+    const { url, serviceRoleKey } = getSupabaseEnv();
+    const admin = createAdminClient(url, serviceRoleKey);
+    const writer = admin || auth.client;
+    const forwardLockKey = `forward:${claimId}`;
+
+    try {
+      let existingRow: Record<string, unknown> | null = null;
+      let usingWorkFallback = false;
+
+      const { data: tableRow, error: tableErr } = await writer
+        .from('writer_claims')
+        .select('*')
+        .eq('id', claimId)
+        .maybeSingle();
+
+      if (!tableErr) {
+        existingRow = (tableRow as Record<string, unknown> | null) || null;
+      } else if (isSchemaFallbackError(tableErr)) {
+        usingWorkFallback = true;
+        const { data: workRow } = await writer
+          .from('user_work')
+          .select('content')
+          .eq('id', `${WRITER_CLAIM_WORK_PREFIX}${claimId}`)
+          .maybeSingle();
+        if (workRow?.content && typeof workRow.content === 'object') {
+          existingRow = workRow.content as Record<string, unknown>;
+        }
+      } else {
+        throw tableErr;
+      }
+
+      if (!existingRow) {
+        res.status(404).json({ error: 'Medical claim submission not found.' });
+        return;
+      }
+
+      const fallbackMap = usingWorkFallback
+        ? new Map()
+        : await hydrateFallbackItemsMap(writer, [existingRow]);
+      const current = mapWriterClaimRow(existingRow, fallbackMap.get(claimId));
+      const nowIso = new Date().toISOString();
+      const body = req.body as Record<string, unknown>;
+
+      if (auth.profile.role === 'writer') {
+        if (current.writerUserId !== auth.uid) {
+          res.status(403).json({ error: 'You can only manage your own Writer claim submissions.' });
+          return;
+        }
+        const action = String(body.action || 'save');
+        if (action === 'forward') {
+          if (current.status === 'Forwarded') {
+            res.json({ ok: true, claim: current, duplicatePrevented: true });
+            return;
+          }
+          if (current.status !== 'Received' && current.status !== 'Returned') {
+            res.status(400).json({ error: 'Only Received or Returned applications can be forwarded.' });
+            return;
+          }
+          if (writerInflightKeys.has(forwardLockKey)) {
+            res.status(409).json({ error: 'Forwarding is already in progress. Please wait.' });
+            return;
+          }
+          writerInflightKeys.add(forwardLockKey);
+          try {
+            const currentItems =
+              current.claimItems && current.claimItems.length > 0
+                ? current.claimItems
+                : [
+                    {
+                      id: `${claimId}-1`,
+                      cisfNo: current.cisfNo,
+                      rank: current.rank,
+                      personnelName: current.personnelName,
+                      hospitalName: current.hospitalName,
+                      patientRelation: current.patientRelation || 'Self',
+                      amountClaimed: current.amountClaimed,
+                    },
+                  ];
+            const validation = await validateAndBuildWriterClaimItems(
+              writer,
+              currentItems as unknown as Array<Record<string, unknown>>,
+              claimId
+            );
+            if (validation.ok === false) {
+              res.status(validation.status).json({ error: validation.error });
+              return;
+            }
+            const { items, grandTotal } = validation;
+            const primary = items[0];
+            const currentCoy =
+              normalizeWriterCoy(current.writerCoy) || String(current.writerCoy || '').trim();
+            const actorCoy =
+              normalizeWriterCoy(auth.profile.coy) || String(auth.profile.coy || '').trim();
+            // Capture the active Coy when forwarding from Received; preserve original forwarding Coy afterward
+            const preservedForwardCoy =
+              current.forwardedAt && currentCoy
+                ? currentCoy
+                : current.status === 'Returned' && currentCoy
+                  ? currentCoy
+                  : actorCoy || currentCoy;
+
+            const declValidation = validateAndBuildVerificationDeclaration(
+              body.verificationDeclaration,
+              items,
+              auth,
+              preservedForwardCoy,
+              nowIso
+            );
+            if (declValidation.ok === false) {
+              res.status(declValidation.status).json({ error: declValidation.error });
+              return;
+            }
+
+            const nextHistory = [
+              ...current.statusHistory,
+              {
+                status: 'Forwarded',
+                by: auth.profile.username,
+                at: nowIso,
+                remarks: `Forwarded to Unit Administration (${items.length} claim${items.length === 1 ? '' : 's'}) with Bulk Verification & Declaration`,
+                verificationDeclaration: declValidation.declaration,
+              },
+            ];
+            const baseUpdates = {
+              ...(preservedForwardCoy ? { writer_coy: preservedForwardCoy } : {}),
+              cisf_no: primary.cisfNo,
+              rank: primary.rank,
+              personnel_name: primary.personnelName,
+              hospital_name: primary.hospitalName,
+              patient_relation: primary.patientRelation,
+              amount_claimed: grandTotal,
+              status: 'Forwarded',
+              forwarded_at: current.forwardedAt || nowIso,
+              status_history: nextHistory,
+              updated_at: nowIso,
+            };
+            const fullUpdates = { ...baseUpdates, claim_items: items };
+            if (usingWorkFallback) {
+              await writer.from('user_work').upsert(
+                {
+                  id: `${WRITER_CLAIM_WORK_PREFIX}${claimId}`,
+                  user_id: current.writerUserId,
+                  title: `${current.billNo || claimId} · ${primary.cisfNo}`,
+                  content: { ...existingRow, ...fullUpdates },
+                  updated_at: nowIso,
+                },
+                { onConflict: 'id' }
+              );
+            } else {
+              const { error: updErr } = await writer
+                .from('writer_claims')
+                .update(fullUpdates)
+                .eq('id', claimId);
+              if (updErr) {
+                if (!isSchemaFallbackError(updErr)) throw updErr;
+                const { error: baseUpdErr } = await writer
+                  .from('writer_claims')
+                  .update(baseUpdates)
+                  .eq('id', claimId);
+                if (baseUpdErr) throw baseUpdErr;
+                await writer.from('user_work').upsert(
+                  {
+                    id: `${WRITER_CLAIM_ITEMS_WORK_PREFIX}${claimId}`,
+                    user_id: current.writerUserId,
+                    title: `${current.billNo || claimId} (${items.length} claims)`,
+                    content: { claimItems: items },
+                    updated_at: nowIso,
+                  },
+                  { onConflict: 'id' }
+                );
+              }
+            }
+            await writer.from('audit_logs').insert({
+              user_id: auth.uid,
+              username: auth.profile.username,
+              action: 'WRITER_CLAIM_FORWARD',
+              details: `Writer ${auth.profile.username} forwarded application ${current.billNo || claimId} (${items.length} claim${items.length === 1 ? '' : 's'}, INR ${grandTotal.toFixed(2)})`,
+              device: 'Web Browser',
+            });
+            res.json({ ok: true, claim: mapWriterClaimRow({ ...existingRow, ...fullUpdates }, items) });
+            return;
+          } finally {
+            writerInflightKeys.delete(forwardLockKey);
+          }
+        }
+
+        if (current.status !== 'Received' && current.status !== 'Returned') {
+          res.status(400).json({ error: 'Forwarded claims cannot be edited unless returned by Unit Office.' });
+          return;
+        }
+
+        const rawItems: Array<Record<string, unknown>> =
+          Array.isArray(body.claims) && body.claims.length > 0
+            ? (body.claims as Array<Record<string, unknown>>)
+            : [
+                {
+                  cisfNo: body.cisfNo !== undefined ? body.cisfNo : current.cisfNo,
+                  hospitalName: body.hospitalName !== undefined ? body.hospitalName : current.hospitalName,
+                  patientRelation:
+                    body.patientRelation !== undefined ? body.patientRelation : current.patientRelation,
+                  amountClaimed:
+                    body.amountClaimed !== undefined ? body.amountClaimed : current.amountClaimed,
+                },
+              ];
+
+        const validation = await validateAndBuildWriterClaimItems(writer, rawItems, claimId);
+        if (validation.ok === false) {
+          res.status(validation.status).json({ error: validation.error });
+          return;
+        }
+        const { items, grandTotal } = validation;
+        const primary = items[0];
+
+        const nextHistory = current.verificationDeclaration
+          ? [
+              ...current.statusHistory,
+              {
+                status: current.status,
+                by: auth.profile.username,
+                at: nowIso,
+                remarks:
+                  'Application claims edited; prior verification declaration invalidated pending re-verification',
+                declarationInvalidated: true,
+              },
+            ]
+          : current.statusHistory;
+
+        const baseUpdates = {
+          cisf_no: primary.cisfNo,
+          rank: primary.rank,
+          personnel_name: primary.personnelName,
+          patient_relation: primary.patientRelation,
+          hospital_name: primary.hospitalName,
+          bill_no:
+            typeof body.billNo === 'string' && body.billNo.trim() ? body.billNo.trim() : current.billNo,
+          bill_date:
+            typeof body.billDate === 'string' && body.billDate.trim()
+              ? body.billDate.trim()
+              : current.billDate,
+          treatment_details:
+            typeof body.treatmentDetails === 'string'
+              ? body.treatmentDetails.trim()
+              : current.treatmentDetails,
+          amount_claimed: grandTotal,
+          remarks: typeof body.remarks === 'string' ? body.remarks.trim() : current.remarks,
+          status_history: nextHistory,
+          updated_at: nowIso,
+        };
+        const fullUpdates = { ...baseUpdates, claim_items: items };
+        if (usingWorkFallback) {
+          await writer.from('user_work').upsert(
+            {
+              id: `${WRITER_CLAIM_WORK_PREFIX}${claimId}`,
+              user_id: current.writerUserId,
+              title: `${baseUpdates.bill_no || claimId} · ${primary.cisfNo}`,
+              content: { ...existingRow, ...fullUpdates },
+              updated_at: nowIso,
+            },
+            { onConflict: 'id' }
+          );
+        } else {
+          const { error: updErr } = await writer
+            .from('writer_claims')
+            .update(fullUpdates)
+            .eq('id', claimId);
+          if (updErr) {
+            if (!isSchemaFallbackError(updErr)) throw updErr;
+            const { error: baseUpdErr } = await writer
+              .from('writer_claims')
+              .update(baseUpdates)
+              .eq('id', claimId);
+            if (baseUpdErr) throw baseUpdErr;
+            await writer.from('user_work').upsert(
+              {
+                id: `${WRITER_CLAIM_ITEMS_WORK_PREFIX}${claimId}`,
+                user_id: current.writerUserId,
+                title: `${baseUpdates.bill_no || claimId} (${items.length} claims)`,
+                content: { claimItems: items },
+                updated_at: nowIso,
+              },
+              { onConflict: 'id' }
+            );
+          }
+        }
+        res.json({ ok: true, claim: mapWriterClaimRow({ ...existingRow, ...fullUpdates }, items) });
+        return;
+      }
+
+      // Admin or Active Unit User reviewing forwarded claim status
+      if (auth.profile.role !== 'admin' && auth.profile.role !== 'user') {
+        res.status(403).json({ error: 'Active Admin or Unit User privileges are required to review forwarded claims.' });
+        return;
+      }
+      if (current.status === 'Accepted') {
+        res.status(409).json({ error: 'Accepted applications are locked and cannot be reverted or modified.' });
+        return;
+      }
+      if (current.status !== 'Forwarded' && current.status !== 'Under Review') {
+        res.status(400).json({ error: 'Only Forwarded or Under Review applications can be updated by Unit Administration.' });
+        return;
+      }
+      const nextStatus = String(body.status || '').trim();
+      if (nextStatus !== 'Under Review' && nextStatus !== 'Accepted' && nextStatus !== 'Returned') {
+        res.status(400).json({ error: 'Unit Administration status must be Under Review, Accepted, or Returned.' });
+        return;
+      }
+      const unitRemarks = typeof body.unitRemarks === 'string' ? body.unitRemarks.trim().slice(0, 400) : '';
+      const nextHistory = [
+        ...current.statusHistory,
+        {
+          status: nextStatus,
+          by: auth.profile.username,
+          at: nowIso,
+          ...(unitRemarks ? { remarks: unitRemarks } : {}),
+        },
+      ];
+      const updates = {
+        status: nextStatus,
+        unit_remarks: unitRemarks,
+        reviewed_by: auth.profile.username,
+        reviewed_at: nowIso,
+        status_history: nextHistory,
+        updated_at: nowIso,
+      };
+      if (usingWorkFallback) {
+        await writer.from('user_work').upsert(
+          {
+            id: `${WRITER_CLAIM_WORK_PREFIX}${claimId}`,
+            user_id: current.writerUserId || null,
+            title: `${current.cisfNo} · ${current.personnelName}`,
+            content: { ...existingRow, ...updates },
+            updated_at: nowIso,
+          },
+          { onConflict: 'id' }
+        );
+      } else {
+        const { error: updErr } = await writer.from('writer_claims').update(updates).eq('id', claimId);
+        if (updErr) throw updErr;
+      }
+      await writer.from('audit_logs').insert({
+        user_id: auth.uid,
+        username: auth.profile.username,
+        action: 'UNIT_WRITER_CLAIM_STATUS',
+        details: `${auth.profile.username} updated forwarded Writer application ${current.billNo || claimId} (${current.totalClaims || 1} claim${(current.totalClaims || 1) === 1 ? '' : 's'}) to ${nextStatus}`,
+        device: 'Web Browser',
+      });
+      res.json({ ok: true, claim: mapWriterClaimRow({ ...existingRow, ...updates }, current.claimItems) });
+    } catch (err) {
+      console.error('Update writer claim error:', err);
+      res.status(500).json({ error: 'Failed to update Writer claim status.' });
+    }
+  });
+
+  attachNominalRollServer(app, {
+    getSupabaseEnv,
+    createAdminClient,
+    requireSupabaseAuth,
+    requireUnitStaffRole,
+  });
+
+  attachWriterExcelExportServer(app, {
+    getSupabaseEnv,
+    createAdminClient,
+    requireSupabaseAuth,
+    requireUnitStaffRole,
   });
 
   attachClaimPortalServer(app, {

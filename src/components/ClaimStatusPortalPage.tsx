@@ -14,6 +14,7 @@ import {
   LogOut,
   RefreshCw,
   Search,
+  Send,
   Shield,
   X,
   XCircle,
@@ -84,6 +85,30 @@ function ClaimStatusIndicator({ status }: { status: MedicalClaimStatus }) {
       </span>
     );
   }
+  if (status === 'Accepted by Unit') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+        <span>Accepted by Unit</span>
+      </span>
+    );
+  }
+  if (status === 'Forwarded') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 whitespace-nowrap">
+        <Send className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+        <span>Forwarded</span>
+      </span>
+    );
+  }
+  if (status === 'Pending Verification') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-orange-50 text-orange-800 border border-orange-200 whitespace-nowrap">
+        <Clock className="w-3.5 h-3.5 text-orange-700 shrink-0" />
+        <span>Pending Verification</span>
+      </span>
+    );
+  }
   if (status === 'Under Process') {
     return (
       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-100 text-slate-800 border border-slate-300 whitespace-nowrap">
@@ -133,6 +158,30 @@ function PendingStatusBadge({ status }: { status: PendingBillStatus }) {
       </span>
     );
   }
+  if (status === 'Accepted by Unit') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+        <span>Accepted by Unit</span>
+      </span>
+    );
+  }
+  if (status === 'Forwarded') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-blue-50 text-blue-800 border border-blue-200 whitespace-nowrap">
+        <Send className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+        <span>Forwarded</span>
+      </span>
+    );
+  }
+  if (status === 'Pending Verification') {
+    return (
+      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-orange-50 text-orange-800 border border-orange-200 whitespace-nowrap">
+        <Clock className="w-3.5 h-3.5 text-orange-700 shrink-0" />
+        <span>Pending Verification</span>
+      </span>
+    );
+  }
   if (status === 'Under Process') {
     return (
       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-100 text-slate-800 border border-slate-300 whitespace-nowrap">
@@ -171,9 +220,20 @@ function getClaimDisplayDetails(bill: MedicalClaimItem): {
   remarks: string;
 } {
   const claimed = Math.round(Math.max(0, Number(bill.amountClaimed) || 0) * 100) / 100;
+  const existingRemarks = (bill.remarks || '').trim();
+
+  if (bill.sourceType === 'writer') {
+    const isReturned =
+      bill.claimStatus === 'Returned' || bill.writerStatus === 'Returned';
+    return {
+      status: bill.claimStatus,
+      remainingAmount: isReturned ? 0 : claimed,
+      remarks: existingRemarks || '-',
+    };
+  }
+
   const passed = Math.round(Math.max(0, Number(bill.amountPassed) || 0) * 100) / 100;
   const remaining = Math.round(Math.max(0, claimed - passed) * 100) / 100;
-  const existingRemarks = (bill.remarks || '').trim();
 
   if (passed > 0 && remaining === 0) {
     const remarks =
@@ -780,6 +840,10 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   <div className="mt-2 font-display text-2xl font-bold text-slate-900 tabular-nums">
                     {summary?.totalClaims ?? 0}
                   </div>
+                  <div className="text-[11px] font-medium text-slate-600 mt-1 tabular-nums">
+                    Master: {summary?.masterClaimsCount ?? 0} | Writer:{' '}
+                    {summary?.writerClaimsCount ?? 0}
+                  </div>
                 </div>
 
                 <div className="bg-white rounded-xl border border-slate-200 p-5">
@@ -862,45 +926,62 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                         Medical Claims &ndash; Complete Status Breakdown
                       </h3>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowPendingSection(false)}
-                      className="border border-amber-300 bg-white hover:bg-amber-50 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap"
-                    >
-                      Close
-                    </button>
+                    <div className="flex items-center gap-4 flex-wrap">
+                      <div className="flex items-center gap-3 flex-wrap text-[11px] font-medium text-slate-700">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="w-3 h-3 rounded-xs bg-sky-100 border border-sky-300 inline-block" />
+                          <span>Master Register (in Medical List)</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="w-3 h-3 rounded-xs bg-violet-100 border border-violet-300 inline-block" />
+                          <span>Writer Application (Not yet in Medical List)</span>
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPendingSection(false)}
+                        className="border border-amber-300 bg-white hover:bg-amber-50 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap"
+                      >
+                        Close
+                      </button>
+                    </div>
                   </div>
 
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm text-left border-collapse">
                       <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
                         <tr>
-                          <th scope="col" className="px-4 py-3">
+                          <th scope="col" className="px-4 py-3 whitespace-nowrap">
                             Sub-Bill No.
                           </th>
-                          <th scope="col" className="px-4 py-3">
+                          <th scope="col" className="px-4 py-3 min-w-[180px]">
+                            Name of Hospital/Laboratory
+                          </th>
+                          <th scope="col" className="px-4 py-3 min-w-[160px]">
                             Patient Name &amp; Relation
                           </th>
-                          <th scope="col" className="px-4 py-3 text-right">
+                          <th scope="col" className="px-4 py-3 text-right whitespace-nowrap">
                             Amount Claimed
                           </th>
-                          <th scope="col" className="px-4 py-3 text-right">
+                          <th scope="col" className="px-4 py-3 text-right whitespace-nowrap">
                             Amount Passed
                           </th>
-                          <th scope="col" className="px-4 py-3 text-right">
+                          <th scope="col" className="px-4 py-3 text-right whitespace-nowrap">
                             Remaining Amount
                           </th>
-                          <th scope="col" className="px-4 py-3">
+                          <th scope="col" className="px-4 py-3 whitespace-nowrap">
                             Status
                           </th>
-                          <th scope="col" className="px-4 py-3">
+                          <th scope="col" className="px-4 py-3 min-w-[190px]">
                             Remarks
                           </th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
+                      <tbody className="divide-y divide-slate-200/70">
                         {claims.map((bill) => {
                           const display = getClaimDisplayDetails(bill);
+                          const isWriterRow = bill.sourceType === 'writer';
+                          const isReturnedRow = display.status === 'Returned';
                           return (
                             <tr
                               key={`claim-${bill.id || bill.srNo}-${bill.srNo}`}
@@ -913,11 +994,18 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                               }}
                               tabIndex={0}
                               role="button"
-                              aria-label={`View details for sub-bill ${bill.subBillNo || bill.srNo}`}
-                              className="hover:bg-amber-50/50 focus:bg-amber-50 focus:outline-none cursor-pointer transition-colors"
+                              aria-label={`View details for ${isWriterRow ? 'writer claim' : `sub-bill ${bill.subBillNo || bill.srNo}`}`}
+                              className={`${
+                                isWriterRow
+                                  ? 'bg-violet-50/85 hover:bg-violet-100/80 focus:bg-violet-100'
+                                  : 'bg-sky-50/80 hover:bg-sky-100/80 focus:bg-sky-100'
+                              } focus:outline-none cursor-pointer transition-colors`}
                             >
                               <td className="px-4 py-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                                {bill.subBillNo || '-'}
+                                {isWriterRow ? '' : bill.subBillNo || '-'}
+                              </td>
+                              <td className="px-4 py-3 text-slate-800">
+                                {bill.hospitalName ? bill.hospitalName : ''}
                               </td>
                               <td className="px-4 py-3 text-slate-800">
                                 {bill.patientRelation || '-'}
@@ -951,7 +1039,13 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                               <td className="px-4 py-3">
                                 <ClaimStatusIndicator status={display.status} />
                               </td>
-                              <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">
+                              <td
+                                className={`px-4 py-3 text-xs max-w-xs ${
+                                  isReturnedRow
+                                    ? 'text-red-700 font-medium'
+                                    : 'text-slate-700'
+                                }`}
+                              >
                                 {display.remarks}
                               </td>
                             </tr>
@@ -960,14 +1054,59 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                         {claims.length === 0 && (
                           <tr>
                             <td
-                              colSpan={7}
+                              colSpan={8}
                               className="px-4 py-8 text-center text-sm text-slate-500"
                             >
-                              No medical claims found.
+                              No medical claims found in Master Register or Writer Applications.
                             </td>
                           </tr>
                         )}
                       </tbody>
+                      {claims.length > 0 && (
+                        <tfoot className="border-t-2 border-slate-200 text-xs">
+                          <tr className="bg-sky-50/90 font-semibold text-slate-900">
+                            <td colSpan={3} className="px-4 py-2.5">
+                              Official Master Register Totals ({summary?.masterClaimsCount ?? 0} claim
+                              {(summary?.masterClaimsCount ?? 0) === 1 ? '' : 's'})
+                            </td>
+                            <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap">
+                              {formatInr(summary?.totalClaimed ?? 0)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right text-emerald-700 tabular-nums whitespace-nowrap">
+                              {formatInr(summary?.totalPassed ?? 0)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right text-amber-800 tabular-nums whitespace-nowrap">
+                              {formatInr(summary?.totalPending ?? 0)}
+                            </td>
+                            <td colSpan={2} className="px-4 py-2.5 text-[11px] font-normal text-slate-600">
+                              Official Master Register calculations (returned claims excluded)
+                            </td>
+                          </tr>
+                          {(summary?.writerClaimsCount ?? 0) > 0 && (
+                            <tr className="bg-violet-50/90 font-semibold text-violet-950 border-t border-violet-200/80">
+                              <td colSpan={3} className="px-4 py-2.5">
+                                Writer-Forwarded Active Amounts ({summary?.writerPendingCount ?? 0} active
+                                {(summary?.writerReturnedCount ?? 0) > 0
+                                  ? `, ${summary?.writerReturnedCount} returned excluded`
+                                  : ''}
+                                )
+                              </td>
+                              <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap">
+                                {formatInr(summary?.writerPendingAmount ?? 0)}
+                              </td>
+                              <td className="px-4 py-2.5 text-right text-slate-600 tabular-nums whitespace-nowrap">
+                                {formatInr(0)}
+                              </td>
+                              <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap">
+                                {formatInr(summary?.writerPendingAmount ?? 0)}
+                              </td>
+                              <td colSpan={2} className="px-4 py-2.5 text-[11px] font-normal text-violet-800">
+                                Not yet in Master Register (kept separate from official totals)
+                              </td>
+                            </tr>
+                          )}
+                        </tfoot>
+                      )}
                     </table>
                   </div>
                 </div>
@@ -1071,7 +1210,9 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                       <div className="flex justify-between gap-4 px-3.5 py-2.5">
                         <span className="text-slate-500">Sub-Bill No. (R/NO)</span>
                         <span className="font-medium text-slate-900 font-mono">
-                          {selectedClaim.subBillNo || '-'}
+                          {selectedClaim.sourceType === 'writer'
+                            ? ''
+                            : selectedClaim.subBillNo || '-'}
                         </span>
                       </div>
                       <div className="flex justify-between gap-4 px-3.5 py-2.5">
@@ -1087,7 +1228,9 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                       <div className="flex justify-between gap-4 px-3.5 py-2.5">
                         <span className="text-slate-500">Claim Reference</span>
                         <span className="font-medium text-slate-900 font-mono">
-                          {selectedClaim.claimRef || `Register Row #${selectedClaim.sourceRow}`}
+                          {selectedClaim.sourceType === 'writer'
+                            ? selectedClaim.claimRef || `Coy Forwarded (${selectedClaim.writerCoy || 'Unit'})`
+                            : selectedClaim.claimRef || `Register Row #${selectedClaim.sourceRow}`}
                         </span>
                       </div>
                       {selectedClaim.hospitalName && (
@@ -1100,7 +1243,13 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                       )}
                       <div className="flex justify-between gap-4 px-3.5 py-2.5">
                         <span className="text-slate-500">Remarks</span>
-                        <span className="font-medium text-slate-900 text-right">
+                        <span
+                          className={`font-medium text-right ${
+                            selectedDisplay.status === 'Returned'
+                              ? 'text-red-700'
+                              : 'text-slate-900'
+                          }`}
+                        >
                           {selectedDisplay.remarks}
                         </span>
                       </div>

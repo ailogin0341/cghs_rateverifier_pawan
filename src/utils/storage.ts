@@ -102,13 +102,22 @@ export function loadPersistedState(): PersistedState {
         passwordHash,
         fullName: String(item.fullName || item.username || 'User'),
         email: userEmail,
-        role: (item.role === 'admin' ? 'admin' : 'user') as UserRole,
+        mobile: typeof item.mobile === 'string' ? item.mobile : undefined,
+        role: (item.role === 'admin' ? 'admin' : item.role === 'writer' ? 'writer' : 'user') as UserRole,
         status: (item.status === 'pending' ||
         item.status === 'rejected' ||
         item.status === 'inactive' ||
         item.status === 'active'
           ? item.status
           : 'active') as UserStatus,
+        cisfNo: typeof item.cisfNo === 'string' ? item.cisfNo : undefined,
+        rank: typeof item.rank === 'string' ? item.rank : undefined,
+        coy: typeof item.coy === 'string' ? item.coy : undefined,
+        contactConsent: Boolean(item.contactConsent),
+        rejectionRemarks: typeof item.rejectionRemarks === 'string' ? item.rejectionRemarks : null,
+        approvalHistory: Array.isArray(item.approvalHistory)
+          ? (item.approvalHistory as User['approvalHistory'])
+          : undefined,
         mustChangePassword: Boolean(item.mustChangePassword),
         failedAttempts: Number(item.failedAttempts) || 0,
         lockedUntil: typeof item.lockedUntil === 'string' ? item.lockedUntil : null,

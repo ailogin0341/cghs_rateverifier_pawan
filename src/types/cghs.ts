@@ -1,5 +1,23 @@
-export type UserRole = 'admin' | 'user';
+export type UserRole = 'admin' | 'user' | 'writer';
 export type UserStatus = 'active' | 'inactive' | 'pending' | 'rejected';
+
+export const WRITER_COY_OPTIONS = [
+  'HQrs-Coy',
+  'OPS-Coy',
+  'A-Coy',
+  'B-Coy',
+  'C-Coy',
+  'Tower-Coy',
+] as const;
+
+export type CoyName = (typeof WRITER_COY_OPTIONS)[number];
+
+export interface ApprovalHistoryRecord {
+  decision: 'approved' | 'rejected' | 'status_updated';
+  by: string;
+  at: string;
+  remarks?: string;
+}
 
 export interface User {
   id?: string;
@@ -10,6 +28,12 @@ export interface User {
   mobile?: string;
   role: UserRole;
   status: UserStatus;
+  cisfNo?: string;
+  rank?: string;
+  coy?: CoyName | string;
+  contactConsent?: boolean;
+  rejectionRemarks?: string | null;
+  approvalHistory?: ApprovalHistoryRecord[];
   mustChangePassword: boolean;
   failedAttempts: number;
   lockedUntil: string | null;
@@ -261,12 +285,22 @@ export interface MobileUploadProgress {
 
 export type AppPage =
   | 'dashboard'
+  | 'wardCalculator'
+  | 'writerDashboard'
+  | 'writerDrafts'
+  | 'writerForwarded'
+  | 'coyNominalRollUpload'
+  | 'coyMedicalClaimStatus'
+  | 'myProfile'
+  | 'accountSettings'
+  | 'forwardedApplications'
   | 'newAudit'
   | 'billHistory'
   | 'allBills'
   | 'rateMaster'
   | 'masterImport'
   | 'claimUpload'
+  | 'nominalRollUpload'
   | 'adminSettings'
   | 'userMgmt'
   | 'auditLog'
@@ -286,7 +320,10 @@ export type MedicalClaimStatus =
   | 'Passed'
   | 'Rejected'
   | 'Under Process'
-  | 'Returned';
+  | 'Returned'
+  | 'Forwarded'
+  | 'Accepted by Unit'
+  | 'Pending Verification';
 
 export type PendingBillStatus =
   | 'Pending'
@@ -294,7 +331,10 @@ export type PendingBillStatus =
   | 'Passed'
   | 'Rejected'
   | 'Under Process'
-  | 'Returned';
+  | 'Returned'
+  | 'Forwarded'
+  | 'Accepted by Unit'
+  | 'Pending Verification';
 
 export interface ClaimPersonnelInfo {
   cisfNo: string;
@@ -304,6 +344,7 @@ export interface ClaimPersonnelInfo {
 
 export interface MedicalClaimSummary {
   totalClaims: number;
+  masterClaimsCount?: number;
   totalClaimed: number;
   totalPassed: number;
   totalPending: number;
@@ -312,6 +353,11 @@ export interface MedicalClaimSummary {
   notPassedOnlyCount?: number;
   pendingOnlyAmount?: number;
   notPassedOnlyAmount?: number;
+  writerClaimsCount?: number;
+  writerPendingCount?: number;
+  writerPendingAmount?: number;
+  writerReturnedCount?: number;
+  verificationSource?: 'master' | 'nominal_roll';
 }
 
 export interface MedicalClaimItem {
@@ -335,6 +381,10 @@ export interface MedicalClaimItem {
   hospitalName: string;
   sourceRow: number;
   updatedAt: string;
+  sourceType?: 'master' | 'writer';
+  writerCoy?: string;
+  writerStatus?: WriterClaimStatus;
+  isReconciled?: boolean;
 }
 
 export type ClaimImportMode = 'replace' | 'update';
@@ -476,6 +526,11 @@ export interface PublicClaimAnalyticsSummary {
   totalPending: number;
 }
 
+export interface PublicWriterPendingUnitSummary {
+  count: number;
+  totalAmount: number;
+}
+
 export interface PublicClaimAnalyticsResponse {
   ok: boolean;
   filters: {
@@ -486,6 +541,7 @@ export interface PublicClaimAnalyticsResponse {
   availableMonths?: number[];
   summary: PublicClaimAnalyticsSummary;
   breakdown: ClaimAnalyticsBreakdownItem[];
+  writerPendingUnitClaims?: PublicWriterPendingUnitSummary;
   lastUpdated: string | null;
   source: string;
 }
@@ -522,4 +578,375 @@ export interface ClaimUnlockAuditEntry {
   recordsCleared: number;
   details: string;
   createdAt: string;
+}
+
+export interface PublicWriterContact {
+  fullName: string;
+  coy: CoyName;
+  mobile: string;
+}
+
+export interface PublicWriterContactsGroup {
+  coy: CoyName;
+  writers: PublicWriterContact[];
+}
+
+export type WriterClaimStatus =
+  | 'Received'
+  | 'Forwarded'
+  | 'Under Review'
+  | 'Accepted'
+  | 'Returned';
+
+export interface WriterVerificationChecklist {
+  individualSignatureAvailable: boolean;
+  amountTalliedWithBills: boolean;
+  billSummaryAvailable: boolean;
+  originalDocumentsAttached: boolean;
+  coupleCaseDeclarationsSubmitted: boolean;
+}
+
+export interface WriterVerificationDeclaration {
+  statement: string;
+  checklist: WriterVerificationChecklist;
+  mandatoryConfirmed: boolean;
+  writerUserId: string;
+  writerUsername: string;
+  writerName: string;
+  writerCoy: string;
+  verifiedClaimIds: string[];
+  totalClaimCount: number;
+  declaredAt: string;
+  forwardedAt: string;
+}
+
+export interface WriterClaimStatusHistoryItem {
+  status: WriterClaimStatus;
+  by: string;
+  at: string;
+  remarks?: string;
+  declarationInvalidated?: boolean;
+  verificationDeclaration?: WriterVerificationDeclaration | null;
+}
+
+export interface WriterClaimItem {
+  id: string;
+  cisfNo: string;
+  rank: string;
+  personnelName: string;
+  hospitalName: string;
+  patientRelation: string;
+  amountClaimed: number;
+}
+
+export interface WriterClaimSubmission {
+  id: string;
+  writerUserId: string;
+  writerUsername: string;
+  writerName: string;
+  writerCoy: CoyName | string;
+  cisfNo: string;
+  rank: string;
+  personnelName: string;
+  patientRelation: string;
+  hospitalName: string;
+  billNo: string;
+  billDate: string;
+  treatmentDetails: string;
+  amountClaimed: number;
+  claimItems?: WriterClaimItem[];
+  totalClaims?: number;
+  clientSubmissionId?: string;
+  remarks: string;
+  status: WriterClaimStatus;
+  unitRemarks: string;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+  forwardedAt?: string | null;
+  verificationDeclaration?: WriterVerificationDeclaration | null;
+  statusHistory: WriterClaimStatusHistoryItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NominalRollPreviewRow {
+  sourceRow: number;
+  cisfNo: string;
+  rank: string;
+  fullName: string;
+  maskedAccount?: string;
+  hasAccountNo?: boolean;
+  action: 'Insert' | 'Update';
+}
+
+export interface NominalRollRejectedRow {
+  rowNumber: number;
+  cisfNo: string;
+  rank: string;
+  fullName: string;
+  maskedAccount?: string;
+  reason: string;
+}
+
+export interface NominalRollPreviewResponse {
+  ok: boolean;
+  fileName: string;
+  totalRows: number;
+  validCount: number;
+  willInsertCount: number;
+  willUpdateCount: number;
+  rejectedCount: number;
+  skippedDuplicateCount?: number;
+  conflictingDuplicateCount?: number;
+  hasAccountColumn?: boolean;
+  accountCount?: number;
+  previewTruncated?: boolean;
+  rejectedTruncated?: boolean;
+  previewRows: NominalRollPreviewRow[];
+  rejectedRows: NominalRollRejectedRow[];
+}
+
+export interface NominalRollImportResponse {
+  ok: boolean;
+  fileName: string;
+  totalRows: number;
+  insertedCount: number;
+  updatedCount: number;
+  rejectedCount: number;
+  skippedDuplicateCount?: number;
+  conflictingDuplicateCount?: number;
+  reconciledNewArrivalsCount?: number;
+  accountUpdatedCount?: number;
+  rejectedTruncated?: boolean;
+  rejectedRows: NominalRollRejectedRow[];
+  totalRecords: number;
+  lastUpdated: string | null;
+  storageSaved: boolean;
+}
+
+export interface NominalRollLookupResponse {
+  ok: boolean;
+  found: boolean;
+  cisfNo: string;
+  rank?: string;
+  fullName?: string;
+  coy?: string;
+  message?: string;
+}
+
+export type CoyNominalResolutionOption = '' | 'new_arrival' | 'check_cisf' | 'remove';
+
+export type CoyNominalRowMatchType =
+  | 'matched'
+  | 'unmatched'
+  | 'conflicting_duplicate'
+  | 'invalid';
+
+export interface CoyNominalRollPreviewItem {
+  rowId: string;
+  sourceRow: number;
+  slNo: string;
+  originalCisfNo: string;
+  cisfNo: string;
+  uploadedRank: string;
+  uploadedName: string;
+  rank: string;
+  fullName: string;
+  coy: CoyName | '';
+  rawCoy: string;
+  existingCoy: string;
+  matchType: CoyNominalRowMatchType;
+  coyAction: 'assign' | 'update' | 'unchanged' | 'new_arrival' | 'pending';
+  resolution: CoyNominalResolutionOption;
+  revalidatedMatched: boolean;
+  validationError?: string;
+}
+
+export interface CoyNominalRollValidateResponse {
+  ok: boolean;
+  fileName: string;
+  totalRows: number;
+  matchedCount: number;
+  unmatchedCount: number;
+  identicalDuplicateSkippedCount: number;
+  conflictingDuplicateCount: number;
+  invalidCount: number;
+  coyUpdatedCount: number;
+  rows: CoyNominalRollPreviewItem[];
+  skippedDuplicates: Array<{
+    rowNumber: number;
+    cisfNo: string;
+    rank: string;
+    fullName: string;
+    coy: string;
+  }>;
+}
+
+export interface CoyNominalRollConfirmResponse {
+  ok: boolean;
+  fileName: string;
+  totalRows: number;
+  matchedUpdatedCount: number;
+  coyAssignedCount: number;
+  coyChangedCount: number;
+  coyUnchangedCount: number;
+  newArrivalsConfirmedCount: number;
+  correctedMatchedCount: number;
+  skippedDuplicatesCount: number;
+  removedCount: number;
+  totalNominalRollRecords: number;
+  lastUpdated: string | null;
+  storageSaved: boolean;
+}
+
+export type CoyPersonnelClaimStatus =
+  | 'Passed'
+  | 'Pending'
+  | 'Under Review'
+  | 'Returned'
+  | 'No Claims';
+
+export interface CoyMedicalClaimDetailItem {
+  id: string;
+  subBillNo: string;
+  hospitalName: string;
+  patientRelation: string;
+  amountClaimed: number;
+  amountPassed: number;
+  remainingAmount: number;
+  status: 'Passed' | 'Pending' | 'Under Review' | 'Returned';
+  claimDate: string;
+  claimYear: number | null;
+  remarks: string;
+}
+
+export interface CoyPersonnelClaimSummaryRow {
+  cisfNo: string;
+  rank: string;
+  fullName: string;
+  coy: CoyName | string;
+  isNewArrival?: boolean;
+  totalClaims: number;
+  returnedClaimsCount: number;
+  claimedAmount: number;
+  passedAmount: number;
+  pendingAmount: number;
+  status: CoyPersonnelClaimStatus;
+  claims: CoyMedicalClaimDetailItem[];
+}
+
+export interface CoyMedicalClaimStatusDashboardSummary {
+  coy: CoyName | string;
+  totalCoyPersonnel: number;
+  personnelWithClaims: number;
+  totalMedicalClaims: number;
+  activeMedicalClaims: number;
+  totalClaimedAmount: number;
+  totalPassedAmount: number;
+  totalPendingAmount: number;
+  totalReturnedClaims: number;
+}
+
+export interface CoyMedicalClaimStatusResponse {
+  ok: boolean;
+  coy: CoyName | string;
+  availableYears: number[];
+  selectedYear: number | 'all';
+  summary: CoyMedicalClaimStatusDashboardSummary;
+  personnel: CoyPersonnelClaimSummaryRow[];
+  lastUpdated: string | null;
+}
+
+export type WriterExcelBatchStatus = 'pending_confirmation' | 'confirmed';
+
+export interface WriterExcelExportBatch {
+  id: string;
+  batchCode: string;
+  status: WriterExcelBatchStatus;
+  recordCount: number;
+  totalAmount: number;
+  claimIds: string[];
+  exportedBy: string;
+  exportedAt: string;
+  confirmedBy?: string | null;
+  confirmedAt?: string | null;
+}
+
+export interface WriterExcelExportSummary {
+  totalAccepted: number;
+  alreadyImported: number;
+  newPendingImport: number;
+  unexportedReadyCount: number;
+  unexportedReadyAmount: number;
+}
+
+export interface WriterExcelExportSnapshotResponse {
+  ok: boolean;
+  summary: WriterExcelExportSummary;
+  activeUnconfirmedBatch: WriterExcelExportBatch | null;
+  history: WriterExcelExportBatch[];
+}
+
+export type WriterReconciliationUncertaintyReason =
+  | 'hospital_missing_in_master'
+  | 'multiple_writer_candidates'
+  | 'multiple_master_candidates'
+  | 'both_sides_ambiguous'
+  | 'historical_record_updated';
+
+export interface WriterReconciliationSummaryCounters {
+  totalApplications: number;
+  totalClaims: number;
+  activeClaimsCount: number;
+  acceptedClaimsCount: number;
+  pendingVerificationClaimsCount: number;
+  returnedClaimsCount: number;
+  reconciledClaimsCount: number;
+  unreconciledActiveCount: number;
+  uniquePersonnelForwarded: number;
+  personnelNotInMasterRegister: number;
+  pendingConfirmationCount: number;
+}
+
+export interface WriterReconciliationReviewItem {
+  id: string;
+  claimId: string;
+  applicationId: string;
+  itemId: string;
+  cisfNoNorm: string;
+  medicalClaimKey: string;
+  medicalBatchId: string;
+  uncertaintyReason: WriterReconciliationUncertaintyReason;
+  reviewStatus: 'pending_staff_confirmation' | 'confirmed' | 'dismissed';
+  createdAt: string;
+  writerClaim: {
+    coy: string;
+    writerName: string;
+    cisfNo: string;
+    rank: string;
+    personnelName: string;
+    hospitalName: string;
+    patientRelation: string;
+    amountClaimed: number;
+    forwardedAt: string;
+  };
+  masterClaim: {
+    subBillNo: string;
+    cisfNo: string;
+    rank: string;
+    personnelName: string;
+    hospitalName: string;
+    patientRelation: string;
+    amountClaimed: number;
+    amountPassed: number;
+    remarks: string;
+    batchId: string;
+    createdAt: string;
+  };
+}
+
+export interface WriterReconciliationSnapshotResponse {
+  ok: boolean;
+  summary: WriterReconciliationSummaryCounters;
+  pendingReviews: WriterReconciliationReviewItem[];
 }

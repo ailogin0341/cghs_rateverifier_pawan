@@ -8,6 +8,7 @@ import {
   Edit2,
   Eye,
   EyeOff,
+  History,
   KeyRound,
   Lock,
   Plus,
@@ -26,12 +27,14 @@ import {
   CghsRate,
   ClaimLockoutUnit,
   ClaimUnlockAuditEntry,
+  CoyName,
   LoginHistoryEntry,
   PublicClaimSecuritySettings,
   SystemConfig,
   User,
   UserRole,
   UserStatus,
+  WRITER_COY_OPTIONS,
 } from '../types/cghs';
 import { exportMasterExcel } from '../utils/calculations';
 import { generateRandomPassword, hashPassword, validatePassword } from '../utils/crypto';
@@ -922,9 +925,10 @@ export function AdminSettingsPage({
 interface UserManagementPageProps {
   users: User[];
   currentUser: User;
+  writerOnlyMode?: boolean;
   onUpdateUsers: (next: User[], auditAction: string, auditDetails: string, toastMsg: string) => void;
   onApproveUser?: (username: string) => Promise<boolean>;
-  onRejectUser?: (username: string) => Promise<boolean>;
+  onRejectUser?: (username: string, remarks?: string) => Promise<boolean>;
   onCreateSupabaseUser?: (payload: {
     username: string;
     fullName: string;
@@ -933,6 +937,9 @@ interface UserManagementPageProps {
     password: string;
     role: UserRole;
     status: UserStatus;
+    coy?: CoyName;
+    cisfNo?: string;
+    rank?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   onResetSupabasePassword?: (
     username: string,
@@ -944,6 +951,7 @@ interface UserManagementPageProps {
 export function UserManagementPage({
   users,
   currentUser,
+  writerOnlyMode = false,
   onUpdateUsers,
   onApproveUser,
   onRejectUser,
@@ -951,7 +959,9 @@ export function UserManagementPage({
   onResetSupabasePassword,
   onToast,
 }: UserManagementPageProps) {
-  const [statusFilter, setStatusFilter] = useState<'all' | UserStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | UserStatus>(
+    writerOnlyMode ? 'pending' : 'all'
+  );
   const [reviewingUser, setReviewingUser] = useState<string | null>(null);
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editIdx, setEditIdx] = useState(-1);
@@ -962,26 +972,60 @@ export function UserManagementPage({
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<UserRole>('user');
   const [status, setStatus] = useState<UserStatus>('active');
+  const [coy, setCoy] = useState<CoyName | ''>('');
+  const [cisfNo, setCisfNo] = useState('');
+  const [rank, setRank] = useState('');
   const [forceChange, setForceChange] = useState(true);
 
   const [resetIdx, setResetIdx] = useState<number | null>(null);
   const [resetPwd, setResetPwd] = useState('');
+  const [rejectTarget, setRejectTarget] = useState<User | null>(null);
+  const [rejectRemarks, setRejectRemarks] = useState('');
+  const [historyUser, setHistoryUser] = useState<User | null>(null);
 
-  const pendingCount = users.filter((u) => u.status === 'pending').length;
-  const rejectedCount = users.filter((u) => u.status === 'rejected').length;
-  const activeCount = users.filter((u) => u.status === 'active').length;
-  const inactiveCount = users.filter((u) => u.status === 'inactive').length;
+  const scopedUsers = writerOnlyMode ? users.filter((u) => u.role === 'writer') : users;
+  const pendingCount = scopedUsers.filter((u) => u.status === 'pending').length;
+  const rejectedCount = scopedUsers.filter((u) => u.status === 'rejected').length;
+  const activeCount = scopedUsers.filter((u) => u.status === 'active').length;
+  const inactiveCount = scopedUsers.filter((u) => u.status === 'inactive').length;
 
   const filteredUsers = users
     .map((u, originalIndex) => ({ user: u, originalIndex }))
-    .filter(({ user }) => (statusFilter === 'all' ? true : user.status === statusFilter));
+    .filter(({ user }) => {
+      if (writerOnlyMode && user.role !== 'writer') return false;
+      return statusFilter === 'all' ? true : user.status === statusFilter;
+    });
 
-  const handleReviewDecision = async (targetUsername: string, decision: 'approve' | 'reject') => {
-    const fn = decision === 'approve' ? onApproveUser : onRejectUser;
-    if (!fn || reviewingUser) return;
+  const handleApproveDecision = async (targetUsername: string) => {
+    if (!onApproveUser || reviewingUser) return;
+    if (targetUsername.toLowerCase() === currentUser.username.toLowerCase()) {
+      onToast('Self-approval is not permitted.', 'error');
+      return;
+    }
     setReviewingUser(targetUsername);
     try {
-      await fn(targetUsername);
+      await onApproveUser(targetUsername);
+    } finally {
+      setReviewingUser(null);
+    }
+  };
+
+  const handleConfirmReject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectTarget || !onRejectUser || reviewingUser) return;
+    if (rejectTarget.username.toLowerCase() === currentUser.username.toLowerCase()) {
+      onToast('You cannot reject your own account.', 'error');
+      return;
+    }
+    const targetUsername = rejectTarget.username;
+    const trimmedRemarks = rejectRemarks.trim();
+    setReviewingUser(targetUsername);
+    try {
+      const ok = await onRejectUser(targetUsername, trimmedRemarks || undefined);
+      if (ok) {
+        setRejectTarget(null);
+        setRejectRemarks('');
+      }
     } finally {
       setReviewingUser(null);
     }
@@ -996,6 +1040,9 @@ export function UserManagementPage({
     setPassword('');
     setRole('user');
     setStatus('active');
+    setCoy('');
+    setCisfNo('');
+    setRank('');
     setForceChange(true);
     setUserModalOpen(true);
   };
@@ -1010,6 +1057,13 @@ export function UserManagementPage({
     setPassword('');
     setRole(u.role);
     setStatus(u.status);
+    setCoy(
+      u.coy && WRITER_COY_OPTIONS.includes(u.coy as CoyName)
+        ? (u.coy as CoyName)
+        : ''
+    );
+    setCisfNo(u.cisfNo || '');
+    setRank(u.rank || '');
     setForceChange(false);
     setUserModalOpen(true);
   };
@@ -1017,6 +1071,15 @@ export function UserManagementPage({
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = username.trim();
+    if (role === 'writer' && (!coy || !WRITER_COY_OPTIONS.includes(coy))) {
+      onToast('Please select a valid Coy for a Writer account.', 'error');
+      return;
+    }
+    if (role === 'writer' && cisfNo.trim() && !/^\d{9}$/.test(cisfNo.trim())) {
+      onToast('CISF Number must be 9 digits.', 'error');
+      return;
+    }
+
     if (editIdx === -1) {
       if (!password) {
         onToast('Password is required for new users.', 'error');
@@ -1044,6 +1107,9 @@ export function UserManagementPage({
           password,
           role,
           status,
+          coy: role === 'writer' && coy ? coy : undefined,
+          cisfNo: role === 'writer' ? cisfNo.trim() || undefined : undefined,
+          rank: role === 'writer' ? rank.trim() || undefined : undefined,
         });
         if (!res.ok) {
           onToast(res.error || 'Failed to create user in Supabase.', 'error');
@@ -1058,6 +1124,9 @@ export function UserManagementPage({
         passwordHash: await hashPassword(password),
         role,
         status,
+        coy: role === 'writer' && coy ? coy : undefined,
+        cisfNo: role === 'writer' ? cisfNo.trim() || undefined : undefined,
+        rank: role === 'writer' ? rank.trim() || undefined : undefined,
         mustChangePassword: forceChange,
         failedAttempts: 0,
         lockedUntil: null,
@@ -1067,8 +1136,8 @@ export function UserManagementPage({
       onUpdateUsers(
         [...users, nextUser],
         'USER_CREATE',
-        `Created user ${trimmed} (${role})`,
-        'User created.'
+        `Created ${role} account ${trimmed}`,
+        `${role === 'writer' ? 'Writer' : 'User'} created.`
       );
       setUserModalOpen(false);
     } else {
@@ -1104,6 +1173,9 @@ export function UserManagementPage({
               mobile: mobile.trim() || u.mobile,
               role,
               status,
+              coy: role === 'writer' && coy ? coy : undefined,
+              cisfNo: role === 'writer' ? cisfNo.trim() || undefined : undefined,
+              rank: role === 'writer' ? rank.trim() || undefined : undefined,
               passwordHash: nextHash,
               mustChangePassword: nextMustChange,
             }
@@ -1159,26 +1231,34 @@ export function UserManagementPage({
           <div>
             <h3 className="font-display font-bold text-slate-900 flex items-center gap-2 text-base">
               <Users className="w-5 h-5 text-blue-700" />
-              <span>System &amp; Registered Users</span>
+              <span>
+                {writerOnlyMode
+                  ? 'System & Registered Users — Writer Approvals'
+                  : 'System & Registered Users'}
+              </span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              Total: {users.length} · Pending Approval: {pendingCount} · Active: {activeCount} · Rejected: {rejectedCount}
+              {writerOnlyMode
+                ? `Writer Accounts: ${scopedUsers.length} · Pending Approval: ${pendingCount} · Active Writers: ${activeCount} · Rejected: ${rejectedCount}`
+                : `Total: ${scopedUsers.length} · Pending Approval: ${pendingCount} · Active: ${activeCount} · Rejected: ${rejectedCount}`}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={openAdd}
-            className="bg-blue-700 hover:bg-blue-800 text-white px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add User</span>
-          </button>
+          {!writerOnlyMode && (
+            <button
+              type="button"
+              onClick={openAdd}
+              className="bg-blue-700 hover:bg-blue-800 text-white px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add User</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-slate-100">
           {(
             [
-              { key: 'all', label: `All (${users.length})` },
+              { key: 'all', label: `All (${scopedUsers.length})` },
               { key: 'pending', label: `Pending Approval (${pendingCount})` },
               { key: 'active', label: `Active (${activeCount})` },
               { key: 'rejected', label: `Rejected (${rejectedCount})` },
@@ -1212,7 +1292,7 @@ export function UserManagementPage({
                 <th className="px-4 py-3 text-left">Full Name</th>
                 <th className="px-4 py-3 text-left">Email</th>
                 <th className="px-4 py-3 text-left">Mobile</th>
-                <th className="px-4 py-3 text-left">Role</th>
+                <th className="px-4 py-3 text-left">Role / Coy</th>
                 <th className="px-4 py-3 text-left">Source / Registered</th>
                 <th className="px-4 py-3 text-left">Status</th>
                 <th className="px-4 py-3 text-left">Last Login</th>
@@ -1223,13 +1303,18 @@ export function UserManagementPage({
               {filteredUsers.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-4 py-8 text-center text-xs text-slate-500">
-                    No user accounts match the selected filter.
+                    {writerOnlyMode
+                      ? 'No Writer accounts match the selected filter.'
+                      : 'No user accounts match the selected filter.'}
                   </td>
                 </tr>
               ) : (
                 filteredUsers.map(({ user: u, originalIndex: idx }) => {
                   const isLocked = Boolean(u.lockedUntil && new Date(u.lockedUntil) > new Date());
                   const isReviewing = reviewingUser === u.username;
+                  const canReviewThisAccount =
+                    u.username.toLowerCase() !== currentUser.username.toLowerCase() &&
+                    (!writerOnlyMode || u.role === 'writer');
                   const statusLabel =
                     u.status === 'active'
                       ? 'Active'
@@ -1248,11 +1333,35 @@ export function UserManagementPage({
                   return (
                     <tr key={u.username} className="hover:bg-slate-50">
                       <td className="px-4 py-3 font-mono text-slate-900">{u.username}</td>
-                      <td className="px-4 py-3 font-medium text-slate-900">{u.fullName}</td>
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-slate-900">{u.fullName}</div>
+                        {(u.rank || u.cisfNo) && (
+                          <div className="text-[11px] font-mono text-slate-500">
+                            {u.rank ? `${u.rank}` : ''}
+                            {u.rank && u.cisfNo ? ' · ' : ''}
+                            {u.cisfNo ? `CISF ${u.cisfNo}` : ''}
+                          </div>
+                        )}
+                      </td>
                       <td className="px-4 py-3 text-xs text-slate-600">{u.email || '—'}</td>
                       <td className="px-4 py-3 text-xs font-mono text-slate-600">{u.mobile || '—'}</td>
-                      <td className="px-4 py-3 text-xs font-medium text-slate-700 capitalize">
-                        {u.role}
+                      <td className="px-4 py-3 text-xs font-medium text-slate-700">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded capitalize font-semibold ${
+                            u.role === 'writer'
+                              ? 'bg-amber-100 text-amber-900'
+                              : u.role === 'admin'
+                                ? 'bg-blue-100 text-blue-900'
+                                : 'bg-slate-100 text-slate-800'
+                          }`}
+                        >
+                          {u.role}
+                        </span>
+                        {u.role === 'writer' && u.coy && (
+                          <div className="text-[11px] font-bold text-[#0B2347] mt-1">
+                            {u.coy}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-600">
                         <div className="font-medium text-slate-700">
@@ -1268,18 +1377,28 @@ export function UserManagementPage({
                           <span className="text-amber-700 ml-2">· Must Change Password</span>
                         )}
                         {isLocked && <span className="text-red-700 ml-2">· Locked</span>}
+                        {u.rejectionRemarks && u.status === 'rejected' && (
+                          <div className="text-[11px] text-red-600 mt-0.5 max-w-[200px] truncate">
+                            Reason: {u.rejectionRemarks}
+                          </div>
+                        )}
+                        {u.reviewedBy && (
+                          <div className="text-[11px] text-slate-400">
+                            By {u.reviewedBy}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-xs tabular-nums text-slate-500">
                         {u.lastLogin ? new Date(u.lastLogin).toLocaleString('en-IN') : 'Never'}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
-                          {u.username !== currentUser.username && u.status === 'pending' && (
+                          {canReviewThisAccount && u.status === 'pending' && (
                             <>
                               <button
                                 type="button"
                                 disabled={Boolean(reviewingUser)}
-                                onClick={() => void handleReviewDecision(u.username, 'approve')}
+                                onClick={() => void handleApproveDecision(u.username)}
                                 className="px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md inline-flex items-center gap-1"
                               >
                                 <Check className="w-3.5 h-3.5" />
@@ -1288,7 +1407,10 @@ export function UserManagementPage({
                               <button
                                 type="button"
                                 disabled={Boolean(reviewingUser)}
-                                onClick={() => void handleReviewDecision(u.username, 'reject')}
+                                onClick={() => {
+                                  setRejectTarget(u);
+                                  setRejectRemarks('');
+                                }}
                                 className="px-2.5 py-1 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md inline-flex items-center gap-1"
                               >
                                 <X className="w-3.5 h-3.5" />
@@ -1296,98 +1418,127 @@ export function UserManagementPage({
                               </button>
                             </>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => openEdit(idx)}
-                            title="Edit"
-                            className="p-1.5 text-blue-700 hover:bg-blue-50 rounded"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setResetIdx(idx);
-                              setResetPwd('');
-                            }}
-                            title="Reset Password"
-                            className="p-1.5 text-amber-700 hover:bg-amber-50 rounded"
-                          >
-                            <KeyRound className="w-4 h-4" />
-                          </button>
-                          {isLocked && (
+                          {canReviewThisAccount &&
+                            writerOnlyMode &&
+                            u.status === 'rejected' &&
+                            onApproveUser && (
+                              <button
+                                type="button"
+                                disabled={Boolean(reviewingUser)}
+                                onClick={() => void handleApproveDecision(u.username)}
+                                title="Approve Writer"
+                                className="px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-md inline-flex items-center gap-1"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Approve</span>
+                              </button>
+                            )}
+                          {u.approvalHistory && u.approvalHistory.length > 0 && (
                             <button
                               type="button"
-                              onClick={() => {
-                                const next = users.map((usr, i) =>
-                                  i === idx ? { ...usr, failedAttempts: 0, lockedUntil: null } : usr
-                                );
-                                onUpdateUsers(
-                                  next,
-                                  'USER_UNLOCK',
-                                  `Unlocked user ${u.username}`,
-                                  `${u.username} unlocked.`
-                                );
-                              }}
-                              title="Unlock user"
-                              className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded"
+                              onClick={() => setHistoryUser(u)}
+                              title="Approval history"
+                              className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
                             >
-                              <Unlock className="w-4 h-4" />
+                              <History className="w-4 h-4" />
                             </button>
                           )}
-                          {u.username !== currentUser.username ? (
+                          {!writerOnlyMode && (
                             <>
-                              {u.status !== 'pending' && (
+                              <button
+                                type="button"
+                                onClick={() => openEdit(idx)}
+                                title="Edit"
+                                className="p-1.5 text-blue-700 hover:bg-blue-50 rounded"
+                              >
+                                <Edit2 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResetIdx(idx);
+                                  setResetPwd('');
+                                }}
+                                title="Reset Password"
+                                className="p-1.5 text-amber-700 hover:bg-amber-50 rounded"
+                              >
+                                <KeyRound className="w-4 h-4" />
+                              </button>
+                              {isLocked && (
                                 <button
                                   type="button"
-                                  disabled={Boolean(reviewingUser)}
                                   onClick={() => {
-                                    if (u.status !== 'active' && onApproveUser) {
-                                      void handleReviewDecision(u.username, 'approve');
-                                      return;
-                                    }
-                                    const nextStatus: UserStatus =
-                                      u.status === 'active' ? 'inactive' : 'active';
                                     const next = users.map((usr, i) =>
-                                      i === idx ? { ...usr, status: nextStatus } : usr
+                                      i === idx ? { ...usr, failedAttempts: 0, lockedUntil: null } : usr
                                     );
                                     onUpdateUsers(
                                       next,
-                                      'USER_STATUS',
-                                      `Changed ${u.username} to ${nextStatus}`,
-                                      `User ${nextStatus}.`
+                                      'USER_UNLOCK',
+                                      `Unlocked user ${u.username}`,
+                                      `${u.username} unlocked.`
                                     );
                                   }}
-                                  title={u.status === 'active' ? 'Deactivate' : 'Approve / Activate'}
-                                  className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
+                                  title="Unlock user"
+                                  className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded"
                                 >
-                                  {u.status === 'active' ? (
-                                    <Ban className="w-4 h-4" />
-                                  ) : (
-                                    <Check className="w-4 h-4 text-emerald-700" />
-                                  )}
+                                  <Unlock className="w-4 h-4" />
                                 </button>
                               )}
-                              {u.username !== 'admin' && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onUpdateUsers(
-                                      users.filter((_, i) => i !== idx),
-                                      'USER_DELETE',
-                                      `Deleted user ${u.username}`,
-                                      `User ${u.username} deleted.`
-                                    );
-                                  }}
-                                  title="Delete"
-                                  className="p-1.5 text-red-600 hover:bg-red-50 rounded"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
+                              {u.username !== currentUser.username ? (
+                                <>
+                                  {u.status !== 'pending' && (
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(reviewingUser)}
+                                      onClick={() => {
+                                        if (u.status !== 'active' && onApproveUser) {
+                                          void handleApproveDecision(u.username);
+                                          return;
+                                        }
+                                        const nextStatus: UserStatus =
+                                          u.status === 'active' ? 'inactive' : 'active';
+                                        const next = users.map((usr, i) =>
+                                          i === idx ? { ...usr, status: nextStatus } : usr
+                                        );
+                                        onUpdateUsers(
+                                          next,
+                                          'USER_STATUS',
+                                          `Changed ${u.username} to ${nextStatus}`,
+                                          `User ${nextStatus}.`
+                                        );
+                                      }}
+                                      title={u.status === 'active' ? 'Deactivate' : 'Approve / Activate'}
+                                      className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
+                                    >
+                                      {u.status === 'active' ? (
+                                        <Ban className="w-4 h-4" />
+                                      ) : (
+                                        <Check className="w-4 h-4 text-emerald-700" />
+                                      )}
+                                    </button>
+                                  )}
+                                  {u.username !== 'admin' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onUpdateUsers(
+                                          users.filter((_, i) => i !== idx),
+                                          'USER_DELETE',
+                                          `Deleted user ${u.username}`,
+                                          `User ${u.username} deleted.`
+                                        );
+                                      }}
+                                      title="Delete"
+                                      className="p-1.5 text-red-600 hover:bg-red-50 rounded"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="text-xs text-slate-400 pl-1">(You)</span>
                               )}
                             </>
-                          ) : (
-                            <span className="text-xs text-slate-400 pl-1">(You)</span>
                           )}
                         </div>
                       </td>
@@ -1400,10 +1551,10 @@ export function UserManagementPage({
         </div>
       </div>
 
-      {/* Add/Edit User Modal */}
-      {userModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-6">
+      {/* Add/Edit User Modal (Admin only) */}
+      {!writerOnlyMode && userModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-6 my-8">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-display text-lg font-bold text-slate-900">
                 {editIdx === -1 ? 'Add New User' : 'Edit User'}
@@ -1424,7 +1575,7 @@ export function UserManagementPage({
                 <input
                   type="text"
                   value={username}
-                  disabled={editIdx !== -1 && username === 'admin'}
+                  disabled={editIdx !== -1}
                   onChange={(e) => setUsername(e.target.value)}
                   required
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg disabled:bg-slate-50"
@@ -1487,6 +1638,7 @@ export function UserManagementPage({
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                   >
                     <option value="user">User (Auditor)</option>
+                    <option value="writer">Writer (Company Writer)</option>
                     <option value="admin">Administrator</option>
                   </select>
                 </div>
@@ -1506,6 +1658,56 @@ export function UserManagementPage({
                   </select>
                 </div>
               </div>
+
+              {role === 'writer' && (
+                <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3 space-y-2.5">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700 mb-1 block">
+                      Coy <span className="text-red-600">*</span>
+                    </label>
+                    <select
+                      value={coy}
+                      onChange={(e) => setCoy(e.target.value as CoyName | '')}
+                      required
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="">-- Select Coy --</option>
+                      {WRITER_COY_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-xs font-medium text-slate-700 mb-1 block">
+                        CISF Number
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={9}
+                        value={cisfNo}
+                        onChange={(e) => setCisfNo(e.target.value.replace(/\D/g, '').slice(0, 9))}
+                        placeholder="9 digits"
+                        className="w-full px-3 py-1.5 text-sm font-mono border border-slate-300 rounded-lg bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-medium text-slate-700 mb-1 block">Rank</label>
+                      <input
+                        type="text"
+                        value={rank}
+                        onChange={(e) => setRank(e.target.value)}
+                        placeholder="e.g., HC/GD"
+                        className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-lg bg-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
                 <input
                   type="checkbox"
@@ -1526,8 +1728,136 @@ export function UserManagementPage({
         </div>
       )}
 
+      {/* Reject Confirmation + Optional Remarks Modal */}
+      {rejectTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setRejectTarget(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-6"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-display text-lg font-bold text-slate-900">
+                Reject {rejectTarget.role === 'writer' ? 'Writer' : 'User'} Registration
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmReject} className="space-y-3">
+              <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-900">
+                Rejecting <strong>{rejectTarget.fullName}</strong> (
+                <span className="font-mono">{rejectTarget.username}</span>
+                {rejectTarget.coy ? ` · ${rejectTarget.coy}` : ''}) will deny portal access.
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-700 mb-1 block">
+                  Rejection Remarks (Optional)
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={300}
+                  value={rejectRemarks}
+                  onChange={(e) => setRejectRemarks(e.target.value)}
+                  placeholder="Optional reason for rejection (e.g., Coy mismatch or duplicate nomination)"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setRejectTarget(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={Boolean(reviewingUser)}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg"
+                >
+                  {reviewingUser ? 'Rejecting...' : 'Confirm Reject'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Approval History Modal */}
+      {historyUser && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setHistoryUser(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-5"
+          >
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900">
+                  Approval History — {historyUser.fullName}
+                </h3>
+                <p className="text-xs text-slate-500 font-mono">
+                  {historyUser.username}
+                  {historyUser.coy ? ` · ${historyUser.coy}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryUser(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {(historyUser.approvalHistory || [])
+                .slice()
+                .reverse()
+                .map((item, idx) => (
+                  <div
+                    key={`${item.at}-${idx}`}
+                    className="p-3 rounded-lg border border-slate-200 bg-slate-50 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span
+                        className={`font-bold uppercase ${
+                          item.decision === 'approved' ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        {item.decision}
+                      </span>
+                      <span className="text-[11px] text-slate-500 tabular-nums">
+                        {new Date(item.at).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    <div className="text-slate-700">
+                      Reviewed by <span className="font-mono font-semibold">{item.by}</span>
+                    </div>
+                    {item.remarks && (
+                      <div className="text-red-700">Remarks: {item.remarks}</div>
+                    )}
+                  </div>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Reset User Password Modal */}
-      {resetIdx !== null && (
+      {!writerOnlyMode && resetIdx !== null && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-6">
             <div className="flex items-center justify-between mb-4">

@@ -128,6 +128,39 @@ export function computeClaimStatus(
 export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClaimItem {
   const safeItem = item && typeof item === 'object' ? item : ({} as MedicalClaimItem);
   const amountClaimed = roundClaimCurrency(Math.max(0, Number(safeItem.amountClaimed) || 0));
+
+  if (safeItem.sourceType === 'writer') {
+    const isReturned =
+      safeItem.claimStatus === 'Returned' || safeItem.writerStatus === 'Returned';
+    const claimStatus: MedicalClaimStatus =
+      safeItem.claimStatus === 'Forwarded' ||
+      safeItem.claimStatus === 'Accepted by Unit' ||
+      safeItem.claimStatus === 'Pending Verification' ||
+      safeItem.claimStatus === 'Returned'
+        ? safeItem.claimStatus
+        : safeItem.writerStatus === 'Accepted'
+          ? 'Accepted by Unit'
+          : safeItem.writerStatus === 'Under Review'
+            ? 'Pending Verification'
+            : safeItem.writerStatus === 'Returned'
+              ? 'Returned'
+              : 'Forwarded';
+
+    return {
+      ...safeItem,
+      sourceType: 'writer',
+      subBillNo: '',
+      amountClaimed,
+      amountPassed: 0,
+      amountPending: isReturned ? 0 : amountClaimed,
+      claimStatus,
+      pendingStatus: claimStatus,
+      pendingOrNotPassedAmount: isReturned ? 0 : amountClaimed,
+      amountClassification: isReturned ? 'Returned' : amountClaimed > 0 ? 'Pending' : 'None',
+      includeInPendingSection: !isReturned && amountClaimed > 0,
+    };
+  }
+
   const amountPassed = roundClaimCurrency(Math.max(0, Number(safeItem.amountPassed) || 0));
   const amountPending = roundClaimCurrency(Math.max(0, amountClaimed - amountPassed));
   const evalResult = evaluatePortalClaimStatusAndAmounts(
@@ -139,6 +172,7 @@ export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClai
 
   return {
     ...safeItem,
+    sourceType: 'master',
     amountClaimed,
     amountPassed,
     amountPending,
@@ -151,6 +185,7 @@ export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClai
 }
 
 export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalClaimSummary {
+  let masterClaimsCount = 0;
   let totalClaimed = 0;
   let totalPassed = 0;
   let totalPending = 0;
@@ -160,7 +195,25 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
   let pendingOnlyAmount = 0;
   let notPassedOnlyAmount = 0;
 
+  let writerClaimsCount = 0;
+  let writerPendingCount = 0;
+  let writerPendingAmount = 0;
+  let writerReturnedCount = 0;
+
   for (const c of claims) {
+    if (c.sourceType === 'writer') {
+      writerClaimsCount += 1;
+      const isWriterReturned = c.claimStatus === 'Returned' || c.writerStatus === 'Returned';
+      if (isWriterReturned) {
+        writerReturnedCount += 1;
+      } else {
+        writerPendingCount += 1;
+        writerPendingAmount = roundClaimCurrency(writerPendingAmount + c.amountClaimed);
+      }
+      continue;
+    }
+
+    masterClaimsCount += 1;
     const isReturned =
       c.claimStatus === 'Returned' ||
       (c.amountPassed <= 0 && isReturnedClaimRemark(c.remarks));
@@ -184,7 +237,8 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
   }
 
   return {
-    totalClaims: claims.length,
+    totalClaims: masterClaimsCount + writerClaimsCount,
+    masterClaimsCount,
     totalClaimed,
     totalPassed,
     totalPending,
@@ -193,5 +247,9 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
     notPassedOnlyCount,
     pendingOnlyAmount,
     notPassedOnlyAmount,
+    writerClaimsCount,
+    writerPendingCount,
+    writerPendingAmount,
+    writerReturnedCount,
   };
 }

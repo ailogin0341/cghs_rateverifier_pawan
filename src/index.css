@@ -124,6 +124,37 @@
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes cisf-writer-marquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.cisf-writer-marquee-track {
+  display: flex;
+  align-items: center;
+  width: max-content;
+  will-change: transform;
+  animation: cisf-writer-marquee 30s linear infinite;
+}
+
+.cisf-writer-marquee-track-md {
+  animation-duration: 46s;
+}
+
+.cisf-writer-marquee-track-lg {
+  animation-duration: 66s;
+}
+
+.cisf-writer-marquee-viewport:hover .cisf-writer-marquee-track,
+.cisf-writer-marquee-viewport:focus-within .cisf-writer-marquee-track,
+.cisf-writer-marquee-track.is-paused {
+  animation-play-state: paused;
+}
+
 @media (forced-colors: active) {
   button,
   [type="button"],

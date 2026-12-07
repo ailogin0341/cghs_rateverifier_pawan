@@ -418,6 +418,7 @@ export function createApp(options: CreateAppOptions = {}) {
       p === '/server.ts' ||
       p === '/supabaseserver.ts' ||
       p === '/claimportalserver.ts' ||
+      p === '/nominalrollserver.ts' ||
       p === '/mobilescanserver.ts' ||
       p === '/systemscanserver.ts' ||
       p === '/supabase_schema.sql' ||

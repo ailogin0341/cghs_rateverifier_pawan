@@ -1,12 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  BarChart3,
+  Calculator,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCheck,
   ClipboardList,
   Clock,
   Cog,
   FileCheck2,
   FileSpreadsheet,
+  FileText,
   FolderOpen,
   History,
+  Inbox,
   KeyRound,
   LayoutDashboard,
   LogIn,
@@ -14,12 +22,18 @@ import {
   Menu,
   Plus,
   Search,
+  Settings,
   Shield,
+  SquarePen,
   Stethoscope,
   User as UserIcon,
   Users,
   X,
 } from 'lucide-react';
+import {
+  AccountSettingsPage,
+  SelfDeleteAccountPayload,
+} from './components/AccountSettingsPage';
 import { AdminClaimUploadPage } from './components/AdminClaimUploadPage';
 import {
   AdminSettingsPage,
@@ -33,30 +47,58 @@ import {
   ForgotPasswordModal,
   InitialAdminSetupModal,
   RecoveryPasswordModal,
+  RegistrationChoiceModal,
   RegisterUserModal,
+  RegisterWriterModal,
+  RegisterWriterPayload,
   SessionWarningModal,
 } from './components/AuthModals';
 import { BillHistoryPage } from './components/BillHistoryPage';
 import { ClaimStatusPortalPage } from './components/ClaimStatusPortalPage';
+import { CoyMedicalClaimStatusPage } from './components/CoyMedicalClaimStatusPage';
+import { CoyNominalRollUploadPage } from './components/CoyNominalRollUploadPage';
 import { DashboardPage } from './components/DashboardPage';
+import { ConsolidatedStatusFilter } from './components/ConsolidatedForwardedClaimsTable';
+import {
+  dedupeForwardedClaims,
+  ForwardedApplicationsPage,
+} from './components/ForwardedApplicationsPage';
 import { LoginScreen } from './components/LoginScreen';
 import { MasterImportPage } from './components/MasterImportPage';
 import { MobileScannerPage } from './components/MobileScannerPage';
 import { AuditDraft, NewAuditPage } from './components/NewAuditPage';
+import { NominalRollUploadPage } from './components/NominalRollUploadPage';
 import { RateMasterPage } from './components/RateMasterPage';
 import { ToastContainer } from './components/ToastContainer';
+import { UserDashboardPage } from './components/UserDashboardPage';
+import {
+  INITIAL_WARD_CALCULATOR_DRAFT,
+  WardCalculatorDraft,
+  WardEntitlementCalculatorPage,
+} from './components/WardEntitlementCalculatorPage';
+import {
+  readLocalWriterClaims,
+  useWriterWorkspace,
+  WriterApplicationEntryView,
+  WriterForwardedApplicationsView,
+  WriterSavedDraftsView,
+  WriterSharedModals,
+} from './components/WriterDashboardPage';
 import { getBrowserSupabaseClient } from './lib/supabaseClient';
 import {
   AppPage,
+  ApprovalHistoryRecord,
   AuditLogEntry,
   BillRecord,
   CghsRate,
+  CoyName,
   ImportHistoryEntry,
   LoginHistoryEntry,
   SystemConfig,
   ToastMessage,
   ToastType,
   User,
+  WriterClaimSubmission,
 } from './types/cghs';
 import { extractSafeApiError, safeParseJsonResponse } from './utils/safeJson';
 import { getDeviceId, hashPassword, verifyPassword } from './utils/crypto';
@@ -70,6 +112,24 @@ import {
   savePersistedState,
   saveRememberedSession,
 } from './utils/storage';
+
+function notifyWriterContactsUpdated() {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new Event('cisf:writers-updated'));
+  } catch {
+    // ignore event dispatch errors
+  }
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel('cisf-writer-contacts');
+      ch.postMessage({ updatedAt: Date.now() });
+      ch.close();
+    } catch {
+      // ignore channel errors
+    }
+  }
+}
 
 const INITIAL_DRAFT: AuditDraft = {
   empName: '',
@@ -86,10 +146,33 @@ const INITIAL_DRAFT: AuditDraft = {
   files: [],
 };
 
-const PAGE_META: Record<AppPage, { title: string; subtitle: string }> = {
+const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGroup?: string }> = {
   dashboard: { title: 'Dashboard', subtitle: 'Overview of audit activities' },
+  writerDashboard: {
+    title: 'Medical Application Entry',
+    subtitle: 'Create, save drafts, and forward medical claim applications to Unit Administration',
+    breadcrumbGroup: 'APPLICATIONS',
+  },
+  writerDrafts: {
+    title: 'Saved Drafts',
+    subtitle: 'Draft medical claim applications awaiting verification and submission',
+    breadcrumbGroup: 'APPLICATIONS',
+  },
+  writerForwarded: {
+    title: 'Forwarded Applications',
+    subtitle: 'Consolidated list and live status tracking of your forwarded applications',
+    breadcrumbGroup: 'APPLICATIONS',
+  },
+  forwardedApplications: {
+    title: 'Forwarded Applications',
+    subtitle: 'Review and track medical claim applications forwarded by Company Writers',
+  },
   newAudit: { title: 'New Bill Audit', subtitle: 'Upload and audit medical bills' },
   billHistory: { title: 'My Bill History', subtitle: 'Your past audit records' },
+  wardCalculator: {
+    title: 'Ward Entitlement Calculator',
+    subtitle: 'Determine CGHS inpatient ward eligibility from Basic Pay slabs',
+  },
   allBills: { title: 'All Audit Records', subtitle: 'View all audited bills across users' },
   rateMaster: { title: 'CGHS Rate Master', subtitle: 'Search and browse CGHS rates' },
   masterImport: { title: 'Import Master Data', subtitle: 'Upload CGHS master Excel' },
@@ -97,20 +180,75 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string }> = {
     title: 'Claim Register Upload',
     subtitle: 'Upload, preview & manage Excel medical claim registers',
   },
+  nominalRollUpload: {
+    title: 'Nominal Roll Upload',
+    subtitle: 'Upload personnel CISF No., Rank & Name via Excel (files discarded after processing)',
+  },
+  coyNominalRollUpload: {
+    title: 'Coy-wise Nominal Roll Upload',
+    subtitle: 'Map personnel Coy postings, reconcile unmatched CISF Nos. & register New Arrivals (HQrs Writer)',
+    breadcrumbGroup: 'ADMINISTRATIVE TOOLS',
+  },
+  coyMedicalClaimStatus: {
+    title: 'Coy Medical Claim Status',
+    subtitle: 'Monitor your Company personnel CGHS medical claim statuses and pass breakdowns',
+    breadcrumbGroup: 'MONITORING',
+  },
+  myProfile: {
+    title: 'My Profile',
+    subtitle: 'View your account details, assigned role, and contact information',
+    breadcrumbGroup: 'ACCOUNT',
+  },
+  accountSettings: {
+    title: 'Account Settings',
+    subtitle: 'Manage credentials, security, and permanent account access',
+    breadcrumbGroup: 'ACCOUNT',
+  },
   adminSettings: { title: 'Admin Settings', subtitle: 'Configure APIs, slabs, and security' },
   userMgmt: { title: 'User Management', subtitle: 'Manage system users and roles' },
   auditLog: { title: 'Audit Log', subtitle: 'System activity trail' },
   loginHistory: { title: 'Login History', subtitle: 'All authentication attempts' },
 };
 
+function getUserBreadcrumbGroup(page: AppPage): string | undefined {
+  switch (page) {
+    case 'dashboard':
+      return 'WORKSPACE';
+    case 'newAudit':
+    case 'billHistory':
+    case 'wardCalculator':
+      return 'MEDICAL BILL AUDIT';
+    case 'forwardedApplications':
+    case 'claimUpload':
+      return 'CLAIM MANAGEMENT';
+    case 'nominalRollUpload':
+    case 'userMgmt':
+      return 'PERSONNEL & WRITERS';
+    case 'rateMaster':
+      return 'REFERENCE';
+    case 'myProfile':
+    case 'accountSettings':
+      return 'ACCOUNT';
+    default:
+      return undefined;
+  }
+}
+
 const ADMIN_ONLY_PAGES: AppPage[] = [
   'masterImport',
   'allBills',
   'adminSettings',
-  'userMgmt',
   'auditLog',
   'loginHistory',
 ];
+
+function isHqrsCoyClient(coy?: string | null): boolean {
+  const compact = String(coy || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
+  return compact === 'hqrscoy' || compact === 'hqrs' || compact === 'hqcoy';
+}
 
 function isClaimStatusRouteActive(): boolean {
   if (typeof window === 'undefined') return false;
@@ -137,12 +275,26 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [forgotOpen, setForgotOpen] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [regChoiceOpen, setRegChoiceOpen] = useState(false);
   const [registerOpen, setRegisterOpen] = useState(false);
+  const [writerRegisterOpen, setWriterRegisterOpen] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [sessionWarningOpen, setSessionWarningOpen] = useState(false);
   const [sessionRemainingStr, setSessionRemainingStr] = useState('30:00');
   const [warningCountdown, setWarningCountdown] = useState(60);
+  const [forwardedClaims, setForwardedClaims] = useState<WriterClaimSubmission[]>([]);
+  const [forwardedClaimsLoading, setForwardedClaimsLoading] = useState(false);
+  const [wardCalcDraft, setWardCalcDraft] = useState<WardCalculatorDraft>(
+    INITIAL_WARD_CALCULATOR_DRAFT
+  );
+  const [forwardedStatusDeepLink, setForwardedStatusDeepLink] = useState<{
+    filter: ConsolidatedStatusFilter;
+    key: number;
+  }>({ filter: 'All', key: 0 });
+  const [pendingDiscardBillLoadId, setPendingDiscardBillLoadId] = useState<string | null>(null);
 
   const lastActivityRef = useRef<number>(Date.now());
   const warningShownRef = useRef<boolean>(false);
@@ -214,6 +366,81 @@ export default function App() {
     return fetch(url, { ...init, headers });
   }, []);
 
+  const loadForwardedClaims = useCallback(
+    async (silent = false) => {
+      if (!currentUser || (currentUser.role !== 'admin' && currentUser.role !== 'user')) {
+        setForwardedClaims([]);
+        return;
+      }
+      if (!silent) setForwardedClaimsLoading(true);
+      try {
+        if (!supabaseEnabled) {
+          setForwardedClaims(dedupeForwardedClaims(readLocalWriterClaims()));
+          return;
+        }
+        const resp = await sbFetch('/api/writer/claims');
+        const { data, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          claims?: WriterClaimSubmission[];
+        }>(resp);
+        if (resp.ok && isJson && Array.isArray(data?.claims)) {
+          setForwardedClaims(dedupeForwardedClaims(data.claims));
+        }
+      } catch {
+        // ignore transient refresh errors
+      } finally {
+        if (!silent) setForwardedClaimsLoading(false);
+      }
+    },
+    [currentUser, supabaseEnabled, sbFetch]
+  );
+
+  useEffect(() => {
+    const unitStaff = currentUser?.role === 'admin' || currentUser?.role === 'user';
+    if (!unitStaff) {
+      setForwardedClaims([]);
+      return;
+    }
+    void loadForwardedClaims(false);
+
+    const handleSync = () => {
+      void loadForwardedClaims(true);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadForwardedClaims(true);
+      }
+    };
+
+    window.addEventListener('cisf:writer-claims-updated', handleSync);
+    window.addEventListener('focus', handleSync);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let ch: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        ch = new BroadcastChannel('cisf-writer-claims');
+        ch.onmessage = handleSync;
+      } catch {
+        ch = null;
+      }
+    }
+
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadForwardedClaims(true);
+      }
+    }, 15000);
+
+    return () => {
+      window.removeEventListener('cisf:writer-claims-updated', handleSync);
+      window.removeEventListener('focus', handleSync);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(pollId);
+      if (ch) ch.close();
+    };
+  }, [currentUser, loadForwardedClaims]);
+
   const appendAudit = useCallback(
     (action: string, details: string, actorUsername?: string) => {
       const entry: AuditLogEntry = {
@@ -256,6 +483,39 @@ export default function App() {
     [supabaseEnabled]
   );
 
+  const writerWorkspace = useWriterWorkspace({
+    enabled: currentUser?.role === 'writer',
+    currentUser,
+    supabaseEnabled,
+    sbFetch,
+    onLogAudit: appendAudit,
+    onToast: addToast,
+  });
+
+  const hasUnsavedAuditDraft = React.useMemo(() => {
+    if (!currentUser || currentUser.role !== 'user') return false;
+    const textOnlyDraft: AuditDraft = { ...draft, files: [] };
+    const serialized = JSON.stringify(textOnlyDraft);
+    const baseline = JSON.stringify(INITIAL_DRAFT);
+    const hasLocalContent = serialized !== baseline || draft.files.length > 0;
+    if (!hasLocalContent) return false;
+    if (!supabaseEnabled) return true;
+    return serialized !== lastSyncedDraftJsonRef.current || draft.files.length > 0;
+  }, [currentUser, draft, supabaseEnabled]);
+
+  useEffect(() => {
+    const shouldWarnUnload =
+      (currentUser?.role === 'writer' && writerWorkspace.hasUnsavedChanges) ||
+      (currentUser?.role === 'user' && hasUnsavedAuditDraft);
+    if (!shouldWarnUnload) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [currentUser?.role, writerWorkspace.hasUnsavedChanges, hasUnsavedAuditDraft]);
+
   const hydrateRatesInBackground = useCallback(async (accessToken: string) => {
     try {
       const resp = await fetch('/api/supabase/rates', {
@@ -297,8 +557,14 @@ export default function App() {
           fullName: string;
           email: string;
           mobile?: string;
-          role: 'admin' | 'user';
+          role: 'admin' | 'user' | 'writer';
           status: 'active' | 'inactive' | 'pending' | 'rejected';
+          cisfNo?: string;
+          rank?: string;
+          coy?: CoyName;
+          contactConsent?: boolean;
+          rejectionRemarks?: string | null;
+          approvalHistory?: ApprovalHistoryRecord[];
           mustChangePassword?: boolean;
           registeredVia: 'self' | 'admin';
           reviewedAt?: string | null;
@@ -317,8 +583,14 @@ export default function App() {
           fullName: string;
           email: string;
           mobile?: string;
-          role: 'admin' | 'user';
+          role: 'admin' | 'user' | 'writer';
           status: 'active' | 'inactive' | 'pending' | 'rejected';
+          cisfNo?: string;
+          rank?: string;
+          coy?: CoyName;
+          contactConsent?: boolean;
+          rejectionRemarks?: string | null;
+          approvalHistory?: ApprovalHistoryRecord[];
           mustChangePassword?: boolean;
           registeredVia: 'self' | 'admin';
           reviewedAt?: string | null;
@@ -358,13 +630,15 @@ export default function App() {
         loginHistory: Array.isArray(boot.loginHistory) ? boot.loginHistory : [],
       }));
 
-      const nextDraft: AuditDraft = boot.savedDraft
-        ? { ...INITIAL_DRAFT, ...boot.savedDraft, files: [] }
-        : INITIAL_DRAFT;
-      lastSyncedDraftJsonRef.current = JSON.stringify(nextDraft);
-      setDraft(nextDraft);
-      if (boot.savedDraft) {
-        setDraftSessionId((n) => n + 1);
+      if (boot.profile.role !== 'writer') {
+        const nextDraft: AuditDraft = boot.savedDraft
+          ? { ...INITIAL_DRAFT, ...boot.savedDraft, files: [] }
+          : INITIAL_DRAFT;
+        lastSyncedDraftJsonRef.current = JSON.stringify(nextDraft);
+        setDraft(nextDraft);
+        if (boot.savedDraft) {
+          setDraftSessionId((n) => n + 1);
+        }
       }
       draftHydratedRef.current = true;
       setDraftSaveStatus('idle');
@@ -378,11 +652,19 @@ export default function App() {
         mobile: boot.profile.mobile,
         role: boot.profile.role,
         status: boot.profile.status,
+        cisfNo: boot.profile.cisfNo,
+        rank: boot.profile.rank,
+        coy: boot.profile.coy,
+        contactConsent: boot.profile.contactConsent,
+        rejectionRemarks: boot.profile.rejectionRemarks ?? null,
+        approvalHistory: boot.profile.approvalHistory,
         mustChangePassword: Boolean(boot.profile.mustChangePassword),
         failedAttempts: 0,
         lockedUntil: null,
         lastLogin: boot.profile.lastLogin,
         registeredVia: boot.profile.registeredVia,
+        reviewedAt: boot.profile.reviewedAt ?? null,
+        reviewedBy: boot.profile.reviewedBy ?? null,
         createdAt: boot.profile.createdAt,
       };
     },
@@ -483,8 +765,13 @@ export default function App() {
                     lastActivityRef.current = Date.now();
                     warningShownRef.current = false;
                     setCurrentUser(restoredUser);
+                    setActivePage(
+                      restoredUser.role === 'writer' ? 'writerDashboard' : 'dashboard'
+                    );
                     setAuthChecking(false);
-                    void ratesPromise;
+                    if (restoredUser.role !== 'writer') {
+                      void ratesPromise;
+                    }
                     return;
                   }
                   // Stale/invalid session token: sign out cleanly
@@ -539,6 +826,7 @@ export default function App() {
             return { ...prev, users: nextUsers };
           });
           setCurrentUser(updatedUser);
+          setActivePage(updatedUser.role === 'writer' ? 'writerDashboard' : 'dashboard');
           lastActivityRef.current = Date.now();
           appendAudit('AUTO_LOGIN', `Auto-login for ${found.username}`, found.username);
         } else {
@@ -582,6 +870,7 @@ export default function App() {
       setDraftSaveStatus('idle');
       clearRememberedSession();
       setCurrentUser(null);
+      setForwardedClaims([]);
       if (supabaseEnabled) {
         setPersisted((prev) => ({
           ...prev,
@@ -596,8 +885,12 @@ export default function App() {
       lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
       setDraft(INITIAL_DRAFT);
       setDraftSessionId((n) => n + 1);
+      setWardCalcDraft(INITIAL_WARD_CALCULATOR_DRAFT);
+      setForwardedStatusDeepLink({ filter: 'All', key: 0 });
+      setPendingDiscardBillLoadId(null);
       setPendingRememberMe(false);
       setSessionWarningOpen(false);
+      setLogoutConfirmOpen(false);
       setChangePwdOpen(false);
       setForgotOpen(false);
       warningShownRef.current = false;
@@ -609,6 +902,17 @@ export default function App() {
     },
     [currentUser, supabaseEnabled, appendAudit, appendLoginHistory, addToast]
   );
+
+  const requestLogout = useCallback(() => {
+    if (
+      (currentUser?.role === 'writer' && writerWorkspace.hasUnsavedChanges) ||
+      (currentUser?.role === 'user' && hasUnsavedAuditDraft)
+    ) {
+      setLogoutConfirmOpen(true);
+      return;
+    }
+    performLogout(false);
+  }, [currentUser?.role, writerWorkspace.hasUnsavedChanges, hasUnsavedAuditDraft, performLogout]);
 
   const persistDraftWithRetry = useCallback(
     async (draftPayload: AuditDraft): Promise<boolean> => {
@@ -726,7 +1030,8 @@ export default function App() {
   const handleLogin = async (
     username: string,
     password: string,
-    rememberMe: boolean
+    rememberMe: boolean,
+    loginMode?: 'admin' | 'user' | 'writer'
   ): Promise<{ ok: boolean; error?: string; lockedMessage?: string }> => {
     if (supabaseEnabled) {
       try {
@@ -737,6 +1042,7 @@ export default function App() {
             identifier: username.trim(),
             password,
             device: getDeviceId(),
+            loginMode,
           }),
         });
         const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
@@ -749,8 +1055,14 @@ export default function App() {
             fullName: string;
             email: string;
             mobile?: string;
-            role: 'admin' | 'user';
+            role: 'admin' | 'user' | 'writer';
             status: 'active' | 'inactive' | 'pending' | 'rejected';
+            cisfNo?: string;
+            rank?: string;
+            coy?: CoyName;
+            contactConsent?: boolean;
+            rejectionRemarks?: string | null;
+            approvalHistory?: ApprovalHistoryRecord[];
             registeredVia: 'self' | 'admin';
             lastLogin: string | null;
             createdAt: string;
@@ -770,6 +1082,17 @@ export default function App() {
           };
         }
         if (data.user.status !== 'active') {
+          if (data.user.role === 'writer') {
+            return {
+              ok: false,
+              error:
+                data.user.status === 'pending'
+                  ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+                  : data.user.status === 'rejected'
+                    ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
+                    : 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
+            };
+          }
           return {
             ok: false,
             error:
@@ -795,6 +1118,12 @@ export default function App() {
           mobile: data.user.mobile,
           role: data.user.role,
           status: data.user.status,
+          cisfNo: data.user.cisfNo,
+          rank: data.user.rank,
+          coy: data.user.coy,
+          contactConsent: data.user.contactConsent,
+          rejectionRemarks: data.user.rejectionRemarks ?? null,
+          approvalHistory: data.user.approvalHistory,
           mustChangePassword: false,
           failedAttempts: 0,
           lockedUntil: null,
@@ -806,7 +1135,7 @@ export default function App() {
         lastActivityRef.current = Date.now();
         warningShownRef.current = false;
         setCurrentUser(loggedUser);
-        setActivePage('dashboard');
+        setActivePage(loggedUser.role === 'writer' ? 'writerDashboard' : 'dashboard');
         addToast(`Welcome back, ${loggedUser.fullName}!`, 'success');
 
         // Persist client session & hydrate workspace/rates concurrently without blocking redirect
@@ -825,7 +1154,9 @@ export default function App() {
             setCurrentUser((prev) => (prev ? { ...prev, ...hydratedUser } : hydratedUser));
           }
         });
-        void hydrateRatesInBackground(accessToken);
+        if (loggedUser.role !== 'writer') {
+          void hydrateRatesInBackground(accessToken);
+        }
 
         return { ok: true };
       } catch {
@@ -833,7 +1164,9 @@ export default function App() {
       }
     }
     const user = persisted.users.find(
-      (u) => u.username.toLowerCase() === username.toLowerCase()
+      (u) =>
+        u.username.toLowerCase() === username.toLowerCase() ||
+        (u.email && u.email.toLowerCase() === username.toLowerCase())
     );
 
     if (!user) {
@@ -841,14 +1174,38 @@ export default function App() {
       return { ok: false, error: 'Invalid username or password.' };
     }
 
+    if (loginMode === 'writer' && user.role !== 'writer') {
+      appendLoginHistory(username, false, 'Role mismatch on Writer Login');
+      return { ok: false, error: 'This sign-in option is restricted to approved Writer accounts.' };
+    }
+    if (loginMode === 'admin' && user.role !== 'admin') {
+      appendLoginHistory(username, false, 'Role mismatch on Admin Login');
+      return { ok: false, error: 'Administrator credentials are required for Admin Login.' };
+    }
+    if (loginMode === 'user' && user.role === 'writer') {
+      appendLoginHistory(username, false, 'Writer attempted User Login');
+      return { ok: false, error: 'Please use Writer Login to sign in with a Writer account.' };
+    }
+
     if (user.status !== 'active') {
       const reasonLabel =
         user.status === 'pending'
-          ? 'Pending Administrator approval'
+          ? 'Pending approval'
           : user.status === 'rejected'
             ? 'Registration rejected'
             : 'Account inactive';
       appendLoginHistory(username, false, reasonLabel);
+      if (user.role === 'writer') {
+        return {
+          ok: false,
+          error:
+            user.status === 'pending'
+              ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+              : user.status === 'rejected'
+                ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
+                : 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
+        };
+      }
       return {
         ok: false,
         error:
@@ -929,12 +1286,12 @@ export default function App() {
     });
 
     appendLoginHistory(user.username, true, 'Success');
-    appendAudit('LOGIN_SUCCESS', `User ${user.username} signed in`, user.username);
+    appendAudit('LOGIN_SUCCESS', `${user.role} ${user.username} signed in`, user.username);
 
     lastActivityRef.current = Date.now();
     warningShownRef.current = false;
     setCurrentUser(loggedInUser);
-    setActivePage('dashboard');
+    setActivePage(loggedInUser.role === 'writer' ? 'writerDashboard' : 'dashboard');
 
     if (loggedInUser.mustChangePassword) {
       setPendingRememberMe(rememberMe);
@@ -1078,6 +1435,142 @@ export default function App() {
       updatedUser.username
     );
     addToast('Password updated successfully.', 'success');
+    return { ok: true };
+  };
+
+  const handleSelfDeleteAccount = async (
+    payload: SelfDeleteAccountPayload
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!currentUser) return { ok: false, error: 'No active session.' };
+    if (currentUser.role !== 'user' && currentUser.role !== 'writer') {
+      appendAudit('ACCESS_DENIED', 'Administrator attempted restricted self-account deletion');
+      return {
+        ok: false,
+        error: 'Administrator accounts cannot be self-deleted through user account settings.',
+      };
+    }
+    if (!payload.acknowledged) {
+      return { ok: false, error: 'Please acknowledge the account deletion conditions first.' };
+    }
+    if (payload.confirmText.trim() !== 'DELETE') {
+      return { ok: false, error: 'Please type DELETE in capital letters to confirm.' };
+    }
+    if (!payload.currentPassword) {
+      return { ok: false, error: 'Current password verification is required.' };
+    }
+
+    const wasWriter = currentUser.role === 'writer';
+
+    if (supabaseEnabled) {
+      try {
+        const resp = await sbFetch('/api/supabase/auth/self-delete', {
+          method: 'POST',
+          body: JSON.stringify({
+            currentPassword: payload.currentPassword,
+            confirmText: payload.confirmText.trim(),
+            acknowledged: payload.acknowledged,
+          }),
+        });
+        const { data, rawText, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          deleted?: boolean;
+          error?: string;
+        }>(resp);
+        if (!resp.ok || !isJson || (!data?.ok && !data?.deleted)) {
+          return {
+            ok: false,
+            error: extractSafeApiError(resp, data, rawText, 'Unable to delete account.'),
+          };
+        }
+
+        if (sbClientRef.current) {
+          void sbClientRef.current.auth.signOut().catch(() => {});
+        }
+        sbAccessTokenRef.current = '';
+        sbRefreshTokenRef.current = '';
+        sbExpiresAtRef.current = 0;
+        draftHydratedRef.current = false;
+        setDraftSaveStatus('idle');
+        clearRememberedSession();
+        purgeLocalAuthArtifacts();
+        setCurrentUser(null);
+        setForwardedClaims([]);
+        setPersisted((prev) => ({
+          ...prev,
+          bills: [],
+          users: [],
+          auditLog: [],
+          loginHistory: [],
+          importHistory: [],
+          cghsMaster: [],
+        }));
+        lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
+        setDraft(INITIAL_DRAFT);
+        setDraftSessionId((n) => n + 1);
+        setSessionWarningOpen(false);
+        setLogoutConfirmOpen(false);
+        setChangePwdOpen(false);
+        setForgotOpen(false);
+        warningShownRef.current = false;
+        setActivePage('dashboard');
+        if (wasWriter) {
+          notifyWriterContactsUpdated();
+        }
+        addToast(
+          'Your account has been deleted and login access has been permanently revoked.',
+          'success'
+        );
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error while processing account deletion.' };
+      }
+    }
+
+    // Offline local mode parity (preserves all official bills, writer_claims, and audit history)
+    const validPassword = await verifyPassword(payload.currentPassword, currentUser.passwordHash);
+    if (!validPassword) {
+      return { ok: false, error: 'Current password verification failed.' };
+    }
+
+    const deletedUsername = currentUser.username;
+    const deletedRole = currentUser.role;
+    const deletedCoy = currentUser.coy ? String(currentUser.coy) : '';
+
+    setPersisted((prev) => {
+      const nextUsers = prev.users.filter(
+        (u) => u.username.toLowerCase() !== deletedUsername.toLowerCase()
+      );
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+
+    appendAudit(
+      'SELF_ACCOUNT_DELETE',
+      `Account ${deletedUsername} (${deletedRole}${deletedCoy ? ` · ${deletedCoy}` : ''}) permanently self-deleted`,
+      deletedUsername
+    );
+    clearRememberedSession();
+    setCurrentUser(null);
+    setForwardedClaims([]);
+    lastSyncedDraftJsonRef.current = JSON.stringify(INITIAL_DRAFT);
+    setDraft(INITIAL_DRAFT);
+    setDraftSessionId((n) => n + 1);
+    setWardCalcDraft(INITIAL_WARD_CALCULATOR_DRAFT);
+    setForwardedStatusDeepLink({ filter: 'All', key: 0 });
+    setPendingDiscardBillLoadId(null);
+    setSessionWarningOpen(false);
+    setLogoutConfirmOpen(false);
+    setChangePwdOpen(false);
+    setForgotOpen(false);
+    warningShownRef.current = false;
+    setActivePage('dashboard');
+    if (wasWriter) {
+      notifyWriterContactsUpdated();
+    }
+    addToast(
+      'Your account has been deleted and login access has been permanently revoked.',
+      'success'
+    );
     return { ok: true };
   };
 
@@ -1317,6 +1810,102 @@ export default function App() {
     return { ok: true };
   };
 
+  const handleRegisterWriter = async (
+    payload: RegisterWriterPayload
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (supabaseEnabled) {
+      try {
+        const resp = await fetch('/api/supabase/auth/register-writer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          message?: string;
+          error?: string;
+        }>(resp);
+        const data = parsedData ?? {};
+        if (!resp.ok || !isJson) {
+          return {
+            ok: false,
+            error: extractSafeApiError(resp, data, rawText, 'Writer registration failed.'),
+          };
+        }
+        addToast(
+          data.message ||
+            'Writer registration submitted! Your account is Pending Approval by Unit Administration.',
+          'success'
+        );
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error while creating Writer account.' };
+      }
+    }
+
+    const trimmedUser = payload.username.trim();
+    const trimmedEmail = payload.email.trim();
+    const trimmedMobile = payload.mobile.trim();
+    const trimmedCisf = payload.cisfNo.trim();
+    const normalizedMobile = trimmedMobile.replace(/\D/g, '').slice(-10);
+
+    if (persisted.users.some((u) => u.username.toLowerCase() === trimmedUser.toLowerCase())) {
+      return { ok: false, error: 'Username already exists. Choose a different username.' };
+    }
+    if (persisted.users.some((u) => u.email.toLowerCase() === trimmedEmail.toLowerCase())) {
+      return { ok: false, error: 'An account with this email already exists.' };
+    }
+    if (
+      normalizedMobile &&
+      persisted.users.some(
+        (u) => (u.mobile || '').replace(/\D/g, '').slice(-10) === normalizedMobile
+      )
+    ) {
+      return { ok: false, error: 'An account with this Mobile Number already exists.' };
+    }
+    if (persisted.users.some((u) => (u.cisfNo || '').trim() === trimmedCisf)) {
+      return { ok: false, error: 'A Writer account with this CISF Number already exists.' };
+    }
+
+    const passwordHash = await hashPassword(payload.password);
+    const newWriter: User = {
+      username: trimmedUser,
+      passwordHash,
+      fullName: payload.fullName.trim(),
+      email: trimmedEmail,
+      mobile: trimmedMobile,
+      role: 'writer',
+      status: 'pending',
+      cisfNo: trimmedCisf,
+      rank: payload.rank.trim(),
+      coy: payload.coy,
+      contactConsent: true,
+      mustChangePassword: false,
+      failedAttempts: 0,
+      lockedUntil: null,
+      lastLogin: null,
+      registeredVia: 'self',
+      createdAt: new Date().toISOString(),
+    };
+
+    setPersisted((prev) => {
+      const nextUsers = [...prev.users, newWriter];
+      savePersistedState({ users: nextUsers });
+      return { ...prev, users: nextUsers };
+    });
+
+    appendAudit(
+      'WRITER_REGISTER_PENDING',
+      `New Writer ${trimmedUser} (${payload.coy}) registered (Pending Approval)`,
+      trimmedUser
+    );
+    addToast(
+      'Writer registration submitted! Your account is Pending Approval by Unit Administration.',
+      'success'
+    );
+    return { ok: true };
+  };
+
   const handleInitialAdminSetup = async (payload: {
     fullName: string;
     username: string;
@@ -1380,30 +1969,115 @@ export default function App() {
 
   // ---------- APP NAVIGATION & DATA HANDLERS ----------
   const handleNavigate = (page: AppPage) => {
+    const isActiveApprovedHqrsWriter =
+      currentUser?.role === 'writer' &&
+      currentUser?.status === 'active' &&
+      isHqrsCoyClient(currentUser.coy);
+
+    if (currentUser?.role === 'writer') {
+      const allowedWriterPages: AppPage[] = isActiveApprovedHqrsWriter
+        ? [
+            'writerDashboard',
+            'writerDrafts',
+            'writerForwarded',
+            'coyMedicalClaimStatus',
+            'coyNominalRollUpload',
+            'myProfile',
+            'accountSettings',
+          ]
+        : [
+            'writerDashboard',
+            'writerDrafts',
+            'writerForwarded',
+            'coyMedicalClaimStatus',
+            'myProfile',
+            'accountSettings',
+          ];
+      if (!allowedWriterPages.includes(page)) {
+        addToast(
+          page === 'coyNominalRollUpload'
+            ? 'Coy-wise Nominal Roll Upload is restricted to approved HQrs Writers.'
+            : 'Access restricted to authorized Writer pages.',
+          'error'
+        );
+        appendAudit('ACCESS_DENIED', `Writer attempted access to ${page}`);
+        return;
+      }
+    } else if (
+      page === 'writerDashboard' ||
+      page === 'writerDrafts' ||
+      page === 'writerForwarded' ||
+      page === 'coyNominalRollUpload' ||
+      page === 'coyMedicalClaimStatus'
+    ) {
+      addToast('This section is reserved exclusively for authorized Company Writers.', 'error');
+      appendAudit('ACCESS_DENIED', `Non-writer attempted access to ${page}`);
+      return;
+    }
+
+    if (page === 'accountSettings' && currentUser?.role === 'admin') {
+      addToast('Self-account deletion is restricted to non-Administrator accounts.', 'error');
+      appendAudit('ACCESS_DENIED', 'Admin attempted access to non-admin Account Settings');
+      return;
+    }
+
     if (ADMIN_ONLY_PAGES.includes(page) && currentUser?.role !== 'admin') {
       addToast('Access denied. Administrator privileges required.', 'error');
       appendAudit('ACCESS_DENIED', `Attempted access to ${page}`);
       return;
     }
+    if (page === 'forwardedApplications') {
+      setForwardedStatusDeepLink({ filter: 'All', key: Date.now() });
+    }
     setActivePage(page);
     setSidebarOpen(false);
+    if (page === 'forwardedApplications' || page === 'dashboard') {
+      void loadForwardedClaims(forwardedClaims.length > 0);
+    }
+  };
+
+  const openForwardedWithFilter = (statusFilter: ConsolidatedStatusFilter) => {
+    if (currentUser?.role !== 'admin' && currentUser?.role !== 'user') return;
+    setForwardedStatusDeepLink({ filter: statusFilter, key: Date.now() });
+    setActivePage('forwardedApplications');
+    setSidebarOpen(false);
+    void loadForwardedClaims(forwardedClaims.length > 0);
   };
 
   const handleReviewUserApproval = async (
     targetUsername: string,
-    decision: 'approve' | 'reject'
+    decision: 'approve' | 'reject',
+    remarks?: string
   ): Promise<boolean> => {
-    if (!currentUser || currentUser.role !== 'admin') {
-      addToast('Administrator privileges required.', 'error');
+    if (!currentUser || (currentUser.role !== 'admin' && currentUser.role !== 'user')) {
+      addToast('Authorization required to review registration requests.', 'error');
       return false;
     }
+    if (targetUsername.toLowerCase() === currentUser.username.toLowerCase()) {
+      addToast('Self-approval or self-rejection is not permitted.', 'error');
+      return false;
+    }
+
+    const targetUser = persisted.users.find(
+      (u) => u.username.toLowerCase() === targetUsername.toLowerCase()
+    );
+    if (currentUser.role === 'user' && targetUser && targetUser.role !== 'writer') {
+      addToast('Users can only review Company Writer registrations.', 'error');
+      return false;
+    }
+
     const nextStatus: 'active' | 'rejected' = decision === 'approve' ? 'active' : 'rejected';
+    const isWriterReview = currentUser.role === 'user' || targetUser?.role === 'writer';
+
     if (supabaseEnabled) {
       try {
-        const resp = await sbFetch(
-          `/api/supabase/admin/users/${encodeURIComponent(targetUsername)}/${decision}`,
-          { method: 'POST' }
-        );
+        const endpoint = isWriterReview
+          ? `/api/supabase/writers/${encodeURIComponent(targetUsername)}/${decision}`
+          : `/api/supabase/admin/users/${encodeURIComponent(targetUsername)}/${decision}`;
+        const resp = await sbFetch(endpoint, {
+          method: 'POST',
+          body: JSON.stringify({ remarks: remarks?.trim() || undefined }),
+        });
         const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
           error?: string;
           user?: Partial<User>;
@@ -1415,7 +2089,7 @@ export default function App() {
               resp,
               data,
               rawText,
-              `Failed to ${decision} user ${targetUsername}.`
+              `Failed to ${decision} account ${targetUsername}.`
             ),
             'error'
           );
@@ -1428,24 +2102,42 @@ export default function App() {
               ? {
                   ...u,
                   status: nextStatus,
+                  rejectionRemarks:
+                    data.user?.rejectionRemarks !== undefined
+                      ? data.user.rejectionRemarks
+                      : decision === 'reject'
+                        ? remarks?.trim() || null
+                        : null,
+                  approvalHistory: data.user?.approvalHistory ?? u.approvalHistory,
                   reviewedAt: data.user?.reviewedAt ?? new Date().toISOString(),
                   reviewedBy: data.user?.reviewedBy ?? currentUser.username,
                 }
               : u
           ),
         }));
+        if (isWriterReview) {
+          notifyWriterContactsUpdated();
+        }
         addToast(
           decision === 'approve'
-            ? `User ${targetUsername} approved. They can now sign in.`
+            ? `${isWriterReview ? 'Writer' : 'User'} ${targetUsername} approved. They can now sign in.`
             : `Registration request for ${targetUsername} rejected.`,
           decision === 'approve' ? 'success' : 'info'
         );
         return true;
       } catch {
-        addToast(`Unable to ${decision} user ${targetUsername}. Check connection.`, 'error');
+        addToast(`Unable to ${decision} account ${targetUsername}. Check connection.`, 'error');
         return false;
       }
     }
+
+    const nowIso = new Date().toISOString();
+    const historyEntry: ApprovalHistoryRecord = {
+      decision: decision === 'approve' ? 'approved' : 'rejected',
+      by: currentUser.username,
+      at: nowIso,
+      ...(remarks?.trim() ? { remarks: remarks.trim() } : {}),
+    };
 
     setPersisted((prev) => {
       const nextUsers = prev.users.map((u) =>
@@ -1453,7 +2145,9 @@ export default function App() {
           ? {
               ...u,
               status: nextStatus,
-              reviewedAt: new Date().toISOString(),
+              rejectionRemarks: decision === 'reject' ? remarks?.trim() || null : null,
+              approvalHistory: [...(u.approvalHistory || []), historyEntry],
+              reviewedAt: nowIso,
               reviewedBy: currentUser.username,
             }
           : u
@@ -1461,13 +2155,22 @@ export default function App() {
       savePersistedState({ users: nextUsers });
       return { ...prev, users: nextUsers };
     });
+    if (isWriterReview) {
+      notifyWriterContactsUpdated();
+    }
     appendAudit(
-      decision === 'approve' ? 'USER_APPROVE' : 'USER_REJECT',
-      `Administrator ${currentUser.username} ${decision}d ${targetUsername}`
+      isWriterReview
+        ? decision === 'approve'
+          ? 'WRITER_APPROVE'
+          : 'WRITER_REJECT'
+        : decision === 'approve'
+          ? 'USER_APPROVE'
+          : 'USER_REJECT',
+      `${currentUser.role === 'admin' ? 'Administrator' : 'User'} ${currentUser.username} ${decision}d ${targetUsername}`
     );
     addToast(
       decision === 'approve'
-        ? `User ${targetUsername} approved. They can now sign in.`
+        ? `${isWriterReview ? 'Writer' : 'User'} ${targetUsername} approved. They can now sign in.`
         : `Registration request for ${targetUsername} rejected.`,
       decision === 'approve' ? 'success' : 'info'
     );
@@ -1476,8 +2179,8 @@ export default function App() {
 
   const handleApproveUser = (targetUsername: string) =>
     handleReviewUserApproval(targetUsername, 'approve');
-  const handleRejectUser = (targetUsername: string) =>
-    handleReviewUserApproval(targetUsername, 'reject');
+  const handleRejectUser = (targetUsername: string, remarks?: string) =>
+    handleReviewUserApproval(targetUsername, 'reject', remarks);
 
   const handleSaveBill = async (bill: BillRecord): Promise<boolean> => {
     if (savingBillRef.current) return false;
@@ -1559,7 +2262,7 @@ export default function App() {
     }
   };
 
-  const handleLoadBillForEdit = (billId: string) => {
+  const applyLoadedBillForEdit = (billId: string) => {
     const bill = persisted.bills.find((b) => b.id === billId);
     if (!bill) return;
     const isOwner =
@@ -1587,10 +2290,24 @@ export default function App() {
       entries: bill.entries,
       files: [],
     };
+    lastSyncedDraftJsonRef.current = JSON.stringify(loadedDraft);
     setDraft(loadedDraft);
     setDraftSessionId((n) => n + 1);
+    setPendingDiscardBillLoadId(null);
     setActivePage('newAudit');
     addToast(`Loaded bill ${bill.billRef} for editing.`, 'info');
+  };
+
+  const handleLoadBillForEdit = (billId: string) => {
+    if (
+      currentUser?.role === 'user' &&
+      hasUnsavedAuditDraft &&
+      draft.editingBillId !== billId
+    ) {
+      setPendingDiscardBillLoadId(billId);
+      return;
+    }
+    applyLoadedBillForEdit(billId);
   };
 
   const handleDeleteBill = async (billId: string) => {
@@ -1819,14 +2536,31 @@ export default function App() {
   }
 
   if (!currentUser) {
+    const localWritersFallback = !supabaseEnabled
+      ? persisted.users
+          .filter(
+            (u) =>
+              u.role === 'writer' &&
+              u.status === 'active' &&
+              Boolean(u.coy) &&
+              Boolean(u.mobile)
+          )
+          .map((u) => ({
+            fullName: u.fullName,
+            coy: u.coy as CoyName,
+            mobile: u.mobile || '',
+          }))
+      : undefined;
+
     return (
       <>
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         <LoginScreen
           needsInitialAdmin={supabaseEnabled && needsInitialAdmin}
+          localWritersFallback={localWritersFallback}
           onLogin={handleLogin}
           onOpenForgot={() => setForgotOpen(true)}
-          onOpenRegister={() => setRegisterOpen(true)}
+          onOpenRegister={() => setRegChoiceOpen(true)}
           onOpenAdminSetup={() => setAdminSetupOpen(true)}
           onOpenClaimStatus={openClaimPortal}
         />
@@ -1846,11 +2580,28 @@ export default function App() {
           }}
           onSubmit={handleRecoveryUpdatePassword}
         />
+        <RegistrationChoiceModal
+          open={regChoiceOpen}
+          onClose={() => setRegChoiceOpen(false)}
+          onSelectUser={() => {
+            setRegChoiceOpen(false);
+            setRegisterOpen(true);
+          }}
+          onSelectWriter={() => {
+            setRegChoiceOpen(false);
+            setWriterRegisterOpen(true);
+          }}
+        />
         <RegisterUserModal
           open={registerOpen}
           requireApproval={Boolean(persisted.config.requireRegistrationApproval)}
           onClose={() => setRegisterOpen(false)}
           onSubmit={handleRegisterUser}
+        />
+        <RegisterWriterModal
+          open={writerRegisterOpen}
+          onClose={() => setWriterRegisterOpen(false)}
+          onSubmit={handleRegisterWriter}
         />
         <InitialAdminSetupModal
           open={adminSetupOpen}
@@ -1862,8 +2613,19 @@ export default function App() {
   }
 
   const isAdmin = currentUser.role === 'admin';
+  const isWriter = currentUser.role === 'writer';
+  const isApprovedHqrsWriter =
+    isWriter && currentUser.status === 'active' && isHqrsCoyClient(currentUser.coy);
+  const isUnitStaff = isAdmin || currentUser.role === 'user';
   const pendingApprovalCount = isAdmin
     ? persisted.users.filter((u) => u.status === 'pending').length
+    : currentUser.role === 'user'
+      ? persisted.users.filter((u) => u.role === 'writer' && u.status === 'pending').length
+      : 0;
+  const pendingForwardedCount = isUnitStaff
+    ? forwardedClaims.filter(
+        (c) => c.status === 'Forwarded' || c.status === 'Under Review'
+      ).length
     : 0;
   const todayLabel = new Date().toLocaleDateString('en-IN', {
     weekday: 'short',
@@ -1873,11 +2635,24 @@ export default function App() {
   });
 
   const navItemClass = (page: AppPage) =>
-    `w-full flex items-center gap-3 px-4 py-2.5 text-sm font-medium rounded-lg transition-colors text-left ${
+    `w-full flex items-center ${sidebarCollapsed ? 'md:justify-center md:px-2' : 'gap-3 px-3.5'} py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors text-left ${
       activePage === page
         ? 'bg-blue-700 text-white'
         : 'text-slate-300 hover:bg-slate-800 hover:text-white'
     }`;
+
+  const writerPendingOrReturnedCount =
+    writerWorkspace.returnedCount + writerWorkspace.forwardedActiveCount;
+
+  const resolvedWriterPage: AppPage =
+    activePage === 'writerDrafts' ||
+    activePage === 'writerForwarded' ||
+    activePage === 'coyMedicalClaimStatus' ||
+    activePage === 'myProfile' ||
+    activePage === 'accountSettings' ||
+    (activePage === 'coyNominalRollUpload' && isApprovedHqrsWriter)
+      ? activePage
+      : 'writerDashboard';
 
   return (
     <div className="min-h-screen bg-slate-50 flex">
@@ -1893,172 +2668,591 @@ export default function App() {
 
       {/* Sidebar */}
       <aside
-        className={`w-64 bg-slate-900 text-white flex flex-col fixed inset-y-0 left-0 z-30 border-r border-slate-800 transition-transform md:translate-x-0 ${
+        className={`w-64 ${sidebarCollapsed ? 'md:w-16' : 'md:w-64'} bg-slate-900 text-white flex flex-col fixed inset-y-0 left-0 z-30 border-r border-slate-800 transition-all duration-200 md:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="p-3.5 border-b border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 bg-blue-700 rounded-lg flex items-center justify-center shrink-0">
               <Shield className="w-5 h-5 text-white" />
             </div>
-            <div className="min-w-0">
-              <div className="font-display font-bold text-sm truncate">CISF CGHS Audit</div>
-              <div className="text-xs text-slate-400 truncate">Reimbursement Cell</div>
-            </div>
+            {(!sidebarCollapsed || sidebarOpen) && (
+              <div className={`min-w-0 ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                <div className="font-display font-bold text-sm truncate">CISF CGHS Audit</div>
+                <div className="text-[11px] text-slate-400 truncate">
+                  {isWriter ? 'Company Writer Cell' : 'Reimbursement Cell'}
+                </div>
+              </div>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={() => setSidebarOpen(false)}
-            aria-label="Close navigation menu"
-            className="md:hidden p-1 text-slate-400 hover:text-white rounded"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed((c) => !c)}
+              aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              className="hidden md:inline-flex p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded"
+            >
+              {sidebarCollapsed ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronLeft className="w-4 h-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Close navigation menu"
+              className="md:hidden p-1 text-slate-400 hover:text-white rounded"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-          <div className="px-3 pt-2 pb-1 text-[11px] font-semibold text-slate-500">
-            Workspace
-          </div>
-          <button
-            type="button"
-            onClick={() => handleNavigate('dashboard')}
-            className={navItemClass('dashboard')}
-          >
-            <LayoutDashboard className="w-4 h-4 shrink-0" />
-            <span>Dashboard</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleNavigate('newAudit')}
-            className={navItemClass('newAudit')}
-          >
-            <Stethoscope className="w-4 h-4 shrink-0" />
-            <span>New Bill Audit</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleNavigate('billHistory')}
-            className={navItemClass('billHistory')}
-          >
-            <History className="w-4 h-4 shrink-0" />
-            <span>My Bill History</span>
-          </button>
-          {!isAdmin && (
-            <button
-              type="button"
-              onClick={() => handleNavigate('claimUpload')}
-              className={navItemClass('claimUpload')}
-            >
-              <FileCheck2 className="w-4 h-4 shrink-0" />
-              <span>Claim Register Upload</span>
-            </button>
-          )}
-
-          <div className="px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500">
-            Rate Master
-          </div>
-          <button
-            type="button"
-            onClick={() => handleNavigate('rateMaster')}
-            className={navItemClass('rateMaster')}
-          >
-            <Search className="w-4 h-4 shrink-0" />
-            <span>CGHS Rate Master</span>
-          </button>
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={() => handleNavigate('masterImport')}
-              className={navItemClass('masterImport')}
-            >
-              <FileSpreadsheet className="w-4 h-4 shrink-0" />
-              <span>Import Master</span>
-            </button>
-          )}
-
-          {isAdmin && (
+        <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto">
+          {isWriter ? (
             <>
-              <div className="px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500">
-                Administration
+              <div
+                className={`px-3 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                Applications
               </div>
               <button
                 type="button"
-                onClick={() => handleNavigate('claimUpload')}
-                className={navItemClass('claimUpload')}
+                title="Medical Application Entry"
+                onClick={() => handleNavigate('writerDashboard')}
+                className={navItemClass('writerDashboard')}
               >
-                <FileCheck2 className="w-4 h-4 shrink-0" />
-                <span>Claim Register Upload</span>
+                <SquarePen className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Medical Application Entry
+                </span>
               </button>
               <button
                 type="button"
-                onClick={() => handleNavigate('allBills')}
-                className={navItemClass('allBills')}
-              >
-                <FolderOpen className="w-4 h-4 shrink-0" />
-                <span>All Audit Records</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleNavigate('adminSettings')}
-                className={navItemClass('adminSettings')}
-              >
-                <Cog className="w-4 h-4 shrink-0" />
-                <span>Admin Settings</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleNavigate('userMgmt')}
-                className={`${navItemClass('userMgmt')} justify-between`}
+                title="Saved Drafts"
+                onClick={() => handleNavigate('writerDrafts')}
+                className={`${navItemClass('writerDrafts')} ${sidebarCollapsed ? '' : 'justify-between'}`}
               >
                 <span className="flex items-center gap-3 min-w-0">
-                  <Users className="w-4 h-4 shrink-0" />
-                  <span>User Management</span>
+                  <FileText className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    Saved Drafts
+                  </span>
                 </span>
-                {pendingApprovalCount > 0 && (
-                  <span className="text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums">
-                    {pendingApprovalCount}
+                {writerWorkspace.draftCount > 0 && (
+                  <span
+                    className={`text-[11px] font-bold bg-slate-700 text-slate-100 px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    {writerWorkspace.draftCount}
                   </span>
                 )}
               </button>
               <button
                 type="button"
-                onClick={() => handleNavigate('auditLog')}
-                className={navItemClass('auditLog')}
+                title="Forwarded Applications"
+                onClick={() => handleNavigate('writerForwarded')}
+                className={`${navItemClass('writerForwarded')} ${sidebarCollapsed ? '' : 'justify-between'}`}
               >
-                <ClipboardList className="w-4 h-4 shrink-0" />
-                <span>Audit Log</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Inbox className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    Forwarded Applications
+                  </span>
+                </span>
+                {writerPendingOrReturnedCount > 0 && (
+                  <span
+                    className={`text-[11px] font-bold px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                      writerWorkspace.returnedCount > 0
+                        ? 'bg-red-500 text-white'
+                        : 'bg-amber-500 text-slate-950'
+                    } ${sidebarCollapsed ? 'md:hidden' : ''}`}
+                  >
+                    {writerPendingOrReturnedCount}
+                  </span>
+                )}
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                Monitoring
+              </div>
+              <button
+                type="button"
+                title="Coy Medical Claim Status"
+                onClick={() => handleNavigate('coyMedicalClaimStatus')}
+                className={navItemClass('coyMedicalClaimStatus')}
+              >
+                <BarChart3 className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Coy Medical Claim Status
+                </span>
+              </button>
+
+              {isApprovedHqrsWriter && (
+                <>
+                  <div
+                    className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    Administrative Tools
+                  </div>
+                  <button
+                    type="button"
+                    title="Coy-wise Nominal Roll Upload"
+                    onClick={() => handleNavigate('coyNominalRollUpload')}
+                    className={navItemClass('coyNominalRollUpload')}
+                  >
+                    <ClipboardCheck className="w-4 h-4 shrink-0" />
+                    <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                      Coy-wise Nominal Roll Upload
+                    </span>
+                  </button>
+                </>
+              )}
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                Account
+              </div>
+              <button
+                type="button"
+                title="My Profile"
+                onClick={() => handleNavigate('myProfile')}
+                className={navItemClass('myProfile')}
+              >
+                <UserIcon className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  My Profile
+                </span>
               </button>
               <button
                 type="button"
-                onClick={() => handleNavigate('loginHistory')}
-                className={navItemClass('loginHistory')}
+                title="Account Settings"
+                onClick={() => handleNavigate('accountSettings')}
+                className={navItemClass('accountSettings')}
               >
-                <LogIn className="w-4 h-4 shrink-0" />
-                <span>Login History</span>
+                <Settings className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Account Settings
+                </span>
               </button>
+              <button
+                type="button"
+                title="Logout"
+                onClick={requestLogout}
+                className={`w-full flex items-center ${sidebarCollapsed ? 'md:justify-center md:px-2' : 'gap-3 px-3.5'} py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors text-left text-slate-300 hover:bg-red-700/80 hover:text-white`}
+              >
+                <LogOut className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>Logout</span>
+              </button>
+            </>
+          ) : !isAdmin ? (
+            <>
+              <div
+                className={`px-3 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                WORKSPACE
+              </div>
+              <button
+                type="button"
+                title="Dashboard"
+                onClick={() => handleNavigate('dashboard')}
+                className={navItemClass('dashboard')}
+              >
+                <LayoutDashboard className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Dashboard
+                </span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                MEDICAL BILL AUDIT
+              </div>
+              <button
+                type="button"
+                title="New Bill Audit"
+                onClick={() => handleNavigate('newAudit')}
+                className={navItemClass('newAudit')}
+              >
+                <Stethoscope className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  New Bill Audit
+                </span>
+              </button>
+              <button
+                type="button"
+                title="My Bill History"
+                onClick={() => handleNavigate('billHistory')}
+                className={navItemClass('billHistory')}
+              >
+                <History className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  My Bill History
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Ward Entitlement Calculator"
+                onClick={() => handleNavigate('wardCalculator')}
+                className={navItemClass('wardCalculator')}
+              >
+                <Calculator className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Ward Entitlement Calculator
+                </span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                CLAIM MANAGEMENT
+              </div>
+              <button
+                type="button"
+                title="Forwarded Applications"
+                onClick={() => handleNavigate('forwardedApplications')}
+                className={`${navItemClass('forwardedApplications')} ${sidebarCollapsed ? '' : 'justify-between'}`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Inbox className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    Forwarded Applications
+                  </span>
+                </span>
+                {pendingForwardedCount > 0 && (
+                  <span
+                    className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    {pendingForwardedCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                title="Claim Register Upload"
+                onClick={() => handleNavigate('claimUpload')}
+                className={navItemClass('claimUpload')}
+              >
+                <FileCheck2 className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Claim Register Upload
+                </span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                PERSONNEL &amp; WRITERS
+              </div>
+              <button
+                type="button"
+                title="Nominal Roll Upload"
+                onClick={() => handleNavigate('nominalRollUpload')}
+                className={navItemClass('nominalRollUpload')}
+              >
+                <ClipboardCheck className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Nominal Roll Upload
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Writer Approvals"
+                onClick={() => handleNavigate('userMgmt')}
+                className={`${navItemClass('userMgmt')} ${sidebarCollapsed ? '' : 'justify-between'}`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Users className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    Writer Approvals
+                  </span>
+                </span>
+                {pendingApprovalCount > 0 && (
+                  <span
+                    className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    {pendingApprovalCount}
+                  </span>
+                )}
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                REFERENCE
+              </div>
+              <button
+                type="button"
+                title="CGHS Rate Master"
+                onClick={() => handleNavigate('rateMaster')}
+                className={navItemClass('rateMaster')}
+              >
+                <Search className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  CGHS Rate Master
+                </span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                ACCOUNT
+              </div>
+              <button
+                type="button"
+                title="My Profile"
+                onClick={() => handleNavigate('myProfile')}
+                className={navItemClass('myProfile')}
+              >
+                <UserIcon className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  My Profile
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Account Settings"
+                onClick={() => handleNavigate('accountSettings')}
+                className={navItemClass('accountSettings')}
+              >
+                <Settings className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Account Settings
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Sign Out"
+                onClick={requestLogout}
+                className={`w-full flex items-center ${sidebarCollapsed ? 'md:justify-center md:px-2' : 'gap-3 px-3.5'} py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors text-left text-slate-300 hover:bg-red-700/80 hover:text-white`}
+              >
+                <LogOut className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>Sign Out</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <div
+                className={`px-3 pt-2 pb-1 text-[11px] font-semibold text-slate-500 ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                Workspace
+              </div>
+              <button
+                type="button"
+                onClick={() => handleNavigate('dashboard')}
+                className={navItemClass('dashboard')}
+              >
+                <LayoutDashboard className="w-4 h-4 shrink-0" />
+                <span className={sidebarCollapsed ? 'md:hidden' : ''}>Dashboard</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNavigate('newAudit')}
+                className={navItemClass('newAudit')}
+              >
+                <Stethoscope className="w-4 h-4 shrink-0" />
+                <span className={sidebarCollapsed ? 'md:hidden' : ''}>New Bill Audit</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNavigate('billHistory')}
+                className={navItemClass('billHistory')}
+              >
+                <History className="w-4 h-4 shrink-0" />
+                <span className={sidebarCollapsed ? 'md:hidden' : ''}>My Bill History</span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500 ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                Rate Master
+              </div>
+              <button
+                type="button"
+                onClick={() => handleNavigate('rateMaster')}
+                className={navItemClass('rateMaster')}
+              >
+                <Search className="w-4 h-4 shrink-0" />
+                <span className={sidebarCollapsed ? 'md:hidden' : ''}>CGHS Rate Master</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNavigate('masterImport')}
+                className={navItemClass('masterImport')}
+              >
+                <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                <span className={sidebarCollapsed ? 'md:hidden' : ''}>Import Master</span>
+              </button>
+
+              {isAdmin && (
+                <>
+                  <div
+                    className={`px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500 ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    Administration
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('claimUpload')}
+                    className={navItemClass('claimUpload')}
+                  >
+                    <FileCheck2 className="w-4 h-4 shrink-0" />
+                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>
+                      Claim Register Upload
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('nominalRollUpload')}
+                    className={navItemClass('nominalRollUpload')}
+                  >
+                    <ClipboardCheck className="w-4 h-4 shrink-0" />
+                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>
+                      Nominal Roll Upload
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('allBills')}
+                    className={navItemClass('allBills')}
+                  >
+                    <FolderOpen className="w-4 h-4 shrink-0" />
+                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>All Audit Records</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('adminSettings')}
+                    className={navItemClass('adminSettings')}
+                  >
+                    <Cog className="w-4 h-4 shrink-0" />
+                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>Admin Settings</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('forwardedApplications')}
+                    className={`${navItemClass('forwardedApplications')} ${sidebarCollapsed ? '' : 'justify-between'}`}
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Inbox className="w-4 h-4 shrink-0" />
+                      <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                        Forwarded Applications
+                      </span>
+                    </span>
+                    {pendingForwardedCount > 0 && (
+                      <span
+                        className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                          sidebarCollapsed ? 'md:hidden' : ''
+                        }`}
+                      >
+                        {pendingForwardedCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('userMgmt')}
+                    className={`${navItemClass('userMgmt')} ${sidebarCollapsed ? '' : 'justify-between'}`}
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Users className="w-4 h-4 shrink-0" />
+                      <span className={sidebarCollapsed ? 'md:hidden' : ''}>User Management</span>
+                    </span>
+                    {pendingApprovalCount > 0 && (
+                      <span
+                        className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums ${
+                          sidebarCollapsed ? 'md:hidden' : ''
+                        }`}
+                      >
+                        {pendingApprovalCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('auditLog')}
+                    className={navItemClass('auditLog')}
+                  >
+                    <ClipboardList className="w-4 h-4 shrink-0" />
+                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>Audit Log</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigate('loginHistory')}
+                    className={navItemClass('loginHistory')}
+                  >
+                    <LogIn className="w-4 h-4 shrink-0" />
+                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>Login History</span>
+                  </button>
+                </>
+              )}
             </>
           )}
         </nav>
 
         {/* User Footer */}
         <div className="p-3 border-t border-slate-800 space-y-2.5">
-          <div className="flex items-center gap-2.5 px-1">
+          <div className={`flex items-center ${sidebarCollapsed ? 'md:justify-center' : 'gap-2.5 px-1'}`}>
             <div className="w-8 h-8 bg-slate-800 border border-slate-700 rounded-full flex items-center justify-center shrink-0">
               <UserIcon className="w-4 h-4 text-slate-300" />
             </div>
-            <div className="min-w-0 flex-1">
+            <div className={`min-w-0 flex-1 ${sidebarCollapsed ? 'md:hidden' : ''}`}>
               <div className="text-sm font-semibold text-white truncate">
+                {currentUser.rank && isWriter ? `${currentUser.rank} ` : ''}
                 {currentUser.fullName}
               </div>
               <div className="text-xs text-slate-400 truncate">
-                {isAdmin ? 'Administrator' : 'Auditor'}
+                {isAdmin
+                  ? 'Administrator'
+                  : isWriter
+                    ? `${currentUser.coy ? `${currentUser.coy} · ` : ''}${isApprovedHqrsWriter ? 'HQrs Writer' : 'Company Writer'}`
+                    : 'Auditor'}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center justify-between px-1 text-xs text-slate-400 tabular-nums">
+          <div
+            className={`flex items-center justify-between px-1 text-xs text-slate-400 tabular-nums ${
+              sidebarCollapsed ? 'md:hidden' : ''
+            }`}
+          >
             <span className="flex items-center gap-1">
               <Clock className="w-3.5 h-3.5" />
               <span>Session</span>
@@ -2066,29 +3260,35 @@ export default function App() {
             <span className="font-mono">{sessionRemainingStr}</span>
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className={`grid gap-1.5 ${sidebarCollapsed ? 'md:grid-cols-1' : 'grid-cols-2'}`}>
             <button
               type="button"
+              title="Change Password"
               onClick={() => setChangePwdOpen(true)}
               className="flex items-center justify-center gap-1 py-1.5 px-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-medium whitespace-nowrap"
             >
-              <KeyRound className="w-3.5 h-3.5" />
-              <span>Password</span>
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              <span className={sidebarCollapsed ? 'md:hidden' : ''}>Password</span>
             </button>
             <button
               type="button"
-              onClick={() => performLogout(false)}
+              title="Sign Out"
+              onClick={requestLogout}
               className="flex items-center justify-center gap-1 py-1.5 px-2 bg-slate-800 hover:bg-red-700 text-slate-200 rounded-lg text-xs font-medium whitespace-nowrap"
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span className={sidebarCollapsed ? 'md:hidden' : ''}>Sign Out</span>
             </button>
           </div>
         </div>
       </aside>
 
       {/* Main Content */}
-      <div className="flex-1 md:ml-64 min-w-0 flex flex-col">
+      <div
+        className={`flex-1 min-w-0 flex flex-col transition-all duration-200 ${
+          sidebarCollapsed ? 'md:ml-16' : 'md:ml-64'
+        }`}
+      >
         <header className="bg-white border-b border-slate-200 sticky top-0 z-20 px-4 sm:px-6 py-3 flex items-center justify-between flex-wrap gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -2100,27 +3300,51 @@ export default function App() {
               <Menu className="w-4 h-4" />
             </button>
             <div className="min-w-0">
+              {isWriter && PAGE_META[resolvedWriterPage]?.breadcrumbGroup && (
+                <div className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase truncate">
+                  {PAGE_META[resolvedWriterPage].breadcrumbGroup} /{' '}
+                  <span className="text-slate-700">{PAGE_META[resolvedWriterPage].title}</span>
+                </div>
+              )}
+              {!isWriter && !isAdmin && getUserBreadcrumbGroup(activePage) && (
+                <div className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase truncate">
+                  {getUserBreadcrumbGroup(activePage)} /{' '}
+                  <span className="text-slate-700">
+                    {activePage === 'userMgmt'
+                      ? 'Writer Approvals'
+                      : PAGE_META[activePage]?.title || 'Dashboard'}
+                  </span>
+                </div>
+              )}
               <h2 className="font-display text-lg font-bold text-slate-900 truncate">
-                {PAGE_META[activePage]?.title || 'Dashboard'}
+                {isWriter
+                  ? PAGE_META[resolvedWriterPage].title
+                  : activePage === 'userMgmt' && !isAdmin
+                    ? 'Writer Approvals'
+                    : PAGE_META[activePage]?.title || 'Dashboard'}
               </h2>
               <p className="text-xs text-slate-500 truncate">
-                {PAGE_META[activePage]?.subtitle || ''}
+                {isWriter
+                  ? PAGE_META[resolvedWriterPage].subtitle
+                  : activePage === 'userMgmt' && !isAdmin
+                    ? 'Review, approve, or reject Company Writer registrations'
+                    : PAGE_META[activePage]?.subtitle || ''}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0 flex-wrap">
-            {supabaseEnabled && draftSaveStatus === 'saving' && (
+            {!isWriter && supabaseEnabled && draftSaveStatus === 'saving' && (
               <span className="text-xs text-blue-700 font-medium whitespace-nowrap">
                 Saving...
               </span>
             )}
-            {supabaseEnabled && draftSaveStatus === 'saved' && (
+            {!isWriter && supabaseEnabled && draftSaveStatus === 'saved' && (
               <span className="text-xs text-emerald-700 font-medium whitespace-nowrap">
                 Saved successfully
               </span>
             )}
-            {supabaseEnabled && draftSaveStatus === 'error' && (
+            {!isWriter && supabaseEnabled && draftSaveStatus === 'error' && (
               <button
                 type="button"
                 onClick={() => void persistDraftWithRetry(draft)}
@@ -2132,17 +3356,19 @@ export default function App() {
             <span className="hidden lg:inline text-xs text-slate-500 tabular-nums whitespace-nowrap">
               {todayLabel}
             </span>
+            {!isWriter && (
+              <button
+                type="button"
+                onClick={() => handleNavigate('newAudit')}
+                className="bg-blue-700 hover:bg-blue-800 text-white px-3 sm:px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>New Audit</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => handleNavigate('newAudit')}
-              className="bg-blue-700 hover:bg-blue-800 text-white px-3 sm:px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              <span>New Audit</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => performLogout(false)}
+              onClick={requestLogout}
               className="border border-slate-300 hover:bg-slate-100 text-slate-700 px-3 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -2152,241 +3378,405 @@ export default function App() {
         </header>
 
         <main className="p-6 flex-1">
-          {activePage === 'dashboard' && (
-            <DashboardPage
-              currentUser={currentUser}
-              bills={persisted.bills}
-              masterCount={persisted.cghsMaster.length}
-              config={persisted.config}
-              users={isAdmin ? persisted.users : []}
-              onApproveUser={isAdmin ? handleApproveUser : undefined}
-              onRejectUser={isAdmin ? handleRejectUser : undefined}
-              onNavigate={handleNavigate}
-              onLoadBillForEdit={handleLoadBillForEdit}
-              onLogAudit={appendAudit}
-            />
-          )}
+          {isWriter ? (
+            <>
+              {resolvedWriterPage === 'coyMedicalClaimStatus' ? (
+                <CoyMedicalClaimStatusPage
+                  currentUser={currentUser}
+                  supabaseEnabled={supabaseEnabled}
+                  sbFetch={sbFetch}
+                  onToast={addToast}
+                />
+              ) : resolvedWriterPage === 'coyNominalRollUpload' && isApprovedHqrsWriter ? (
+                <CoyNominalRollUploadPage
+                  currentUser={currentUser}
+                  supabaseEnabled={supabaseEnabled}
+                  sbFetch={sbFetch}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              ) : resolvedWriterPage === 'myProfile' ? (
+                <AccountSettingsPage
+                  currentUser={currentUser}
+                  mode="profile"
+                  sessionTimeoutMinutes={persisted.config.sessionTimeout || 30}
+                  onNavigateSettings={() => handleNavigate('accountSettings')}
+                  onNavigateProfile={() => handleNavigate('myProfile')}
+                  onOpenChangePassword={() => setChangePwdOpen(true)}
+                  onSelfDeleteAccount={handleSelfDeleteAccount}
+                />
+              ) : resolvedWriterPage === 'accountSettings' ? (
+                <AccountSettingsPage
+                  currentUser={currentUser}
+                  mode="settings"
+                  sessionTimeoutMinutes={persisted.config.sessionTimeout || 30}
+                  onNavigateSettings={() => handleNavigate('accountSettings')}
+                  onNavigateProfile={() => handleNavigate('myProfile')}
+                  onOpenChangePassword={() => setChangePwdOpen(true)}
+                  onSelfDeleteAccount={handleSelfDeleteAccount}
+                />
+              ) : resolvedWriterPage === 'writerDrafts' ? (
+                <WriterSavedDraftsView
+                  workspace={writerWorkspace}
+                  onNavigateToEntry={() => handleNavigate('writerDashboard')}
+                />
+              ) : resolvedWriterPage === 'writerForwarded' ? (
+                <WriterForwardedApplicationsView
+                  currentUser={currentUser}
+                  workspace={writerWorkspace}
+                  onNavigateToEntry={() => handleNavigate('writerDashboard')}
+                />
+              ) : (
+                <WriterApplicationEntryView
+                  currentUser={currentUser}
+                  workspace={writerWorkspace}
+                />
+              )}
+              <WriterSharedModals currentUser={currentUser} workspace={writerWorkspace} />
+            </>
+          ) : (
+            <>
+              {activePage === 'dashboard' &&
+                (isAdmin ? (
+                  <DashboardPage
+                    currentUser={currentUser}
+                    bills={persisted.bills}
+                    masterCount={persisted.cghsMaster.length}
+                    config={persisted.config}
+                    users={persisted.users}
+                    supabaseEnabled={supabaseEnabled}
+                    sbFetch={sbFetch}
+                    onApproveUser={isUnitStaff ? handleApproveUser : undefined}
+                    onRejectUser={isUnitStaff ? handleRejectUser : undefined}
+                    onNavigate={handleNavigate}
+                    onLoadBillForEdit={handleLoadBillForEdit}
+                    onLogAudit={appendAudit}
+                    onToast={addToast}
+                  />
+                ) : (
+                  <UserDashboardPage
+                    currentUser={currentUser}
+                    bills={persisted.bills}
+                    masterCount={persisted.cghsMaster.length}
+                    users={persisted.users.filter((u) => u.role === 'writer')}
+                    forwardedClaims={forwardedClaims}
+                    onNavigate={handleNavigate}
+                    onOpenForwardedWithFilter={openForwardedWithFilter}
+                  />
+                ))}
 
-          {activePage === 'newAudit' && (
-            <NewAuditPage
-              key={draftSessionId}
-              draft={draft}
-              draftSessionId={draftSessionId}
-              onChangeDraft={setDraft}
-              cghsMaster={persisted.cghsMaster}
-              config={persisted.config}
-              currentUser={currentUser}
-              supabaseEnabled={supabaseEnabled}
-              authedFetch={supabaseEnabled ? sbFetch : undefined}
-              savingBill={savingBill}
-              draftSaveStatus={draftSaveStatus}
-              onSaveDraft={handleSaveDraftManual}
-              onSaveBill={handleSaveBill}
-              onLogAudit={appendAudit}
-              onToast={addToast}
-            />
-          )}
+              {activePage === 'wardCalculator' && !isWriter && (
+                <WardEntitlementCalculatorPage
+                  config={persisted.config}
+                  value={wardCalcDraft}
+                  onChange={setWardCalcDraft}
+                  onLogAudit={appendAudit}
+                />
+              )}
 
-          {activePage === 'billHistory' && (
-            <BillHistoryPage
-              mode="mine"
-              currentUser={currentUser}
-              bills={persisted.bills}
-              onLoadBillForEdit={handleLoadBillForEdit}
-              onDeleteBill={handleDeleteBill}
-              onLogAudit={appendAudit}
-              onToast={addToast}
-            />
-          )}
+              {activePage === 'forwardedApplications' && isUnitStaff && (
+                <ForwardedApplicationsPage
+                  currentUser={currentUser}
+                  claims={forwardedClaims}
+                  loading={forwardedClaimsLoading}
+                  supabaseEnabled={supabaseEnabled}
+                  sbFetch={sbFetch}
+                  initialStatusFilter={forwardedStatusDeepLink.filter}
+                  statusFilterTrigger={forwardedStatusDeepLink.key}
+                  onRefresh={() => loadForwardedClaims(false)}
+                  onClaimUpdated={(updatedClaim) => {
+                    setForwardedClaims((prev) =>
+                      dedupeForwardedClaims(
+                        prev.some((c) => c.id === updatedClaim.id)
+                          ? prev.map((c) => (c.id === updatedClaim.id ? updatedClaim : c))
+                          : [updatedClaim, ...prev]
+                      )
+                    );
+                  }}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
 
-          {activePage === 'allBills' && isAdmin && (
-            <BillHistoryPage
-              mode="all"
-              currentUser={currentUser}
-              bills={persisted.bills}
-              onLoadBillForEdit={handleLoadBillForEdit}
-              onDeleteBill={handleDeleteBill}
-              onLogAudit={appendAudit}
-              onToast={addToast}
-            />
-          )}
+              {activePage === 'newAudit' && (
+                <NewAuditPage
+                  key={draftSessionId}
+                  draft={draft}
+                  draftSessionId={draftSessionId}
+                  onChangeDraft={setDraft}
+                  cghsMaster={persisted.cghsMaster}
+                  config={persisted.config}
+                  currentUser={currentUser}
+                  supabaseEnabled={supabaseEnabled}
+                  authedFetch={supabaseEnabled ? sbFetch : undefined}
+                  savingBill={savingBill}
+                  draftSaveStatus={draftSaveStatus}
+                  onSaveDraft={handleSaveDraftManual}
+                  onSaveBill={handleSaveBill}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
 
-          {activePage === 'rateMaster' && (
-            <RateMasterPage cghsMaster={persisted.cghsMaster} />
-          )}
+              {activePage === 'billHistory' && (
+                <BillHistoryPage
+                  mode="mine"
+                  currentUser={currentUser}
+                  bills={persisted.bills}
+                  onLoadBillForEdit={handleLoadBillForEdit}
+                  onDeleteBill={handleDeleteBill}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
 
-          {activePage === 'masterImport' && isAdmin && (
-            <MasterImportPage
-              cghsMaster={persisted.cghsMaster}
-              importHistory={persisted.importHistory}
-              currentUsername={currentUser.username}
-              onImportMaster={handleImportMaster}
-              onClearMaster={handleClearMaster}
-              onLogAudit={appendAudit}
-              onToast={addToast}
-            />
-          )}
+              {activePage === 'allBills' && isAdmin && (
+                <BillHistoryPage
+                  mode="all"
+                  currentUser={currentUser}
+                  bills={persisted.bills}
+                  onLoadBillForEdit={handleLoadBillForEdit}
+                  onDeleteBill={handleDeleteBill}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
 
-          {activePage === 'claimUpload' && (
-            <AdminClaimUploadPage
-              portalRole={isAdmin ? 'admin' : 'user'}
-              supabaseEnabled={supabaseEnabled}
-              sbFetch={sbFetch}
-              onLogAudit={appendAudit}
-              onToast={addToast}
-            />
-          )}
+              {activePage === 'rateMaster' && (
+                <RateMasterPage cghsMaster={persisted.cghsMaster} />
+              )}
 
-          {activePage === 'adminSettings' && isAdmin && (
-            <AdminSettingsPage
-              config={persisted.config}
-              cghsMaster={persisted.cghsMaster}
-              supabaseEnabled={supabaseEnabled}
-              sbFetch={sbFetch}
-              onSaveConfig={handleSaveConfig}
-              onExportAllData={handleExportAllData}
-              onRestoreBackup={handleRestoreBackup}
-              onLogAudit={appendAudit}
-              onToast={addToast}
-            />
-          )}
+              {activePage === 'masterImport' && isAdmin && (
+                <MasterImportPage
+                  cghsMaster={persisted.cghsMaster}
+                  importHistory={persisted.importHistory}
+                  currentUsername={currentUser.username}
+                  onImportMaster={handleImportMaster}
+                  onClearMaster={handleClearMaster}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
 
-          {activePage === 'userMgmt' && isAdmin && (
-            <UserManagementPage
-              users={persisted.users}
-              currentUser={currentUser}
-              onApproveUser={handleApproveUser}
-              onRejectUser={handleRejectUser}
-              onCreateSupabaseUser={
-                supabaseEnabled
-                  ? async (payload) => {
-                      try {
-                        const resp = await sbFetch('/api/supabase/admin/users', {
-                          method: 'POST',
-                          body: JSON.stringify(payload),
-                        });
-                        const { data, rawText, isJson } = await safeParseJsonResponse<{
-                          error?: string;
-                        }>(resp);
-                        if (!resp.ok || !isJson) {
-                          return {
-                            ok: false,
-                            error: extractSafeApiError(
-                              resp,
-                              data,
-                              rawText,
-                              'Failed to create user.'
-                            ),
-                          };
-                        }
-                        return { ok: true };
-                      } catch {
-                        return { ok: false, error: 'Unable to reach Supabase backend.' };
-                      }
-                    }
-                  : undefined
-              }
-              onResetSupabasePassword={
-                supabaseEnabled
-                  ? async (username, newPassword) => {
-                      try {
-                        const resp = await sbFetch(
-                          `/api/supabase/admin/users/${encodeURIComponent(username)}/password`,
-                          {
-                            method: 'PUT',
-                            body: JSON.stringify({ newPassword }),
+              {activePage === 'claimUpload' && (
+                <AdminClaimUploadPage
+                  portalRole={isAdmin ? 'admin' : 'user'}
+                  supabaseEnabled={supabaseEnabled}
+                  sbFetch={sbFetch}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
+
+              {activePage === 'nominalRollUpload' && isUnitStaff && (
+                <NominalRollUploadPage
+                  supabaseEnabled={supabaseEnabled}
+                  sbFetch={sbFetch}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
+
+              {activePage === 'adminSettings' && isAdmin && (
+                <AdminSettingsPage
+                  config={persisted.config}
+                  cghsMaster={persisted.cghsMaster}
+                  supabaseEnabled={supabaseEnabled}
+                  sbFetch={sbFetch}
+                  onSaveConfig={handleSaveConfig}
+                  onExportAllData={handleExportAllData}
+                  onRestoreBackup={handleRestoreBackup}
+                  onLogAudit={appendAudit}
+                  onToast={addToast}
+                />
+              )}
+
+              {activePage === 'userMgmt' && isUnitStaff && (
+                <UserManagementPage
+                  users={persisted.users}
+                  currentUser={currentUser}
+                  writerOnlyMode={!isAdmin}
+                  onApproveUser={handleApproveUser}
+                  onRejectUser={handleRejectUser}
+                  onCreateSupabaseUser={
+                    supabaseEnabled && isAdmin
+                      ? async (payload) => {
+                          try {
+                            const resp = await sbFetch('/api/supabase/admin/users', {
+                              method: 'POST',
+                              body: JSON.stringify(payload),
+                            });
+                            const { data, rawText, isJson } = await safeParseJsonResponse<{
+                              error?: string;
+                            }>(resp);
+                            if (!resp.ok || !isJson) {
+                              return {
+                                ok: false,
+                                error: extractSafeApiError(
+                                  resp,
+                                  data,
+                                  rawText,
+                                  'Failed to create user.'
+                                ),
+                              };
+                            }
+                            if (payload.role === 'writer') {
+                              notifyWriterContactsUpdated();
+                            }
+                            return { ok: true };
+                          } catch {
+                            return { ok: false, error: 'Unable to reach Supabase backend.' };
                           }
-                        );
-                        const { data, rawText, isJson } = await safeParseJsonResponse<{
-                          error?: string;
-                        }>(resp);
-                        if (!resp.ok || !isJson) {
-                          return {
-                            ok: false,
-                            error: extractSafeApiError(
-                              resp,
-                              data,
-                              rawText,
-                              'Failed to reset password.'
-                            ),
-                          };
                         }
-                        return { ok: true };
-                      } catch {
-                        return { ok: false, error: 'Unable to reach Supabase backend.' };
+                      : undefined
+                  }
+                  onResetSupabasePassword={
+                    supabaseEnabled && isAdmin
+                      ? async (username, newPassword) => {
+                          try {
+                            const resp = await sbFetch(
+                              `/api/supabase/admin/users/${encodeURIComponent(username)}/password`,
+                              {
+                                method: 'PUT',
+                                body: JSON.stringify({ newPassword }),
+                              }
+                            );
+                            const { data, rawText, isJson } = await safeParseJsonResponse<{
+                              error?: string;
+                            }>(resp);
+                            if (!resp.ok || !isJson) {
+                              return {
+                                ok: false,
+                                error: extractSafeApiError(
+                                  resp,
+                                  data,
+                                  rawText,
+                                  'Failed to reset password.'
+                                ),
+                              };
+                            }
+                            return { ok: true };
+                          } catch {
+                            return { ok: false, error: 'Unable to reach Supabase backend.' };
+                          }
+                        }
+                      : undefined
+                  }
+                  onUpdateUsers={(nextUsers, action, details, toastMsg) => {
+                    if (supabaseEnabled) {
+                      for (const nextU of nextUsers) {
+                        const prevU = persisted.users.find((u) => u.username === nextU.username);
+                        if (
+                          prevU &&
+                          (prevU.role !== nextU.role ||
+                            prevU.status !== nextU.status ||
+                            prevU.fullName !== nextU.fullName ||
+                            prevU.email !== nextU.email ||
+                            prevU.mobile !== nextU.mobile ||
+                            prevU.coy !== nextU.coy ||
+                            prevU.cisfNo !== nextU.cisfNo ||
+                            prevU.rank !== nextU.rank)
+                        ) {
+                          void sbFetch(
+                            `/api/supabase/admin/users/${encodeURIComponent(nextU.username)}`,
+                            {
+                              method: 'PUT',
+                              body: JSON.stringify({
+                                role: nextU.role,
+                                status: nextU.status,
+                                fullName: nextU.fullName,
+                                email: nextU.email,
+                                mobile: nextU.mobile,
+                                coy: nextU.coy,
+                                cisfNo: nextU.cisfNo,
+                                rank: nextU.rank,
+                              }),
+                            }
+                          )
+                            .then(() => {
+                              if (nextU.role === 'writer' || prevU.role === 'writer') {
+                                notifyWriterContactsUpdated();
+                              }
+                            })
+                            .catch(() => {});
+                        }
                       }
-                    }
-                  : undefined
-              }
-              onUpdateUsers={(nextUsers, action, details, toastMsg) => {
-                if (supabaseEnabled) {
-                  for (const nextU of nextUsers) {
-                    const prevU = persisted.users.find((u) => u.username === nextU.username);
-                    if (
-                      prevU &&
-                      (prevU.role !== nextU.role ||
-                        prevU.status !== nextU.status ||
-                        prevU.fullName !== nextU.fullName ||
-                        prevU.email !== nextU.email ||
-                        prevU.mobile !== nextU.mobile)
-                    ) {
-                      void sbFetch(
-                        `/api/supabase/admin/users/${encodeURIComponent(nextU.username)}`,
-                        {
-                          method: 'PUT',
-                          body: JSON.stringify({
-                            role: nextU.role,
-                            status: nextU.status,
-                            fullName: nextU.fullName,
-                            email: nextU.email,
-                            mobile: nextU.mobile,
-                          }),
+                      for (const prevU of persisted.users) {
+                        if (!nextUsers.some((u) => u.username === prevU.username)) {
+                          void sbFetch(
+                            `/api/supabase/admin/users/${encodeURIComponent(prevU.username)}`,
+                            { method: 'DELETE' }
+                          )
+                            .then(() => {
+                              if (prevU.role === 'writer') {
+                                notifyWriterContactsUpdated();
+                              }
+                            })
+                            .catch(() => {});
                         }
-                      ).catch(() => {});
+                      }
+                    } else {
+                      notifyWriterContactsUpdated();
                     }
-                  }
-                  for (const prevU of persisted.users) {
-                    if (!nextUsers.some((u) => u.username === prevU.username)) {
-                      void sbFetch(
-                        `/api/supabase/admin/users/${encodeURIComponent(prevU.username)}`,
-                        { method: 'DELETE' }
-                      ).catch(() => {});
+                    setPersisted((prev) => {
+                      if (!supabaseEnabled) savePersistedState({ users: nextUsers });
+                      return { ...prev, users: nextUsers };
+                    });
+                    appendAudit(action, details);
+                    addToast(toastMsg, 'success');
+                  }}
+                  onToast={addToast}
+                />
+              )}
+
+              {activePage === 'auditLog' && isAdmin && (
+                <AuditLogPage
+                  auditLog={persisted.auditLog}
+                  onClear={() => {
+                    if (supabaseEnabled) {
+                      addToast(
+                        'Audit logs are permanently retained in Supabase for compliance.',
+                        'info'
+                      );
+                      return;
                     }
-                  }
-                }
-                setPersisted((prev) => {
-                  if (!supabaseEnabled) savePersistedState({ users: nextUsers });
-                  return { ...prev, users: nextUsers };
-                });
-                appendAudit(action, details);
-                addToast(toastMsg, 'success');
-              }}
-              onToast={addToast}
-            />
-          )}
+                    setPersisted((prev) => {
+                      savePersistedState({ auditLog: [] });
+                      return { ...prev, auditLog: [] };
+                    });
+                    addToast('Audit log cleared.', 'info');
+                  }}
+                />
+              )}
 
-          {activePage === 'auditLog' && isAdmin && (
-            <AuditLogPage
-              auditLog={persisted.auditLog}
-              onClear={() => {
-                if (supabaseEnabled) {
-                  addToast(
-                    'Audit logs are permanently retained in Supabase for compliance.',
-                    'info'
-                  );
-                  return;
-                }
-                setPersisted((prev) => {
-                  savePersistedState({ auditLog: [] });
-                  return { ...prev, auditLog: [] };
-                });
-                addToast('Audit log cleared.', 'info');
-              }}
-            />
-          )}
+              {activePage === 'loginHistory' && isAdmin && (
+                <LoginHistoryPage loginHistory={persisted.loginHistory} />
+              )}
 
-          {activePage === 'loginHistory' && isAdmin && (
-            <LoginHistoryPage loginHistory={persisted.loginHistory} />
+              {activePage === 'myProfile' && !isAdmin && (
+                <AccountSettingsPage
+                  currentUser={currentUser}
+                  mode="profile"
+                  sessionTimeoutMinutes={persisted.config.sessionTimeout || 30}
+                  onNavigateSettings={() => handleNavigate('accountSettings')}
+                  onNavigateProfile={() => handleNavigate('myProfile')}
+                  onOpenChangePassword={() => setChangePwdOpen(true)}
+                  onSelfDeleteAccount={handleSelfDeleteAccount}
+                />
+              )}
+
+              {activePage === 'accountSettings' && !isAdmin && (
+                <AccountSettingsPage
+                  currentUser={currentUser}
+                  mode="settings"
+                  sessionTimeoutMinutes={persisted.config.sessionTimeout || 30}
+                  onNavigateSettings={() => handleNavigate('accountSettings')}
+                  onNavigateProfile={() => handleNavigate('myProfile')}
+                  onOpenChangePassword={() => setChangePwdOpen(true)}
+                  onSelfDeleteAccount={handleSelfDeleteAccount}
+                />
+              )}
+            </>
           )}
         </main>
       </div>
@@ -2411,6 +3801,98 @@ export default function App() {
         onExtend={extendSession}
         onLogout={() => performLogout(true)}
       />
+
+      {logoutConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setLogoutConfirmOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="logout-unsaved-warning-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5 bg-amber-50">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+              <h3
+                id="logout-unsaved-warning-title"
+                className="font-display text-sm font-bold text-slate-900"
+              >
+                {currentUser?.role === 'writer'
+                  ? 'Unsaved Medical Application Data'
+                  : 'Unsaved Medical Bill Audit Data'}
+              </h3>
+            </div>
+            <div className="p-5 text-xs text-slate-700 leading-relaxed">
+              {currentUser?.role === 'writer'
+                ? 'You have unsaved entries or claims in your Medical Application Entry form. Signing out now will discard this unsaved work.'
+                : 'You have unsaved changes or uploaded attachments in your New Bill Audit draft. Signing out now will discard unsaved work.'}
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setLogoutConfirmOpen(false)}
+                className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+              >
+                Stay &amp; Save Draft
+              </button>
+              <button
+                type="button"
+                onClick={() => performLogout(false)}
+                className="px-3.5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg"
+              >
+                Discard &amp; Logout
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDiscardBillLoadId && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPendingDiscardBillLoadId(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bill-overwrite-warning-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5 bg-amber-50">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+              <h3
+                id="bill-overwrite-warning-title"
+                className="font-display text-sm font-bold text-slate-900"
+              >
+                Replace Active Audit Draft?
+              </h3>
+            </div>
+            <div className="p-5 text-xs text-slate-700 leading-relaxed">
+              You have unsaved changes in your current New Bill Audit draft. Loading another bill for editing will replace your current draft.
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDiscardBillLoadId(null)}
+                className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+              >
+                Keep Current Draft
+              </button>
+              <button
+                type="button"
+                onClick={() => applyLoadedBillForEdit(pendingDiscardBillLoadId)}
+                className="px-3.5 py-2 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+              >
+                Discard &amp; Load Bill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
