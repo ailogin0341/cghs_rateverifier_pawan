@@ -142,23 +142,34 @@ CREATE OR REPLACE FUNCTION public.protect_writer_export_batches()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
+DECLARE
+  v_allow_unimported_cleanup BOOLEAN :=
+    COALESCE(current_setting('cisf.allow_unimported_claim_delete', true), '') = 'on';
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    RAISE EXCEPTION 'Export batch records cannot be deleted.';
-  END IF;
-
   IF OLD.status = 'confirmed' THEN
     RAISE EXCEPTION 'Confirmed export batches are locked and cannot be modified.';
   END IF;
 
+  IF TG_OP = 'DELETE' THEN
+    IF v_allow_unimported_cleanup AND OLD.status = 'pending_confirmation' THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'Export batch records cannot be deleted.';
+  END IF;
+
   IF NEW.id IS DISTINCT FROM OLD.id
     OR NEW.batch_code IS DISTINCT FROM OLD.batch_code
-    OR NEW.record_count IS DISTINCT FROM OLD.record_count
-    OR NEW.total_amount IS DISTINCT FROM OLD.total_amount
-    OR NEW.claim_ids IS DISTINCT FROM OLD.claim_ids
     OR NEW.exported_by IS DISTINCT FROM OLD.exported_by
     OR NEW.exported_at IS DISTINCT FROM OLD.exported_at
   THEN
+    RAISE EXCEPTION 'Export batch identifiers, claim list, and snapshot fields are immutable.';
+  END IF;
+
+  IF (
+    NEW.record_count IS DISTINCT FROM OLD.record_count
+    OR NEW.total_amount IS DISTINCT FROM OLD.total_amount
+    OR NEW.claim_ids IS DISTINCT FROM OLD.claim_ids
+  ) AND NOT (v_allow_unimported_cleanup AND OLD.status = 'pending_confirmation' AND NEW.status = 'pending_confirmation') THEN
     RAISE EXCEPTION 'Export batch identifiers, claim list, and snapshot fields are immutable.';
   END IF;
 
@@ -206,13 +217,19 @@ CREATE OR REPLACE FUNCTION public.protect_writer_exported_claims()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
+DECLARE
+  v_allow_unimported_cleanup BOOLEAN :=
+    COALESCE(current_setting('cisf.allow_unimported_claim_delete', true), '') = 'on';
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    RAISE EXCEPTION 'Exported claim tracking records cannot be deleted.';
-  END IF;
-
   IF OLD.import_status = 'confirmed' THEN
     RAISE EXCEPTION 'Confirmed imported claims are locked and cannot be modified.';
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    IF v_allow_unimported_cleanup AND OLD.import_status = 'exported_pending' THEN
+      RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'Exported claim tracking records cannot be deleted.';
   END IF;
 
   IF NEW.claim_id IS DISTINCT FROM OLD.claim_id
@@ -248,15 +265,18 @@ CREATE OR REPLACE FUNCTION public.protect_accepted_writer_claims()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
+DECLARE
+  v_allow_unimported_cleanup BOOLEAN :=
+    COALESCE(current_setting('cisf.allow_unimported_claim_delete', true), '') = 'on';
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    IF OLD.status = 'Accepted' THEN
+    IF OLD.status = 'Accepted' AND NOT v_allow_unimported_cleanup THEN
       RAISE EXCEPTION 'Accepted medical claim applications cannot be deleted.';
     END IF;
     RETURN OLD;
   END IF;
 
-  IF OLD.status = 'Accepted' THEN
+  IF OLD.status = 'Accepted' AND NOT v_allow_unimported_cleanup THEN
     IF NEW.id IS DISTINCT FROM OLD.id
       OR NEW.status IS DISTINCT FROM OLD.status
       OR NEW.claim_items IS DISTINCT FROM OLD.claim_items

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
+  Building2,
   Calculator,
   ChevronLeft,
   ChevronRight,
@@ -24,6 +26,7 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldCheck,
   SquarePen,
   Stethoscope,
   User as UserIcon,
@@ -68,6 +71,10 @@ import { MasterImportPage } from './components/MasterImportPage';
 import { MobileScannerPage } from './components/MobileScannerPage';
 import { AuditDraft, NewAuditPage } from './components/NewAuditPage';
 import { NominalRollUploadPage } from './components/NominalRollUploadPage';
+import {
+  type MonitoringSubPage,
+  PortalMonitoringPage,
+} from './components/PortalMonitoringPage';
 import { RateMasterPage } from './components/RateMasterPage';
 import { ToastContainer } from './components/ToastContainer';
 import { UserDashboardPage } from './components/UserDashboardPage';
@@ -98,6 +105,7 @@ import {
   ToastMessage,
   ToastType,
   User,
+  UserStatus,
   WriterClaimSubmission,
 } from './types/cghs';
 import { extractSafeApiError, safeParseJsonResponse } from './utils/safeJson';
@@ -175,7 +183,7 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGr
   },
   allBills: { title: 'All Audit Records', subtitle: 'View all audited bills across users' },
   rateMaster: { title: 'CGHS Rate Master', subtitle: 'Search and browse CGHS rates' },
-  masterImport: { title: 'Import Master Data', subtitle: 'Upload CGHS master Excel' },
+  masterImport: { title: 'Import Master', subtitle: 'Upload CGHS master Excel' },
   claimUpload: {
     title: 'Claim Register Upload',
     subtitle: 'Upload, preview & manage Excel medical claim registers',
@@ -186,7 +194,7 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGr
   },
   coyNominalRollUpload: {
     title: 'Coy-wise Nominal Roll Upload',
-    subtitle: 'Map personnel Coy postings, reconcile unmatched CISF Nos. & register New Arrivals (HQrs Writer)',
+    subtitle: 'Map personnel Coy postings, reconcile unmatched CISF Nos. & register New Arrivals',
     breadcrumbGroup: 'ADMINISTRATIVE TOOLS',
   },
   coyMedicalClaimStatus: {
@@ -208,6 +216,26 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGr
   userMgmt: { title: 'User Management', subtitle: 'Manage system users and roles' },
   auditLog: { title: 'Audit Log', subtitle: 'System activity trail' },
   loginHistory: { title: 'Login History', subtitle: 'All authentication attempts' },
+  monitoringOverview: {
+    title: 'Usage Overview',
+    subtitle: 'Public portal access volume, unique personnel, and device utilization (IST)',
+  },
+  monitoringPersonnelHistory: {
+    title: 'Personnel Access History',
+    subtitle: 'Per-personnel portal check counts, detailed views, and IST activity timelines',
+  },
+  monitoringCoyUtilization: {
+    title: 'Coy-wise Utilization',
+    subtitle: 'Company-level portal adoption compared against Coy-wise Nominal Roll strength',
+  },
+  monitoringSecurityLogs: {
+    title: 'Security & Verification Logs',
+    subtitle: 'Verified vs failed verification attempts and read-only lockout status',
+  },
+  monitoringMisReports: {
+    title: 'MIS Reports',
+    subtitle: 'Filterable Management Information System reports with Excel export & print view',
+  },
 };
 
 function getUserBreadcrumbGroup(page: AppPage): string | undefined {
@@ -222,6 +250,7 @@ function getUserBreadcrumbGroup(page: AppPage): string | undefined {
     case 'claimUpload':
       return 'CLAIM MANAGEMENT';
     case 'nominalRollUpload':
+    case 'coyNominalRollUpload':
     case 'userMgmt':
       return 'PERSONNEL & WRITERS';
     case 'rateMaster':
@@ -234,12 +263,53 @@ function getUserBreadcrumbGroup(page: AppPage): string | undefined {
   }
 }
 
+function getAdminBreadcrumbGroup(page: AppPage): string | undefined {
+  switch (page) {
+    case 'dashboard':
+      return 'CONTROL CENTRE';
+    case 'newAudit':
+    case 'billHistory':
+    case 'allBills':
+    case 'wardCalculator':
+      return 'MEDICAL BILL AUDIT';
+    case 'forwardedApplications':
+    case 'claimUpload':
+      return 'CLAIM MANAGEMENT';
+    case 'nominalRollUpload':
+    case 'coyNominalRollUpload':
+    case 'userMgmt':
+      return 'PERSONNEL MANAGEMENT';
+    case 'rateMaster':
+    case 'masterImport':
+      return 'CGHS RATE MANAGEMENT';
+    case 'adminSettings':
+    case 'auditLog':
+    case 'loginHistory':
+      return 'SYSTEM ADMINISTRATION';
+    case 'monitoringOverview':
+    case 'monitoringPersonnelHistory':
+    case 'monitoringCoyUtilization':
+    case 'monitoringSecurityLogs':
+    case 'monitoringMisReports':
+      return 'MONITORING & ANALYTICS';
+    case 'myProfile':
+      return 'ACCOUNT';
+    default:
+      return undefined;
+  }
+}
+
 const ADMIN_ONLY_PAGES: AppPage[] = [
   'masterImport',
   'allBills',
   'adminSettings',
   'auditLog',
   'loginHistory',
+  'monitoringOverview',
+  'monitoringPersonnelHistory',
+  'monitoringCoyUtilization',
+  'monitoringSecurityLogs',
+  'monitoringMisReports',
 ];
 
 function isHqrsCoyClient(coy?: string | null): boolean {
@@ -294,6 +364,12 @@ export default function App() {
     filter: ConsolidatedStatusFilter;
     key: number;
   }>({ filter: 'All', key: 0 });
+  const [userMgmtStatusDeepLink, setUserMgmtStatusDeepLink] = useState<{
+    filter: 'all' | UserStatus;
+    key: number;
+  }>({ filter: 'all', key: 0 });
+  const [adminSettingsDirty, setAdminSettingsDirty] = useState(false);
+  const [pendingAdminLeaveNav, setPendingAdminLeaveNav] = useState<AppPage | 'logout' | null>(null);
   const [pendingDiscardBillLoadId, setPendingDiscardBillLoadId] = useState<string | null>(null);
 
   const lastActivityRef = useRef<number>(Date.now());
@@ -493,7 +569,9 @@ export default function App() {
   });
 
   const hasUnsavedAuditDraft = React.useMemo(() => {
-    if (!currentUser || currentUser.role !== 'user') return false;
+    if (!currentUser || (currentUser.role !== 'user' && currentUser.role !== 'admin')) {
+      return false;
+    }
     const textOnlyDraft: AuditDraft = { ...draft, files: [] };
     const serialized = JSON.stringify(textOnlyDraft);
     const baseline = JSON.stringify(INITIAL_DRAFT);
@@ -506,7 +584,8 @@ export default function App() {
   useEffect(() => {
     const shouldWarnUnload =
       (currentUser?.role === 'writer' && writerWorkspace.hasUnsavedChanges) ||
-      (currentUser?.role === 'user' && hasUnsavedAuditDraft);
+      ((currentUser?.role === 'user' || currentUser?.role === 'admin') && hasUnsavedAuditDraft) ||
+      (currentUser?.role === 'admin' && activePage === 'adminSettings' && adminSettingsDirty);
     if (!shouldWarnUnload) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -514,7 +593,13 @@ export default function App() {
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [currentUser?.role, writerWorkspace.hasUnsavedChanges, hasUnsavedAuditDraft]);
+  }, [
+    currentUser?.role,
+    writerWorkspace.hasUnsavedChanges,
+    hasUnsavedAuditDraft,
+    activePage,
+    adminSettingsDirty,
+  ]);
 
   const hydrateRatesInBackground = useCallback(async (accessToken: string) => {
     try {
@@ -887,6 +972,9 @@ export default function App() {
       setDraftSessionId((n) => n + 1);
       setWardCalcDraft(INITIAL_WARD_CALCULATOR_DRAFT);
       setForwardedStatusDeepLink({ filter: 'All', key: 0 });
+      setUserMgmtStatusDeepLink({ filter: 'all', key: 0 });
+      setAdminSettingsDirty(false);
+      setPendingAdminLeaveNav(null);
       setPendingDiscardBillLoadId(null);
       setPendingRememberMe(false);
       setSessionWarningOpen(false);
@@ -905,14 +993,29 @@ export default function App() {
 
   const requestLogout = useCallback(() => {
     if (
+      currentUser?.role === 'admin' &&
+      activePage === 'adminSettings' &&
+      adminSettingsDirty
+    ) {
+      setPendingAdminLeaveNav('logout');
+      return;
+    }
+    if (
       (currentUser?.role === 'writer' && writerWorkspace.hasUnsavedChanges) ||
-      (currentUser?.role === 'user' && hasUnsavedAuditDraft)
+      ((currentUser?.role === 'user' || currentUser?.role === 'admin') && hasUnsavedAuditDraft)
     ) {
       setLogoutConfirmOpen(true);
       return;
     }
     performLogout(false);
-  }, [currentUser?.role, writerWorkspace.hasUnsavedChanges, hasUnsavedAuditDraft, performLogout]);
+  }, [
+    currentUser?.role,
+    activePage,
+    adminSettingsDirty,
+    writerWorkspace.hasUnsavedChanges,
+    hasUnsavedAuditDraft,
+    performLogout,
+  ]);
 
   const persistDraftWithRetry = useCallback(
     async (draftPayload: AuditDraft): Promise<boolean> => {
@@ -2007,11 +2110,24 @@ export default function App() {
       page === 'writerDashboard' ||
       page === 'writerDrafts' ||
       page === 'writerForwarded' ||
-      page === 'coyNominalRollUpload' ||
       page === 'coyMedicalClaimStatus'
     ) {
       addToast('This section is reserved exclusively for authorized Company Writers.', 'error');
       appendAudit('ACCESS_DENIED', `Non-writer attempted access to ${page}`);
+      return;
+    }
+
+    if (
+      page === 'coyNominalRollUpload' &&
+      (!currentUser ||
+        currentUser.status !== 'active' ||
+        (currentUser.role !== 'admin' && currentUser.role !== 'user' && !isActiveApprovedHqrsWriter))
+    ) {
+      addToast(
+        'Coy-wise Nominal Roll Upload is restricted to Administrators, approved Users, and approved HQrs Writers.',
+        'error'
+      );
+      appendAudit('ACCESS_DENIED', 'Unauthorized access attempt to coyNominalRollUpload');
       return;
     }
 
@@ -2026,12 +2142,57 @@ export default function App() {
       appendAudit('ACCESS_DENIED', `Attempted access to ${page}`);
       return;
     }
+    if (
+      currentUser?.role === 'admin' &&
+      activePage === 'adminSettings' &&
+      adminSettingsDirty &&
+      page !== 'adminSettings'
+    ) {
+      setPendingAdminLeaveNav(page);
+      setSidebarOpen(false);
+      return;
+    }
     if (page === 'forwardedApplications') {
       setForwardedStatusDeepLink({ filter: 'All', key: Date.now() });
+    }
+    if (page === 'userMgmt') {
+      setUserMgmtStatusDeepLink({
+        filter: currentUser?.role === 'admin' ? 'all' : 'pending',
+        key: Date.now(),
+      });
+    }
+    if (page !== 'adminSettings') {
+      setAdminSettingsDirty(false);
     }
     setActivePage(page);
     setSidebarOpen(false);
     if (page === 'forwardedApplications' || page === 'dashboard') {
+      void loadForwardedClaims(forwardedClaims.length > 0);
+    }
+  };
+
+  const confirmLeaveAdminSettings = () => {
+    const target = pendingAdminLeaveNav;
+    setPendingAdminLeaveNav(null);
+    setAdminSettingsDirty(false);
+    if (!target) return;
+    if (target === 'logout') {
+      if (hasUnsavedAuditDraft) {
+        setLogoutConfirmOpen(true);
+      } else {
+        performLogout(false);
+      }
+      return;
+    }
+    if (target === 'forwardedApplications') {
+      setForwardedStatusDeepLink({ filter: 'All', key: Date.now() });
+    }
+    if (target === 'userMgmt') {
+      setUserMgmtStatusDeepLink({ filter: 'all', key: Date.now() });
+    }
+    setActivePage(target);
+    setSidebarOpen(false);
+    if (target === 'forwardedApplications' || target === 'dashboard') {
       void loadForwardedClaims(forwardedClaims.length > 0);
     }
   };
@@ -2042,6 +2203,13 @@ export default function App() {
     setActivePage('forwardedApplications');
     setSidebarOpen(false);
     void loadForwardedClaims(forwardedClaims.length > 0);
+  };
+
+  const openUserMgmtWithFilter = (statusFilter: 'all' | UserStatus) => {
+    if (currentUser?.role !== 'admin') return;
+    setUserMgmtStatusDeepLink({ filter: statusFilter, key: Date.now() });
+    setActivePage('userMgmt');
+    setSidebarOpen(false);
   };
 
   const handleReviewUserApproval = async (
@@ -2300,7 +2468,7 @@ export default function App() {
 
   const handleLoadBillForEdit = (billId: string) => {
     if (
-      currentUser?.role === 'user' &&
+      (currentUser?.role === 'user' || currentUser?.role === 'admin') &&
       hasUnsavedAuditDraft &&
       draft.editingBillId !== billId
     ) {
@@ -2668,7 +2836,7 @@ export default function App() {
 
       {/* Sidebar */}
       <aside
-        className={`w-64 ${sidebarCollapsed ? 'md:w-16' : 'md:w-64'} bg-slate-900 text-white flex flex-col fixed inset-y-0 left-0 z-30 border-r border-slate-800 transition-all duration-200 md:translate-x-0 ${
+        className={`w-64 ${sidebarCollapsed ? 'md:w-16' : 'md:w-64'} bg-slate-900 text-white flex flex-col fixed inset-y-0 left-0 z-30 border-r border-slate-800 transition-all duration-200 md:translate-x-0 print:hidden ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
@@ -2681,7 +2849,11 @@ export default function App() {
               <div className={`min-w-0 ${sidebarCollapsed ? 'md:hidden' : ''}`}>
                 <div className="font-display font-bold text-sm truncate">CISF CGHS Audit</div>
                 <div className="text-[11px] text-slate-400 truncate">
-                  {isWriter ? 'Company Writer Cell' : 'Reimbursement Cell'}
+                  {isWriter
+                    ? 'Company Writer Cell'
+                    : isAdmin
+                      ? 'Administration Cell'
+                      : 'Reimbursement Cell'}
                 </div>
               </div>
             )}
@@ -2981,6 +3153,19 @@ export default function App() {
                   Nominal Roll Upload
                 </span>
               </button>
+              {currentUser.status === 'active' && (
+                <button
+                  type="button"
+                  title="Coy-wise Nominal Roll Upload"
+                  onClick={() => handleNavigate('coyNominalRollUpload')}
+                  className={navItemClass('coyNominalRollUpload')}
+                >
+                  <Building2 className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    Coy-wise Nominal Roll Upload
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 title="Writer Approvals"
@@ -3065,164 +3250,349 @@ export default function App() {
           ) : (
             <>
               <div
-                className={`px-3 pt-2 pb-1 text-[11px] font-semibold text-slate-500 ${
+                className={`px-3 pt-2 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
                   sidebarCollapsed ? 'md:hidden' : ''
                 }`}
               >
-                Workspace
+                CONTROL CENTRE
               </div>
               <button
                 type="button"
+                title="Dashboard"
                 onClick={() => handleNavigate('dashboard')}
                 className={navItemClass('dashboard')}
               >
                 <LayoutDashboard className="w-4 h-4 shrink-0" />
-                <span className={sidebarCollapsed ? 'md:hidden' : ''}>Dashboard</span>
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Dashboard
+                </span>
               </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                MEDICAL BILL AUDIT
+              </div>
               <button
                 type="button"
+                title="New Bill Audit"
                 onClick={() => handleNavigate('newAudit')}
                 className={navItemClass('newAudit')}
               >
                 <Stethoscope className="w-4 h-4 shrink-0" />
-                <span className={sidebarCollapsed ? 'md:hidden' : ''}>New Bill Audit</span>
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  New Bill Audit
+                </span>
               </button>
               <button
                 type="button"
+                title="My Bill History"
                 onClick={() => handleNavigate('billHistory')}
                 className={navItemClass('billHistory')}
               >
                 <History className="w-4 h-4 shrink-0" />
-                <span className={sidebarCollapsed ? 'md:hidden' : ''}>My Bill History</span>
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  My Bill History
+                </span>
+              </button>
+              <button
+                type="button"
+                title="All Audit Records"
+                onClick={() => handleNavigate('allBills')}
+                className={navItemClass('allBills')}
+              >
+                <FolderOpen className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  All Audit Records
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Ward Entitlement Calculator"
+                onClick={() => handleNavigate('wardCalculator')}
+                className={navItemClass('wardCalculator')}
+              >
+                <Calculator className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Ward Entitlement Calculator
+                </span>
               </button>
 
               <div
-                className={`px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500 ${
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
                   sidebarCollapsed ? 'md:hidden' : ''
                 }`}
               >
-                Rate Master
+                CLAIM MANAGEMENT
               </div>
               <button
                 type="button"
+                title="Forwarded Applications"
+                onClick={() => handleNavigate('forwardedApplications')}
+                className={`${navItemClass('forwardedApplications')} ${sidebarCollapsed ? '' : 'justify-between'}`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Inbox className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    Forwarded Applications
+                  </span>
+                </span>
+                {pendingForwardedCount > 0 && (
+                  <span
+                    className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    {pendingForwardedCount}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                title="Claim Register Upload"
+                onClick={() => handleNavigate('claimUpload')}
+                className={navItemClass('claimUpload')}
+              >
+                <FileCheck2 className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Claim Register Upload
+                </span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                PERSONNEL MANAGEMENT
+              </div>
+              <button
+                type="button"
+                title="Nominal Roll Upload"
+                onClick={() => handleNavigate('nominalRollUpload')}
+                className={navItemClass('nominalRollUpload')}
+              >
+                <ClipboardCheck className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Nominal Roll Upload
+                </span>
+              </button>
+              {currentUser.status === 'active' && (
+                <button
+                  type="button"
+                  title="Coy-wise Nominal Roll Upload"
+                  onClick={() => handleNavigate('coyNominalRollUpload')}
+                  className={navItemClass('coyNominalRollUpload')}
+                >
+                  <Building2 className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    Coy-wise Nominal Roll Upload
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                title="User Management"
+                onClick={() => handleNavigate('userMgmt')}
+                className={`${navItemClass('userMgmt')} ${sidebarCollapsed ? '' : 'justify-between'}`}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Users className="w-4 h-4 shrink-0" />
+                  <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                    User Management
+                  </span>
+                </span>
+                {pendingApprovalCount > 0 && (
+                  <span
+                    className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    {pendingApprovalCount}
+                  </span>
+                )}
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                CGHS RATE MANAGEMENT
+              </div>
+              <button
+                type="button"
+                title="CGHS Rate Master"
                 onClick={() => handleNavigate('rateMaster')}
                 className={navItemClass('rateMaster')}
               >
                 <Search className="w-4 h-4 shrink-0" />
-                <span className={sidebarCollapsed ? 'md:hidden' : ''}>CGHS Rate Master</span>
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  CGHS Rate Master
+                </span>
               </button>
               <button
                 type="button"
+                title="Import Master"
                 onClick={() => handleNavigate('masterImport')}
                 className={navItemClass('masterImport')}
               >
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
-                <span className={sidebarCollapsed ? 'md:hidden' : ''}>Import Master</span>
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Import Master
+                </span>
               </button>
 
-              {isAdmin && (
-                <>
-                  <div
-                    className={`px-3 pt-4 pb-1 text-[11px] font-semibold text-slate-500 ${
-                      sidebarCollapsed ? 'md:hidden' : ''
-                    }`}
-                  >
-                    Administration
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('claimUpload')}
-                    className={navItemClass('claimUpload')}
-                  >
-                    <FileCheck2 className="w-4 h-4 shrink-0" />
-                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>
-                      Claim Register Upload
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('nominalRollUpload')}
-                    className={navItemClass('nominalRollUpload')}
-                  >
-                    <ClipboardCheck className="w-4 h-4 shrink-0" />
-                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>
-                      Nominal Roll Upload
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('allBills')}
-                    className={navItemClass('allBills')}
-                  >
-                    <FolderOpen className="w-4 h-4 shrink-0" />
-                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>All Audit Records</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('adminSettings')}
-                    className={navItemClass('adminSettings')}
-                  >
-                    <Cog className="w-4 h-4 shrink-0" />
-                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>Admin Settings</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('forwardedApplications')}
-                    className={`${navItemClass('forwardedApplications')} ${sidebarCollapsed ? '' : 'justify-between'}`}
-                  >
-                    <span className="flex items-center gap-3 min-w-0">
-                      <Inbox className="w-4 h-4 shrink-0" />
-                      <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
-                        Forwarded Applications
-                      </span>
-                    </span>
-                    {pendingForwardedCount > 0 && (
-                      <span
-                        className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums shrink-0 ${
-                          sidebarCollapsed ? 'md:hidden' : ''
-                        }`}
-                      >
-                        {pendingForwardedCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('userMgmt')}
-                    className={`${navItemClass('userMgmt')} ${sidebarCollapsed ? '' : 'justify-between'}`}
-                  >
-                    <span className="flex items-center gap-3 min-w-0">
-                      <Users className="w-4 h-4 shrink-0" />
-                      <span className={sidebarCollapsed ? 'md:hidden' : ''}>User Management</span>
-                    </span>
-                    {pendingApprovalCount > 0 && (
-                      <span
-                        className={`text-[11px] font-bold bg-amber-500 text-slate-950 px-1.5 py-0.5 rounded tabular-nums ${
-                          sidebarCollapsed ? 'md:hidden' : ''
-                        }`}
-                      >
-                        {pendingApprovalCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('auditLog')}
-                    className={navItemClass('auditLog')}
-                  >
-                    <ClipboardList className="w-4 h-4 shrink-0" />
-                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>Audit Log</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate('loginHistory')}
-                    className={navItemClass('loginHistory')}
-                  >
-                    <LogIn className="w-4 h-4 shrink-0" />
-                    <span className={sidebarCollapsed ? 'md:hidden' : ''}>Login History</span>
-                  </button>
-                </>
-              )}
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                SYSTEM ADMINISTRATION
+              </div>
+              <button
+                type="button"
+                title="Admin Settings"
+                onClick={() => handleNavigate('adminSettings')}
+                className={navItemClass('adminSettings')}
+              >
+                <Cog className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Admin Settings
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Audit Log"
+                onClick={() => handleNavigate('auditLog')}
+                className={navItemClass('auditLog')}
+              >
+                <ClipboardList className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Audit Log
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Login History"
+                onClick={() => handleNavigate('loginHistory')}
+                className={navItemClass('loginHistory')}
+              >
+                <LogIn className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Login History
+                </span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                MONITORING &amp; ANALYTICS
+              </div>
+              <button
+                type="button"
+                title="Usage Overview"
+                onClick={() => handleNavigate('monitoringOverview')}
+                className={navItemClass('monitoringOverview')}
+              >
+                <Activity className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Usage Overview
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Personnel Access History"
+                onClick={() => handleNavigate('monitoringPersonnelHistory')}
+                className={navItemClass('monitoringPersonnelHistory')}
+              >
+                <History className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Personnel Access History
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Coy-wise Utilization"
+                onClick={() => handleNavigate('monitoringCoyUtilization')}
+                className={navItemClass('monitoringCoyUtilization')}
+              >
+                <Building2 className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Coy-wise Utilization
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Security & Verification Logs"
+                onClick={() => handleNavigate('monitoringSecurityLogs')}
+                className={navItemClass('monitoringSecurityLogs')}
+              >
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Security &amp; Verification Logs
+                </span>
+              </button>
+              <button
+                type="button"
+                title="MIS Reports"
+                onClick={() => handleNavigate('monitoringMisReports')}
+                className={navItemClass('monitoringMisReports')}
+              >
+                <BarChart3 className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  MIS Reports
+                </span>
+              </button>
+
+              <div
+                className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                  sidebarCollapsed ? 'md:hidden' : ''
+                }`}
+              >
+                ACCOUNT
+              </div>
+              <button
+                type="button"
+                title="My Profile"
+                onClick={() => handleNavigate('myProfile')}
+                className={navItemClass('myProfile')}
+              >
+                <UserIcon className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  My Profile
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Change Password"
+                onClick={() => {
+                  setSidebarOpen(false);
+                  setChangePwdOpen(true);
+                }}
+                className={`w-full flex items-center ${sidebarCollapsed ? 'md:justify-center md:px-2' : 'gap-3 px-3.5'} py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors text-left text-slate-300 hover:bg-slate-800 hover:text-white`}
+              >
+                <KeyRound className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Change Password
+                </span>
+              </button>
+              <button
+                type="button"
+                title="Sign Out"
+                onClick={() => {
+                  setSidebarOpen(false);
+                  requestLogout();
+                }}
+                className={`w-full flex items-center ${sidebarCollapsed ? 'md:justify-center md:px-2' : 'gap-3 px-3.5'} py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors text-left text-slate-300 hover:bg-red-700/80 hover:text-white`}
+              >
+                <LogOut className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>Sign Out</span>
+              </button>
             </>
           )}
         </nav>
@@ -3285,11 +3655,11 @@ export default function App() {
 
       {/* Main Content */}
       <div
-        className={`flex-1 min-w-0 flex flex-col transition-all duration-200 ${
+        className={`flex-1 min-w-0 flex flex-col transition-all duration-200 print:ml-0 ${
           sidebarCollapsed ? 'md:ml-16' : 'md:ml-64'
         }`}
       >
-        <header className="bg-white border-b border-slate-200 sticky top-0 z-20 px-4 sm:px-6 py-3 flex items-center justify-between flex-wrap gap-3">
+        <header className="bg-white border-b border-slate-200 sticky top-0 z-20 px-4 sm:px-6 py-3 flex items-center justify-between flex-wrap gap-3 print:hidden">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -3313,6 +3683,14 @@ export default function App() {
                     {activePage === 'userMgmt'
                       ? 'Writer Approvals'
                       : PAGE_META[activePage]?.title || 'Dashboard'}
+                  </span>
+                </div>
+              )}
+              {isAdmin && getAdminBreadcrumbGroup(activePage) && (
+                <div className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase truncate">
+                  {getAdminBreadcrumbGroup(activePage)} /{' '}
+                  <span className="text-slate-700">
+                    {PAGE_META[activePage]?.title || 'Dashboard'}
                   </span>
                 </div>
               )}
@@ -3442,16 +3820,15 @@ export default function App() {
                     currentUser={currentUser}
                     bills={persisted.bills}
                     masterCount={persisted.cghsMaster.length}
-                    config={persisted.config}
                     users={persisted.users}
+                    forwardedClaims={forwardedClaims}
+                    auditLogCount={persisted.auditLog.length}
+                    loginHistoryCount={persisted.loginHistory.length}
                     supabaseEnabled={supabaseEnabled}
                     sbFetch={sbFetch}
-                    onApproveUser={isUnitStaff ? handleApproveUser : undefined}
-                    onRejectUser={isUnitStaff ? handleRejectUser : undefined}
                     onNavigate={handleNavigate}
-                    onLoadBillForEdit={handleLoadBillForEdit}
-                    onLogAudit={appendAudit}
-                    onToast={addToast}
+                    onOpenForwardedWithFilter={openForwardedWithFilter}
+                    onOpenUserMgmtWithFilter={openUserMgmtWithFilter}
                   />
                 ) : (
                   <UserDashboardPage
@@ -3492,6 +3869,18 @@ export default function App() {
                           : [updatedClaim, ...prev]
                       )
                     );
+                  }}
+                  onClaimDeleted={(applicationId, updatedClaim) => {
+                    setForwardedClaims((prev) =>
+                      updatedClaim
+                        ? dedupeForwardedClaims(
+                            prev.some((c) => c.id === applicationId)
+                              ? prev.map((c) => (c.id === applicationId ? updatedClaim : c))
+                              : [updatedClaim, ...prev]
+                          )
+                        : prev.filter((c) => c.id !== applicationId)
+                    );
+                    void loadForwardedClaims(true);
                   }}
                   onLogAudit={appendAudit}
                   onToast={addToast}
@@ -3577,6 +3966,18 @@ export default function App() {
                 />
               )}
 
+              {activePage === 'coyNominalRollUpload' &&
+                isUnitStaff &&
+                currentUser.status === 'active' && (
+                  <CoyNominalRollUploadPage
+                    currentUser={currentUser}
+                    supabaseEnabled={supabaseEnabled}
+                    sbFetch={sbFetch}
+                    onLogAudit={appendAudit}
+                    onToast={addToast}
+                  />
+                )}
+
               {activePage === 'adminSettings' && isAdmin && (
                 <AdminSettingsPage
                   config={persisted.config}
@@ -3588,6 +3989,7 @@ export default function App() {
                   onRestoreBackup={handleRestoreBackup}
                   onLogAudit={appendAudit}
                   onToast={addToast}
+                  onDirtyChange={setAdminSettingsDirty}
                 />
               )}
 
@@ -3596,6 +3998,8 @@ export default function App() {
                   users={persisted.users}
                   currentUser={currentUser}
                   writerOnlyMode={!isAdmin}
+                  initialStatusFilter={isAdmin ? userMgmtStatusDeepLink.filter : 'pending'}
+                  statusFilterTrigger={isAdmin ? userMgmtStatusDeepLink.key : undefined}
                   onApproveUser={handleApproveUser}
                   onRejectUser={handleRejectUser}
                   onCreateSupabaseUser={
@@ -3753,7 +4157,22 @@ export default function App() {
                 <LoginHistoryPage loginHistory={persisted.loginHistory} />
               )}
 
-              {activePage === 'myProfile' && !isAdmin && (
+              {isAdmin &&
+                (activePage === 'monitoringOverview' ||
+                  activePage === 'monitoringPersonnelHistory' ||
+                  activePage === 'monitoringCoyUtilization' ||
+                  activePage === 'monitoringSecurityLogs' ||
+                  activePage === 'monitoringMisReports') && (
+                  <PortalMonitoringPage
+                    activeSubPage={activePage as MonitoringSubPage}
+                    supabaseEnabled={supabaseEnabled}
+                    sbFetch={sbFetch}
+                    onNavigate={handleNavigate}
+                    onToast={addToast}
+                  />
+                )}
+
+              {activePage === 'myProfile' && (
                 <AccountSettingsPage
                   currentUser={currentUser}
                   mode="profile"
@@ -3888,6 +4307,49 @@ export default function App() {
                 className="px-3.5 py-2 text-xs font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
               >
                 Discard &amp; Load Bill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {pendingAdminLeaveNav && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPendingAdminLeaveNav(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-settings-unsaved-warning-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2.5 bg-amber-50">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+              <h3
+                id="admin-settings-unsaved-warning-title"
+                className="font-display text-sm font-bold text-slate-900"
+              >
+                Unsaved Admin Settings Changes
+              </h3>
+            </div>
+            <div className="p-5 text-xs text-slate-700 leading-relaxed">
+              You have unsaved configuration edits in Admin Settings. Leaving this page now will discard those unsaved changes.
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingAdminLeaveNav(null)}
+                className="px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+              >
+                Stay &amp; Save
+              </button>
+              <button
+                type="button"
+                onClick={confirmLeaveAdminSettings}
+                className="px-3.5 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-lg"
+              >
+                Discard &amp; Continue
               </button>
             </div>
           </div>

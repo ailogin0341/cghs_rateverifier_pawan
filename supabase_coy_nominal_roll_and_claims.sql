@@ -272,7 +272,7 @@ BEGIN
 END;
 $$;
 
--- 5. Atomic Coy-wise Nominal Roll Batch Upsert (HQrs Writer Only)
+-- 5. Atomic Coy-wise Nominal Roll Batch Upsert (Admin, Approved Users & Approved HQrs Writers)
 --    - Preserves existing verified Rank, Name, account_hash & masked_account for matched personnel.
 --    - Updates Coy mapping automatically (including Coy transfers across uploads).
 --    - Inserts confirmed New Arrivals cleanly without requiring Admin approval.
@@ -299,10 +299,12 @@ DECLARE
   v_new_arrivals_count INTEGER := 0;
   v_unchanged_count INTEGER := 0;
   v_now TIMESTAMPTZ := NOW();
-  v_actor TEXT := COALESCE(NULLIF(TRIM(p_updated_by), ''), 'hqrs_writer');
+  v_actor TEXT := COALESCE(NULLIF(TRIM(p_updated_by), ''), 'authorized_uploader');
 BEGIN
-  IF auth.role() <> 'service_role' AND NOT public.is_active_hqrs_writer() THEN
-    RAISE EXCEPTION 'Unauthorized: Active HQrs Writer privileges required.';
+  IF auth.role() <> 'service_role'
+     AND NOT public.is_active_unit_staff()
+     AND NOT public.is_active_hqrs_writer() THEN
+    RAISE EXCEPTION 'Unauthorized: Active Administrator, User, or HQrs Writer privileges required.';
   END IF;
 
   IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN

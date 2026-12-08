@@ -421,6 +421,7 @@ export function createApp(options: CreateAppOptions = {}) {
       p === '/nominalrollserver.ts' ||
       p === '/mobilescanserver.ts' ||
       p === '/systemscanserver.ts' ||
+      p === '/portalmonitoringserver.ts' ||
       p === '/supabase_schema.sql' ||
       p === '/walkthrough.md' ||
       p === '/package.json' ||

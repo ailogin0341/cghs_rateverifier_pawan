@@ -3,6 +3,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { attachClaimPortalServer } from './claimPortalServer.ts';
 import { attachNominalRollServer, lookupNominalRollEntry } from './nominalRollServer.ts';
+import { attachPortalMonitoringServer } from './portalMonitoringServer.ts';
 import { attachWriterExcelExportServer } from './writerExcelExportServer.ts';
 
 export const VALID_WRITER_COYS = [
@@ -5595,6 +5596,540 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
+  const WRITER_EXPORT_BATCH_WORK_PREFIX = '__writer_export_batch__::';
+  const WRITER_EXPORT_CLAIM_WORK_PREFIX = '__writer_export_claim__::';
+  const ALREADY_INCLUDED_IN_REGISTER_ERROR =
+    'This claim has already been included in the Medical Claim Register. Please correct the corresponding register record before deleting this claim.';
+  let writerClaimDeleteLockTail: Promise<void> = Promise.resolve();
+  const runWithWriterClaimDeleteLock = async <T>(task: () => Promise<T>): Promise<T> => {
+    const prev = writerClaimDeleteLockTail;
+    let release!: () => void;
+    writerClaimDeleteLockTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  };
+
+  app.delete(
+    '/api/writer/claims/:applicationId/items/:claimItemId',
+    requireSupabaseAuth,
+    requireUnitStaffRole,
+    async (req: AuthedRequest, res: Response) => {
+      const auth = req.sbAuth!;
+      if (
+        auth.profile.status !== 'active' ||
+        (auth.profile.role !== 'admin' && auth.profile.role !== 'user')
+      ) {
+        res.status(403).json({
+          error: 'Only active, approved Administrators or Unit Users can permanently delete claims.',
+        });
+        return;
+      }
+
+      const applicationId = String(req.params.applicationId || '').trim();
+      const claimItemId = String(req.params.claimItemId || '').trim();
+      if (!/^[a-zA-Z0-9._-]{3,120}$/.test(applicationId) || !/^[a-zA-Z0-9._:-]{3,160}$/.test(claimItemId)) {
+        res.status(400).json({ error: 'Invalid application ID or claim ID.' });
+        return;
+      }
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const reason = String(body.reason || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const confirmed = body.confirmed === true;
+
+      if (!confirmed) {
+        res.status(400).json({ error: 'Please check the mandatory deletion confirmation box.' });
+        return;
+      }
+      if (reason.length < 1 || reason.length > 500) {
+        res.status(400).json({ error: 'Reason for deletion is mandatory (up to 500 characters).' });
+        return;
+      }
+
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      const db = admin || auth.client;
+      const compositeClaimId = `${applicationId}::${claimItemId}`;
+      const nowIso = new Date().toISOString();
+
+      const clearSubmissionCacheForApp = () => {
+        for (const [k, v] of writerSubmissionCache.entries()) {
+          if (String(v.claim?.id || '') === applicationId) {
+            writerSubmissionCache.delete(k);
+          }
+        }
+      };
+
+      const checkWorkFallbackImported = async (): Promise<boolean> => {
+        try {
+          const { data: wcWork } = await db
+            .from('user_work')
+            .select('id, content')
+            .eq('id', `${WRITER_EXPORT_CLAIM_WORK_PREFIX}${compositeClaimId}`)
+            .maybeSingle();
+          const wcContent = (wcWork?.content || null) as Record<string, unknown> | null;
+          if (
+            wcContent &&
+            String(wcContent.importStatus ?? wcContent.import_status ?? '').trim() === 'confirmed'
+          ) {
+            return true;
+          }
+
+          const { data: batchWorks } = await db
+            .from('user_work')
+            .select('id, content')
+            .like('id', `${WRITER_EXPORT_BATCH_WORK_PREFIX}%`);
+          for (const bw of (batchWorks || []) as Array<{ content?: Record<string, unknown> }>) {
+            const c = bw.content;
+            if (!c || String(c.status || '') !== 'confirmed') continue;
+            const ids = Array.isArray(c.claimIds ?? c.claim_ids)
+              ? ((c.claimIds ?? c.claim_ids) as unknown[]).map((x) => String(x || ''))
+              : [];
+            if (ids.includes(compositeClaimId)) return true;
+          }
+        } catch {
+          // ignore fallback check errors if table/rows absent
+        }
+        return false;
+      };
+
+      const cleanupWorkFallbackUnconfirmedExport = async () => {
+        try {
+          const claimWorkId = `${WRITER_EXPORT_CLAIM_WORK_PREFIX}${compositeClaimId}`;
+          const { data: wcWork } = await db
+            .from('user_work')
+            .select('id, content')
+            .eq('id', claimWorkId)
+            .maybeSingle();
+          const wcContent = (wcWork?.content || null) as Record<string, unknown> | null;
+          if (wcContent && String(wcContent.importStatus ?? wcContent.import_status ?? '') !== 'confirmed') {
+            const batchId = String(wcContent.batchId ?? wcContent.batch_id ?? '').trim();
+            await db.from('user_work').delete().eq('id', claimWorkId);
+            if (batchId) {
+              const batchWorkId = `${WRITER_EXPORT_BATCH_WORK_PREFIX}${batchId}`;
+              const { data: bw } = await db
+                .from('user_work')
+                .select('id, user_id, title, content')
+                .eq('id', batchWorkId)
+                .maybeSingle();
+              const bwContent = (bw?.content || null) as Record<string, unknown> | null;
+              if (bwContent && String(bwContent.status || '') === 'pending_confirmation') {
+                const { data: remWorkClaims } = await db
+                  .from('user_work')
+                  .select('id, content')
+                  .like('id', `${WRITER_EXPORT_CLAIM_WORK_PREFIX}%`);
+                const remainingInBatch = ((remWorkClaims || []) as Array<{ content?: Record<string, unknown> }>)
+                  .map((r) => r.content)
+                  .filter(
+                    (c): c is Record<string, unknown> =>
+                      Boolean(c) && String(c?.batchId ?? c?.batch_id ?? '') === batchId
+                  );
+                if (remainingInBatch.length === 0) {
+                  await db.from('user_work').delete().eq('id', batchWorkId);
+                } else {
+                  const nextClaimIds = remainingInBatch.map((c) => String(c.claimId ?? c.claim_id ?? ''));
+                  const nextTotal =
+                    Math.round(
+                      remainingInBatch.reduce(
+                        (s, c) => s + (Number(c.amountClaimed ?? c.amount_claimed) || 0),
+                        0
+                      ) * 100
+                    ) / 100;
+                  await db
+                    .from('user_work')
+                    .update({
+                      content: {
+                        ...bwContent,
+                        recordCount: remainingInBatch.length,
+                        totalAmount: nextTotal,
+                        claimIds: nextClaimIds,
+                      },
+                      updated_at: nowIso,
+                    })
+                    .eq('id', batchWorkId);
+                }
+              }
+            }
+          }
+        } catch {
+          // best-effort fallback export cleanup
+        }
+      };
+
+      const writeMinimalDeletionAudit = async (params: {
+        billNo: string;
+        amount: number;
+      }) => {
+        try {
+          const claimRef = params.billNo ? `${params.billNo} (${claimItemId})` : `${applicationId} (${claimItemId})`;
+          await db.from('audit_logs').insert({
+            user_id: auth.uid,
+            username: auth.profile.username,
+            action: 'WRITER_CLAIM_PERMANENT_DELETE',
+            details: `Permanently deleted claim ${claimRef} | Amount: INR ${params.amount.toFixed(2)} | Reason: ${reason} | Authority: ${auth.profile.username} (${auth.profile.role}) | Timestamp: ${nowIso}`,
+            device: 'Web Browser',
+          });
+        } catch {
+          // non-fatal audit log write
+        }
+      };
+
+      try {
+        if (await checkWorkFallbackImported()) {
+          res.status(409).json({ error: ALREADY_INCLUDED_IN_REGISTER_ERROR });
+          return;
+        }
+
+        const { data: rpcData, error: rpcErr } = await db.rpc('delete_writer_claim_item', {
+          p_application_id: applicationId,
+          p_claim_item_id: claimItemId,
+          p_actor_username: auth.profile.username,
+          p_actor_role: auth.profile.role,
+          p_reason: reason,
+          p_actor_user_id: auth.uid,
+        });
+
+        if (!rpcErr) {
+          const rpcResult = (rpcData || {}) as {
+            ok?: boolean;
+            code?: string;
+            error?: string;
+            billNo?: string;
+            deletedAmount?: number;
+            applicationDeleted?: boolean;
+            updatedClaim?: Record<string, unknown> | null;
+          };
+
+          if (rpcResult.ok !== true) {
+            const status =
+              rpcResult.code === 'CLAIM_ALREADY_IMPORTED'
+                ? 409
+                : rpcResult.code === 'NOT_FOUND' || rpcResult.code === 'ITEM_NOT_FOUND'
+                  ? 404
+                  : 400;
+            res.status(status).json({
+              error:
+                rpcResult.code === 'CLAIM_ALREADY_IMPORTED'
+                  ? ALREADY_INCLUDED_IN_REGISTER_ERROR
+                  : rpcResult.error || 'Unable to permanently delete this medical claim.',
+            });
+            return;
+          }
+
+          await cleanupWorkFallbackUnconfirmedExport();
+          clearSubmissionCacheForApp();
+
+          const updatedClaim =
+            rpcResult.applicationDeleted || !rpcResult.updatedClaim
+              ? null
+              : mapWriterClaimRow(rpcResult.updatedClaim);
+
+          await writeMinimalDeletionAudit({
+            billNo: String(rpcResult.billNo || ''),
+            amount: Number(rpcResult.deletedAmount) || 0,
+          });
+
+          res.json({
+            ok: true,
+            applicationId,
+            deletedClaimItemId: claimItemId,
+            applicationDeleted: Boolean(rpcResult.applicationDeleted),
+            updatedClaim,
+          });
+          return;
+        }
+
+        if (!isSchemaFallbackError(rpcErr)) {
+          throw rpcErr;
+        }
+
+        // Schema/RPC fallback path when delete_writer_claim_item RPC is not installed yet
+        const outcome = await runWithWriterClaimDeleteLock(async () => {
+          // 1. Check reconciliation & export tables (ignore missing tables)
+          const { data: reconRows, error: reconErr } = await db
+            .from('writer_claim_reconciliations')
+            .select('claim_id')
+            .or(`claim_id.eq.${compositeClaimId},and(application_id.eq.${applicationId},item_id.eq.${claimItemId})`)
+            .limit(1);
+          if (!reconErr && Array.isArray(reconRows) && reconRows.length > 0) {
+            return { status: 409 as const, body: { error: ALREADY_INCLUDED_IN_REGISTER_ERROR } };
+          }
+          if (reconErr && !isSchemaFallbackError(reconErr)) throw reconErr;
+
+          const { data: revConfRows, error: revConfErr } = await db
+            .from('writer_claim_reconciliation_reviews')
+            .select('id')
+            .eq('review_status', 'confirmed')
+            .or(`claim_id.eq.${compositeClaimId},and(application_id.eq.${applicationId},item_id.eq.${claimItemId})`)
+            .limit(1);
+          if (!revConfErr && Array.isArray(revConfRows) && revConfRows.length > 0) {
+            return { status: 409 as const, body: { error: ALREADY_INCLUDED_IN_REGISTER_ERROR } };
+          }
+          if (revConfErr && !isSchemaFallbackError(revConfErr)) throw revConfErr;
+
+          const { data: expRows, error: expErr } = await db
+            .from('writer_exported_claims')
+            .select('claim_id, import_status, batch_id')
+            .or(`claim_id.eq.${compositeClaimId},and(application_id.eq.${applicationId},item_id.eq.${claimItemId})`);
+          if (!expErr && Array.isArray(expRows) && expRows.length > 0) {
+            const hasConfirmed = expRows.some(
+              (r) => String((r as { import_status?: unknown }).import_status || '') === 'confirmed'
+            );
+            if (hasConfirmed) {
+              return { status: 409 as const, body: { error: ALREADY_INCLUDED_IN_REGISTER_ERROR } };
+            }
+            // Pending export row exists in SQL table without updated trigger/RPC
+            return {
+              status: 503 as const,
+              body: {
+                error:
+                  'Please execute the supabase_writer_claim_delete.sql migration in Supabase to safely delete unimported exported claims.',
+              },
+            };
+          }
+          if (expErr && !isSchemaFallbackError(expErr)) throw expErr;
+
+          // 2. Load parent writer_claims or user_work fallback
+          let existingRow: Record<string, unknown> | null = null;
+          let usingWorkFallback = false;
+          const { data: tableRow, error: tableErr } = await db
+            .from('writer_claims')
+            .select('*')
+            .eq('id', applicationId)
+            .maybeSingle();
+
+          if (!tableErr) {
+            existingRow = (tableRow as Record<string, unknown> | null) || null;
+          } else if (isSchemaFallbackError(tableErr)) {
+            usingWorkFallback = true;
+            const { data: workRow } = await db
+              .from('user_work')
+              .select('content')
+              .eq('id', `${WRITER_CLAIM_WORK_PREFIX}${applicationId}`)
+              .maybeSingle();
+            if (workRow?.content && typeof workRow.content === 'object') {
+              existingRow = workRow.content as Record<string, unknown>;
+            }
+          } else {
+            throw tableErr;
+          }
+
+          if (!existingRow) {
+            return { status: 404 as const, body: { error: 'Medical claim application not found.' } };
+          }
+
+          const fallbackMap = usingWorkFallback
+            ? new Map()
+            : await hydrateFallbackItemsMap(db, [existingRow]);
+          const current = mapWriterClaimRow(existingRow, fallbackMap.get(applicationId));
+
+          if (
+            current.status !== 'Forwarded' &&
+            current.status !== 'Under Review' &&
+            current.status !== 'Returned' &&
+            current.status !== 'Accepted'
+          ) {
+            return {
+              status: 400 as const,
+              body: { error: 'Only Forwarded, Under Review, Returned, or Accepted claims can be deleted here.' },
+            };
+          }
+
+          const items =
+            current.claimItems && current.claimItems.length > 0
+              ? current.claimItems
+              : [
+                  {
+                    id: `${applicationId}-1`,
+                    cisfNo: current.cisfNo,
+                    rank: current.rank,
+                    personnelName: current.personnelName,
+                    hospitalName: current.hospitalName,
+                    patientRelation: current.patientRelation || 'Self',
+                    amountClaimed: current.amountClaimed,
+                  },
+                ];
+
+          const targetIdx = items.findIndex((it, idx) => (it.id || `${applicationId}-${idx + 1}`) === claimItemId);
+          if (targetIdx === -1) {
+            return {
+              status: 404 as const,
+              body: { error: 'Selected individual medical claim was not found in this application.' },
+            };
+          }
+
+          const deletedItem = items[targetIdx];
+          const remainingItems = items.filter((_, idx) => idx !== targetIdx);
+
+          // Best-effort cleanup of pending/dismissed reconciliation reviews
+          try {
+            await db
+              .from('writer_claim_reconciliation_reviews')
+              .delete()
+              .in('review_status', ['pending_staff_confirmation', 'dismissed'])
+              .or(`claim_id.eq.${compositeClaimId},and(application_id.eq.${applicationId},item_id.eq.${claimItemId})`);
+          } catch {
+            // ignore if table missing
+          }
+
+          await cleanupWorkFallbackUnconfirmedExport();
+
+          if (remainingItems.length === 0) {
+            if (usingWorkFallback) {
+              const { error: delWorkErr } = await db
+                .from('user_work')
+                .delete()
+                .in('id', [
+                  `${WRITER_CLAIM_WORK_PREFIX}${applicationId}`,
+                  `${WRITER_CLAIM_ITEMS_WORK_PREFIX}${applicationId}`,
+                ]);
+              if (delWorkErr) throw delWorkErr;
+            } else {
+              const { error: delErr } = await db.from('writer_claims').delete().eq('id', applicationId);
+              if (delErr) {
+                const msg = String((delErr as { message?: unknown }).message || '');
+                if (msg.toLowerCase().includes('accepted medical claim')) {
+                  return {
+                    status: 503 as const,
+                    body: {
+                      error:
+                        'Please execute the supabase_writer_claim_delete.sql migration in Supabase to enable deleting unimported Accepted claims.',
+                    },
+                  };
+                }
+                throw delErr;
+              }
+              await db
+                .from('user_work')
+                .delete()
+                .in('id', [
+                  `${WRITER_CLAIM_WORK_PREFIX}${applicationId}`,
+                  `${WRITER_CLAIM_ITEMS_WORK_PREFIX}${applicationId}`,
+                ]);
+            }
+
+            clearSubmissionCacheForApp();
+            await writeMinimalDeletionAudit({
+              billNo: current.billNo,
+              amount: Number(deletedItem.amountClaimed) || 0,
+            });
+
+            return {
+              status: 200 as const,
+              body: {
+                ok: true,
+                applicationId,
+                deletedClaimItemId: claimItemId,
+                applicationDeleted: true,
+                updatedClaim: null,
+              },
+            };
+          }
+
+          const newTotal =
+            Math.round(
+              remainingItems.reduce((s, it) => s + (Number(it.amountClaimed) || 0), 0) * 100
+            ) / 100;
+          const primary = remainingItems[0];
+          const baseUpdates = {
+            cisf_no: primary.cisfNo,
+            rank: primary.rank,
+            personnel_name: primary.personnelName,
+            hospital_name: primary.hospitalName,
+            patient_relation: primary.patientRelation,
+            amount_claimed: newTotal,
+            updated_at: nowIso,
+          };
+          const fullUpdates = { ...baseUpdates, claim_items: remainingItems };
+
+          if (usingWorkFallback) {
+            const { error: updWorkErr } = await db.from('user_work').upsert(
+              {
+                id: `${WRITER_CLAIM_WORK_PREFIX}${applicationId}`,
+                user_id: current.writerUserId || null,
+                title: `${current.billNo || applicationId} · ${primary.cisfNo}`,
+                content: { ...existingRow, ...fullUpdates },
+                updated_at: nowIso,
+              },
+              { onConflict: 'id' }
+            );
+            if (updWorkErr) throw updWorkErr;
+          } else {
+            const { error: updErr } = await db
+              .from('writer_claims')
+              .update(fullUpdates)
+              .eq('id', applicationId);
+            if (updErr) {
+              const msg = String((updErr as { message?: unknown }).message || '');
+              if (msg.toLowerCase().includes('accepted medical claim')) {
+                return {
+                  status: 503 as const,
+                  body: {
+                    error:
+                      'Please execute the supabase_writer_claim_delete.sql migration in Supabase to enable deleting unimported Accepted claims.',
+                  },
+                };
+              }
+              if (!isSchemaFallbackError(updErr)) throw updErr;
+              const { error: baseUpdErr } = await db
+                .from('writer_claims')
+                .update(baseUpdates)
+                .eq('id', applicationId);
+              if (baseUpdErr) throw baseUpdErr;
+              await db.from('user_work').upsert(
+                {
+                  id: `${WRITER_CLAIM_ITEMS_WORK_PREFIX}${applicationId}`,
+                  user_id: current.writerUserId || null,
+                  title: `${current.billNo || applicationId} (${remainingItems.length} claims)`,
+                  content: { claimItems: remainingItems },
+                  updated_at: nowIso,
+                },
+                { onConflict: 'id' }
+              );
+            }
+          }
+
+          const updatedClaim = mapWriterClaimRow({ ...existingRow, ...fullUpdates }, remainingItems);
+          clearSubmissionCacheForApp();
+          await writeMinimalDeletionAudit({
+            billNo: current.billNo,
+            amount: Number(deletedItem.amountClaimed) || 0,
+          });
+
+          return {
+            status: 200 as const,
+            body: {
+              ok: true,
+              applicationId,
+              deletedClaimItemId: claimItemId,
+              applicationDeleted: false,
+              updatedClaim,
+            },
+          };
+        });
+
+        res.status(outcome.status).json(outcome.body);
+      } catch (err) {
+        console.error('Delete writer claim item error:', err);
+        const msg = err && typeof err === 'object' ? String((err as { message?: unknown }).message || '') : '';
+        if (msg.toLowerCase().includes('access denied') || (err as { code?: unknown })?.code === '42501') {
+          res.status(403).json({
+            error: 'Only active, approved Administrators or Unit Users can permanently delete claims.',
+          });
+          return;
+        }
+        res.status(500).json({ error: 'Failed to permanently delete medical claim.' });
+      }
+    }
+  );
+
   attachNominalRollServer(app, {
     getSupabaseEnv,
     createAdminClient,
@@ -5610,6 +6145,13 @@ export function attachSupabaseServer(app: Express) {
   });
 
   attachClaimPortalServer(app, {
+    getSupabaseEnv,
+    createAdminClient,
+    requireSupabaseAuth,
+    requireAdminRole,
+  });
+
+  attachPortalMonitoringServer(app, {
     getSupabaseEnv,
     createAdminClient,
     requireSupabaseAuth,

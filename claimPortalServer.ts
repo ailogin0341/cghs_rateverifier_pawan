@@ -39,6 +39,7 @@ import {
   normalizeCoyLabel,
   type NominalRollEntry,
 } from './nominalRollServer.ts';
+import { recordPortalAccessEvent } from './portalMonitoringServer.ts';
 
 export type ClaimImportMode = 'replace' | 'update';
 
@@ -72,6 +73,7 @@ export interface ParsedClaimRow {
   amountClaimed: number;
   amountPassed: number;
   accountHash: string;
+  accountLast4Hash: string;
   maskedAccount: string;
   claimRef: string;
   claimStatusOverride: '' | DerivedClaimStatus;
@@ -129,6 +131,7 @@ export interface ParsedClaimExcelResult {
 interface VerifiedClaimSessionPayload {
   sub: string;
   ah: string;
+  l4?: string;
   iat: number;
   exp: number;
   jti: string;
@@ -255,6 +258,21 @@ export function maskAccountNo(normalizedAccount: string): string {
   return `${'*'.repeat(Math.max(4, normalizedAccount.length - 4))}${normalizedAccount.slice(-4)}`;
 }
 
+export function extractAccountLast4(rawAccount: string): string {
+  const clean = normalizeAccountNo(rawAccount);
+  if (clean.length < 4) return '';
+  return clean.slice(-4);
+}
+
+export function extractLast4FromMaskedAccount(masked: unknown): string {
+  const clean = String(masked || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/[\s-]+/g, '');
+  const match = clean.match(/(\d{4})$/);
+  return match ? match[1] : '';
+}
+
 export function hashAccountNoWithSecret(
   cisfNoNorm: string,
   accountNoNorm: string,
@@ -274,6 +292,29 @@ export function hashAccountNo(
   return hashAccountNoWithSecret(
     cisfNoNorm,
     accountNoNorm,
+    getClaimHashSecret(explicitServiceRoleKey)
+  );
+}
+
+export function hashAccountLast4WithSecret(
+  cisfNoNorm: string,
+  last4: string,
+  secret: string
+): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`cisf-medical-claim:last4:v1:${cisfNoNorm}:${last4}`)
+    .digest('hex');
+}
+
+export function hashAccountLast4(
+  cisfNoNorm: string,
+  last4: string,
+  explicitServiceRoleKey?: string
+): string {
+  return hashAccountLast4WithSecret(
+    cisfNoNorm,
+    last4,
     getClaimHashSecret(explicitServiceRoleKey)
   );
 }
@@ -1170,26 +1211,30 @@ async function unlinkAndClearPeerLockKeys(
 function signClaimSessionToken(
   cisfNorm: string,
   accountHash: string,
-  serviceRoleKey?: string
+  serviceRoleKey?: string,
+  accountLast4Hash?: string
 ): {
   token: string;
   expiresAt: number;
+  jti: string;
 } {
   const nowSec = Math.floor(Date.now() / 1000);
   const exp = nowSec + CLAIM_SESSION_TTL_SECONDS;
+  const jti = crypto.randomUUID();
   const payload: VerifiedClaimSessionPayload = {
     sub: cisfNorm,
     ah: accountHash,
+    ...(accountLast4Hash ? { l4: accountLast4Hash } : {}),
     iat: nowSec,
     exp,
-    jti: crypto.randomUUID(),
+    jti,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
     .createHmac('sha256', getClaimSessionSecret(serviceRoleKey))
     .update(payloadB64)
     .digest('base64url');
-  return { token: `${payloadB64}.${sig}`, expiresAt: exp };
+  return { token: `${payloadB64}.${sig}`, expiresAt: exp, jti };
 }
 
 function verifyClaimSessionToken(
@@ -1651,6 +1696,10 @@ export function parseMedicalClaimsExcel(
 
       if (canSafelyImport || isSolelyAmountMismatch) {
         const accountHash = hashAccountNo(cisfNorm, accountNorm, explicitServiceRoleKey);
+        const accountLast4 = extractAccountLast4(accountNorm);
+        const accountLast4Hash = /^\d{4}$/.test(accountLast4)
+          ? hashAccountLast4(cisfNorm, accountLast4, explicitServiceRoleKey)
+          : '';
         const baseSignature = buildCanonicalClaimBaseSignature({
           cisfNoNorm: cisfNorm,
           accountHash,
@@ -1700,6 +1749,7 @@ export function parseMedicalClaimsExcel(
               amountClaimed: claimedCell.value,
               amountPassed: passedCell.value,
               accountHash,
+              accountLast4Hash,
               maskedAccount: maskAccountNo(accountNorm),
               claimRef: cleanClaimRef,
               claimStatusOverride: explicitStatus,
@@ -1730,6 +1780,7 @@ export function parseMedicalClaimsExcel(
               amountClaimed: claimedCell.value,
               amountPassed: passedCell.value,
               accountHash,
+              accountLast4Hash,
               maskedAccount: maskAccountNo(accountNorm),
               claimRef: cleanClaimRef,
               claimStatusOverride: explicitStatus,
@@ -1783,6 +1834,10 @@ export function parseMedicalClaimsExcel(
     }
 
     const accountHash = hashAccountNo(cisfNorm, accountNorm, explicitServiceRoleKey);
+    const accountLast4 = extractAccountLast4(accountNorm);
+    const accountLast4Hash = /^\d{4}$/.test(accountLast4)
+      ? hashAccountLast4(cisfNorm, accountLast4, explicitServiceRoleKey)
+      : '';
 
     const baseSignature = buildCanonicalClaimBaseSignature({
       cisfNoNorm: cisfNorm,
@@ -1850,6 +1905,7 @@ export function parseMedicalClaimsExcel(
       amountClaimed: claimedCell.value,
       amountPassed: passedCell.value,
       accountHash,
+      accountLast4Hash,
       maskedAccount: maskAccountNo(accountNorm),
       claimRef: cleanClaimRef,
       claimStatusOverride: explicitStatus,
@@ -2150,7 +2206,9 @@ function isMissingClaimColumnOrTableError(
     msg.includes('amount_mismatch_approved') ||
     msg.includes('exception_approved_by') ||
     msg.includes('exception_approved_at') ||
-    msg.includes('exception_reason')
+    msg.includes('exception_reason') ||
+    msg.includes('account_last4_hash') ||
+    msg.includes('masked_account')
   );
 }
 
@@ -2210,6 +2268,8 @@ function haveClaimFieldsChanged(
     amount_claimed: number;
     amount_passed: number;
     account_hash: string;
+    account_last4_hash?: string;
+    masked_account?: string;
     claim_ref: string;
     claim_status_override: string;
     remarks: string;
@@ -2236,6 +2296,18 @@ function haveClaimFieldsChanged(
     return true;
   }
   if (String(existing.account_hash || '').trim() !== incoming.account_hash.trim()) return true;
+  if (
+    incoming.account_last4_hash &&
+    String(existing.account_last4_hash || '').trim() !== incoming.account_last4_hash.trim()
+  ) {
+    return true;
+  }
+  if (
+    incoming.masked_account &&
+    String(existing.masked_account || '').trim() !== incoming.masked_account.trim()
+  ) {
+    return true;
+  }
   if (String(existing.claim_ref || '').trim() !== incoming.claim_ref.trim()) return true;
   if (
     String(existing.claim_status_override || '').trim() !==
@@ -3141,6 +3213,8 @@ export async function deleteClaimUploadBatch(
             amount_claimed: Number(prevRow.amount_claimed) || 0,
             amount_passed: Number(prevRow.amount_passed) || 0,
             account_hash: String(prevRow.account_hash ?? ''),
+            account_last4_hash: String(prevRow.account_last4_hash ?? ''),
+            masked_account: String(prevRow.masked_account ?? ''),
             claim_ref: String(prevRow.claim_ref ?? ''),
             claim_status_override: String(prevRow.claim_status_override ?? ''),
             remarks: String(prevRow.remarks ?? ''),
@@ -3167,6 +3241,8 @@ export async function deleteClaimUploadBatch(
               exception_approved_by: _eab,
               exception_approved_at: _eaa,
               exception_reason: _er,
+              account_last4_hash: _al4,
+              masked_account: _ma,
               ...legacyRestore
             } = restorePayload;
             const retryRes = await admin
@@ -3344,6 +3420,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             amount_claimed: row.amountClaimed,
             amount_passed: row.amountPassed,
             account_hash: row.accountHash,
+            account_last4_hash: row.accountLast4Hash,
+            masked_account: row.maskedAccount,
             claim_ref: row.claimRef,
             claim_status_override: row.claimStatusOverride,
             remarks: row.remarks,
@@ -3434,6 +3512,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           amount_claimed: cand.amountClaimed,
           amount_passed: cand.amountPassed,
           account_hash: cand.accountHash,
+          account_last4_hash: cand.accountLast4Hash,
+          masked_account: cand.maskedAccount,
           claim_ref: cand.claimRef,
           claim_status_override: cand.claimStatusOverride,
           remarks: cand.remarks,
@@ -3729,6 +3809,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         amount_claimed: r.amountClaimed,
         amount_passed: r.amountPassed,
         account_hash: r.accountHash,
+        account_last4_hash: r.accountLast4Hash,
+        masked_account: r.maskedAccount,
         claim_ref: r.claimRef,
         claim_status_override: r.claimStatusOverride,
         remarks: r.remarks,
@@ -4104,6 +4186,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                     exception_approved_by: _eab,
                     exception_approved_at: _eaa,
                     exception_reason: _er,
+                    account_last4_hash: _al4,
+                    masked_account: _ma,
                     ...rest
                   }) => rest
                 );
@@ -4129,6 +4213,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                     exception_approved_by: _eab,
                     exception_approved_at: _eaa,
                     exception_reason: _er,
+                    account_last4_hash: _al4,
+                    masked_account: _ma,
                     ...legacySingle
                   } = single;
                   const retryRow = await admin
@@ -4254,6 +4340,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                       amount_claimed: prev.amount_claimed ?? 0,
                       amount_passed: prev.amount_passed ?? 0,
                       account_hash: prev.account_hash ?? '',
+                      account_last4_hash: prev.account_last4_hash ?? '',
+                      masked_account: prev.masked_account ?? '',
                       claim_ref: prev.claim_ref ?? '',
                       claim_status_override: prev.claim_status_override ?? '',
                       remarks: prev.remarks ?? '',
@@ -4682,6 +4770,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           amount_claimed: r.amountClaimed,
           amount_passed: r.amountPassed,
           account_hash: r.accountHash,
+          account_last4_hash: r.accountLast4Hash,
+          masked_account: r.maskedAccount,
           claim_ref: r.claimRef,
           claim_status_override: r.claimStatusOverride,
           remarks: r.remarks,
@@ -4857,6 +4947,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
                   amount_claimed: prev.amount_claimed ?? 0,
                   amount_passed: prev.amount_passed ?? 0,
                   account_hash: prev.account_hash ?? '',
+                  account_last4_hash: prev.account_last4_hash ?? '',
+                  masked_account: prev.masked_account ?? '',
                   claim_ref: prev.claim_ref ?? '',
                   claim_status_override: prev.claim_status_override ?? '',
                   remarks: prev.remarks ?? '',
@@ -4885,9 +4977,20 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
           const deltaRows = [...rowsToInsert, ...rowsToUpdate];
           for (const single of deltaRows) {
-            const { error: rowErr } = await admin
+            let { error: rowErr } = await admin
               .from('medical_claims')
               .upsert([single], { onConflict: 'claim_key' });
+            if (rowErr && isMissingClaimColumnOrTableError(rowErr)) {
+              const {
+                account_last4_hash: _al4,
+                masked_account: _ma,
+                ...legacySingle
+              } = single;
+              const retryExc = await admin
+                .from('medical_claims')
+                .upsert([legacySingle], { onConflict: 'claim_key' });
+              rowErr = retryExc.error;
+            }
             if (rowErr) {
               dbConstraintConflicts.push({
                 rowNumber: single.source_row,
@@ -5649,87 +5752,158 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
   );
 
+  function buildCandidateLast4Hashes(
+    normCisf: string,
+    extraCisfRows: Array<Record<string, unknown>>,
+    inputLast4: string,
+    serviceRoleKey?: string
+  ): string[] {
+    const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
+    const candidateCisfs = Array.from(
+      new Set(
+        [
+          normCisf,
+          ...extraCisfRows.map((r) =>
+            normalizeCisfNo(String(r.cisf_no_norm || r.cisf_no || ''))
+          ),
+        ].filter(Boolean)
+      )
+    );
+    const candidateHashes: string[] = [];
+    for (const cisfCandidate of candidateCisfs) {
+      for (const secretCandidate of candidateSecrets) {
+        candidateHashes.push(
+          hashAccountLast4WithSecret(cisfCandidate, inputLast4, secretCandidate)
+        );
+      }
+    }
+    return candidateHashes;
+  }
+
+  function evaluateDirectRowLast4Match(
+    row: Record<string, unknown>,
+    inputLast4: string,
+    candidateLast4Hashes: string[]
+  ): 'matched' | 'mismatch' | 'unknown' {
+    const storedLast4Hash = String(row.account_last4_hash || '').trim();
+    if (storedLast4Hash) {
+      const matched = candidateLast4Hashes.some((cand) =>
+        constantTimeHexEqual(storedLast4Hash, cand)
+      );
+      return matched ? 'matched' : 'mismatch';
+    }
+    const maskedLast4 = extractLast4FromMaskedAccount(row.masked_account);
+    if (/^\d{4}$/.test(maskedLast4)) {
+      return constantTimeHexEqual(maskedLast4, inputLast4) ? 'matched' : 'mismatch';
+    }
+    return 'unknown';
+  }
+
   async function findMatchedClaimRowsForCredentials(
     admin: SupabaseClient,
     normCisf: string,
-    normAccount: string,
+    inputLast4: string,
     serviceRoleKey?: string
   ): Promise<{
     scopedRows: Array<Record<string, unknown>>;
     matchedRows: Array<Record<string, unknown>>;
     activeMatchHash: string;
+    activeLast4Hash: string;
   }> {
+    if (!/^\d{4}$/.test(inputLast4)) {
+      return { scopedRows: [], matchedRows: [], activeMatchHash: '', activeLast4Hash: '' };
+    }
+
     const rows = await loadClaimsForCisf(admin, normCisf);
     const scopedRows = rows.filter((r) =>
       doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, normCisf)
     );
 
-    const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
-    let activeMatchHash = primaryAccountHash;
-    let matchedRows = scopedRows.filter((r) =>
-      constantTimeHexEqual(String(r.account_hash || ''), primaryAccountHash)
+    const primaryLast4Hash = hashAccountLast4(normCisf, inputLast4, serviceRoleKey);
+    if (scopedRows.length === 0) {
+      return {
+        scopedRows,
+        matchedRows: [],
+        activeMatchHash: '',
+        activeLast4Hash: primaryLast4Hash,
+      };
+    }
+
+    const candidateLast4Hashes = buildCandidateLast4Hashes(
+      normCisf,
+      scopedRows,
+      inputLast4,
+      serviceRoleKey
     );
 
-    if (matchedRows.length === 0 && scopedRows.length > 0) {
-      const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
-      const candidateAccountsSet = new Set<string>([normAccount]);
-      if (/^0+[A-Z0-9]{6,}$/.test(normAccount)) {
-        const strippedAcct = normAccount.replace(/^0+/, '');
-        if (strippedAcct.length >= 6) {
-          candidateAccountsSet.add(strippedAcct);
-        }
-      }
-      // Support Excel zero-padded fixed-width account formats (e.g. 12-18 digit zero-padded cells)
-      if (/^[0-9]{6,17}$/.test(normAccount)) {
-        for (let padLen = normAccount.length + 1; padLen <= 18; padLen++) {
-          candidateAccountsSet.add(normAccount.padStart(padLen, '0'));
-        }
-        candidateAccountsSet.add(`${normAccount}.0`);
-        candidateAccountsSet.add(`${normAccount}.00`);
-      }
-      const alnumOnlyAccount = normAccount.replace(/[^A-Z0-9]/g, '');
-      if (alnumOnlyAccount.length >= 4) {
-        candidateAccountsSet.add(alnumOnlyAccount);
-      }
-      const candidateAccounts = Array.from(candidateAccountsSet);
-      const candidateCisfs = Array.from(
-        new Set(
-          [
-            normCisf,
-            ...scopedRows.map((r) =>
-              normalizeCisfNo(String(r.cisf_no_norm || r.cisf_no || ''))
-            ),
-          ].filter(Boolean)
-        )
-      );
+    const directMatched: Array<Record<string, unknown>> = [];
+    const legacyUnknownRows: Array<Record<string, unknown>> = [];
 
-      const candidateHashes: string[] = [];
-      for (const cisfCandidate of candidateCisfs) {
-        for (const acctCandidate of candidateAccounts) {
-          for (const secretCandidate of candidateSecrets) {
-            candidateHashes.push(
-              hashAccountNoWithSecret(cisfCandidate, acctCandidate, secretCandidate)
+    for (const row of scopedRows) {
+      const directStatus = evaluateDirectRowLast4Match(row, inputLast4, candidateLast4Hashes);
+      if (directStatus === 'matched') {
+        directMatched.push(row);
+      } else if (directStatus === 'unknown') {
+        legacyUnknownRows.push(row);
+      }
+    }
+
+    // For legacy pre-migration medical_claims rows lacking account_last4_hash and masked_account,
+    // cross-reference verified Nominal Roll last-4 details for the same CISF No.
+    const legacyMatched: Array<Record<string, unknown>> = [];
+    if (legacyUnknownRows.length > 0) {
+      const nominalRows = await loadNominalRollRowsForCisf(admin, normCisf);
+      const nominalWithLast4 = nominalRows.filter((nr) => {
+        const hasLast4 =
+          String(nr.account_last4_hash || '').trim() !== '' ||
+          /^\d{4}$/.test(extractLast4FromMaskedAccount(nr.masked_account));
+        return hasLast4;
+      });
+
+      if (nominalWithLast4.length > 0) {
+        const nomCandidateHashes = buildCandidateLast4Hashes(
+          normCisf,
+          nominalWithLast4,
+          inputLast4,
+          serviceRoleKey
+        );
+        for (const row of legacyUnknownRows) {
+          const rowAcctHash = String(row.account_hash || '').trim();
+          const linkedNominal = rowAcctHash
+            ? nominalWithLast4.find((nr) =>
+                constantTimeHexEqual(String(nr.account_hash || ''), rowAcctHash)
+              )
+            : undefined;
+          if (linkedNominal) {
+            if (
+              evaluateDirectRowLast4Match(linkedNominal, inputLast4, nomCandidateHashes) ===
+              'matched'
+            ) {
+              legacyMatched.push(row);
+            }
+          } else {
+            const anyNominalMatch = nominalWithLast4.some(
+              (nr) =>
+                evaluateDirectRowLast4Match(nr, inputLast4, nomCandidateHashes) === 'matched'
             );
+            if (anyNominalMatch) {
+              legacyMatched.push(row);
+            }
           }
         }
       }
-
-      const matchedSet: Array<Record<string, unknown>> = [];
-      for (const row of scopedRows) {
-        const storedHash = String(row.account_hash || '');
-        if (!storedHash) continue;
-        const matchingHash = candidateHashes.find((cand) =>
-          constantTimeHexEqual(storedHash, cand)
-        );
-        if (matchingHash) {
-          matchedSet.push(row);
-          if (!matchedRows.length) activeMatchHash = matchingHash;
-        }
-      }
-      matchedRows = matchedSet;
     }
 
-    return { scopedRows, matchedRows, activeMatchHash };
+    const matchedRows = [...directMatched, ...legacyMatched];
+    const activeMatchHash =
+      String(matchedRows[0]?.account_hash || '').trim() || primaryLast4Hash;
+
+    return {
+      scopedRows,
+      matchedRows,
+      activeMatchHash,
+      activeLast4Hash: primaryLast4Hash,
+    };
   }
 
   // ---------- ADMIN: LIST BLOCKED VERIFICATION ACCOUNTS & UNLOCK AUDIT TRAIL ----------
@@ -5994,27 +6168,27 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
   });
 
-  // Helper: fetch and match personnel credentials against Nominal Roll account hashes (service_role only)
-  async function findMatchedNominalRollForCredentials(
+  async function loadNominalRollRowsForCisf(
     admin: SupabaseClient,
-    normCisf: string,
-    normAccount: string,
-    serviceRoleKey?: string
-  ): Promise<{
-    matched: boolean;
-    personnel: ClaimPersonnelInfo | null;
-    activeMatchHash: string;
-  }> {
+    normCisf: string
+  ): Promise<Array<Record<string, unknown>>> {
     const cisfVariants = buildCisfLookupVariants(normCisf);
-    if (cisfVariants.length === 0) {
-      return { matched: false, personnel: null, activeMatchHash: '' };
-    }
+    if (cisfVariants.length === 0) return [];
 
     let nominalRows: Array<Record<string, unknown>> = [];
-    const { data, error } = await admin
+    let { data, error } = await admin
       .from('nominal_roll')
-      .select('cisf_no, rank, full_name, account_hash, masked_account')
+      .select('cisf_no, rank, full_name, account_hash, account_last4_hash, masked_account')
       .in('cisf_no', cisfVariants);
+
+    if (error && isMissingClaimColumnOrTableError(error) && !isMissingClaimTableError(error)) {
+      const retryRes = await admin
+        .from('nominal_roll')
+        .select('cisf_no, rank, full_name, account_hash, masked_account')
+        .in('cisf_no', cisfVariants);
+      data = retryRes.data as typeof data;
+      error = retryRes.error;
+    }
 
     if (!error) {
       nominalRows = (data || []) as Array<Record<string, unknown>>;
@@ -6033,6 +6207,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             rank: w.content.rank,
             full_name: w.content.fullName,
             account_hash: w.content.accountHash || '',
+            account_last4_hash: w.content.accountLast4Hash || '',
+            masked_account: w.content.maskedAccount || '',
           });
         }
       }
@@ -6040,126 +6216,112 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       throw error;
     }
 
-    const scopedNominal = nominalRows.filter(
-      (r) =>
-        doesRowCisfMatchInput(r.cisf_no, normCisf) &&
-        String(r.account_hash || '').trim() !== ''
-    );
-    if (scopedNominal.length === 0) {
-      return { matched: false, personnel: null, activeMatchHash: '' };
+    return nominalRows.filter((r) => doesRowCisfMatchInput(r.cisf_no, normCisf));
+  }
+
+  // Helper: fetch and match personnel credentials against Nominal Roll account last 4 digits (service_role only)
+  async function findMatchedNominalRollForCredentials(
+    admin: SupabaseClient,
+    normCisf: string,
+    inputLast4: string,
+    serviceRoleKey?: string
+  ): Promise<{
+    matched: boolean;
+    personnel: ClaimPersonnelInfo | null;
+    activeMatchHash: string;
+    activeLast4Hash: string;
+  }> {
+    if (!/^\d{4}$/.test(inputLast4)) {
+      return { matched: false, personnel: null, activeMatchHash: '', activeLast4Hash: '' };
     }
 
-    const primaryAccountHash = hashAccountNo(normCisf, normAccount, serviceRoleKey);
-    const directMatch = scopedNominal.find((r) =>
-      constantTimeHexEqual(String(r.account_hash || ''), primaryAccountHash)
+    const scopedNominal = (await loadNominalRollRowsForCisf(admin, normCisf)).filter(
+      (r) =>
+        String(r.account_hash || '').trim() !== '' ||
+        String(r.account_last4_hash || '').trim() !== '' ||
+        /^\d{4}$/.test(extractLast4FromMaskedAccount(r.masked_account))
     );
-    if (directMatch) {
+    if (scopedNominal.length === 0) {
+      return { matched: false, personnel: null, activeMatchHash: '', activeLast4Hash: '' };
+    }
+
+    const primaryLast4Hash = hashAccountLast4(normCisf, inputLast4, serviceRoleKey);
+    const candidateLast4Hashes = buildCandidateLast4Hashes(
+      normCisf,
+      scopedNominal,
+      inputLast4,
+      serviceRoleKey
+    );
+
+    const matchedRow = scopedNominal.find(
+      (row) => evaluateDirectRowLast4Match(row, inputLast4, candidateLast4Hashes) === 'matched'
+    );
+    if (matchedRow) {
       return {
         matched: true,
         personnel: {
-          cisfNo: String(directMatch.cisf_no || normCisf),
-          rank: String(directMatch.rank || '-'),
-          name: String(directMatch.full_name || ''),
+          cisfNo: String(matchedRow.cisf_no || normCisf),
+          rank: String(matchedRow.rank || '-'),
+          name: String(matchedRow.full_name || ''),
         },
-        activeMatchHash: String(directMatch.account_hash || primaryAccountHash),
+        activeMatchHash: String(matchedRow.account_hash || primaryLast4Hash),
+        activeLast4Hash: String(matchedRow.account_last4_hash || primaryLast4Hash),
       };
     }
 
-    const candidateSecrets = getCandidateClaimHashSecrets(serviceRoleKey);
-    const candidateAccountsSet = new Set<string>([normAccount]);
-    if (/^0+[A-Z0-9]{6,}$/.test(normAccount)) {
-      const strippedAcct = normAccount.replace(/^0+/, '');
-      if (strippedAcct.length >= 6) candidateAccountsSet.add(strippedAcct);
-    }
-    if (/^[0-9]{6,17}$/.test(normAccount)) {
-      for (let padLen = normAccount.length + 1; padLen <= 18; padLen++) {
-        candidateAccountsSet.add(normAccount.padStart(padLen, '0'));
+    return { matched: false, personnel: null, activeMatchHash: '', activeLast4Hash: '' };
+  }
+
+  function doesSessionLast4MatchRow(
+    row: Record<string, unknown>,
+    verifiedSub: string,
+    verifiedAh: string,
+    verifiedL4: string | undefined,
+    serviceRoleKey?: string
+  ): boolean {
+    if (verifiedAh && String(row.account_hash || '').trim() !== '') {
+      if (constantTimeHexEqual(String(row.account_hash || ''), verifiedAh)) {
+        return true;
       }
     }
-    const candidateHashes: string[] = [];
-    for (const cisfCandidate of Array.from(
-      new Set([normCisf, ...scopedNominal.map((r) => normalizeCisfNo(String(r.cisf_no || '')))].filter(Boolean))
-    )) {
-      for (const acctCandidate of candidateAccountsSet) {
-        for (const secretCandidate of candidateSecrets) {
-          candidateHashes.push(
-            hashAccountNoWithSecret(cisfCandidate, acctCandidate, secretCandidate)
-          );
-        }
-      }
+    if (!verifiedL4) return false;
+
+    const storedLast4Hash = String(row.account_last4_hash || '').trim();
+    if (storedLast4Hash) {
+      return constantTimeHexEqual(storedLast4Hash, verifiedL4);
     }
 
-    for (const row of scopedNominal) {
-      const storedHash = String(row.account_hash || '');
-      const matchingHash = candidateHashes.find((cand) =>
-        constantTimeHexEqual(storedHash, cand)
+    const maskedLast4 = extractLast4FromMaskedAccount(row.masked_account);
+    if (/^\d{4}$/.test(maskedLast4)) {
+      const candidateHashes = buildCandidateLast4Hashes(
+        verifiedSub,
+        [row],
+        maskedLast4,
+        serviceRoleKey
       );
-      if (matchingHash) {
-        return {
-          matched: true,
-          personnel: {
-            cisfNo: String(row.cisf_no || normCisf),
-            rank: String(row.rank || '-'),
-            name: String(row.full_name || ''),
-          },
-          activeMatchHash: storedHash,
-        };
-      }
+      return candidateHashes.some((cand) => constantTimeHexEqual(cand, verifiedL4));
     }
 
-    return { matched: false, personnel: null, activeMatchHash: '' };
+    return false;
   }
 
   async function verifyNominalRollSessionHash(
     admin: SupabaseClient,
     verifiedSub: string,
-    verifiedAh: string
+    verifiedAh: string,
+    verifiedL4?: string,
+    serviceRoleKey?: string
   ): Promise<ClaimPersonnelInfo | null> {
-    const cisfVariants = buildCisfLookupVariants(verifiedSub);
-    if (cisfVariants.length === 0 || !verifiedAh) return null;
+    const nominalRows = await loadNominalRollRowsForCisf(admin, verifiedSub);
+    if (nominalRows.length === 0 || (!verifiedAh && !verifiedL4)) return null;
 
-    const { data, error } = await admin
-      .from('nominal_roll')
-      .select('cisf_no, rank, full_name, account_hash')
-      .in('cisf_no', cisfVariants);
-
-    if (!error) {
-      for (const row of (data || []) as Array<Record<string, unknown>>) {
-        if (
-          doesRowCisfMatchInput(row.cisf_no, verifiedSub) &&
-          constantTimeHexEqual(String(row.account_hash || ''), verifiedAh)
-        ) {
-          return {
-            cisfNo: String(row.cisf_no || verifiedSub),
-            rank: String(row.rank || '-'),
-            name: String(row.full_name || ''),
-          };
-        }
-      }
-      return null;
-    }
-
-    if (isMissingClaimColumnOrTableError(error) || isMissingClaimTableError(error)) {
-      const { data: workRows } = await admin
-        .from('user_work')
-        .select('id, content')
-        .in(
-          'id',
-          cisfVariants.map((v) => `__nominal_roll__::${v}`)
-        );
-      for (const w of (workRows || []) as Array<{ content?: Record<string, unknown> }>) {
-        const c = w.content;
-        if (!c || typeof c !== 'object') continue;
-        if (
-          doesRowCisfMatchInput(c.cisfNo, verifiedSub) &&
-          constantTimeHexEqual(String(c.accountHash || ''), verifiedAh)
-        ) {
-          return {
-            cisfNo: String(c.cisfNo || verifiedSub),
-            rank: String(c.rank || '-'),
-            name: String(c.fullName || ''),
-          };
-        }
+    for (const row of nominalRows) {
+      if (doesSessionLast4MatchRow(row, verifiedSub, verifiedAh, verifiedL4, serviceRoleKey)) {
+        return {
+          cisfNo: String(row.cisf_no || verifiedSub),
+          rank: String(row.rank || '-'),
+          name: String(row.full_name || ''),
+        };
       }
     }
     return null;
@@ -6522,21 +6684,30 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         return;
       }
 
-      const { cisfNo, accountNo } = req.body as { cisfNo?: string; accountNo?: string };
+      const { cisfNo, accountLast4, accountNo } = req.body as {
+        cisfNo?: string;
+        accountLast4?: string;
+        accountNo?: string;
+      };
       const rawCisfInput = String(cisfNo ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
-      const rawAccountInput = String(accountNo ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+      const rawLast4Input = String(accountLast4 ?? accountNo ?? '').replace(
+        /[\u200B-\u200D\uFEFF]/g,
+        ''
+      );
 
       if (!/^\d{9}$/.test(rawCisfInput)) {
         res.status(400).json({ error: 'CISF Number must contain exactly 9 digits.' });
         return;
       }
-      if (!/^\d{11}$/.test(rawAccountInput)) {
-        res.status(400).json({ error: 'Account Number must contain exactly 11 digits.' });
+      if (!/^\d{4}$/.test(rawLast4Input)) {
+        res.status(400).json({
+          error: 'Please enter the last 4 digits of your registered Bank Account Number.',
+        });
         return;
       }
 
       const normCisf = normalizeCisfNo(rawCisfInput);
-      const normAccount = normalizeAccountNo(rawAccountInput);
+      const normLast4 = rawLast4Input.trim();
       const cisfTrackerKey = hashClaimTrackerKey('cisf', normCisf, serviceRoleKey);
 
       const verifyOutcome = await withTrackerKeysLock([cisfTrackerKey], async () => {
@@ -6548,6 +6719,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           settings
         );
         if (!lockCheck.allowed) {
+          void recordPortalAccessEvent(admin, {
+            eventType: 'verify_failed',
+            outcome: 'blocked',
+            cisfNo: normCisf,
+            userAgent: req.headers['user-agent'],
+          });
           return {
             status: 429 as const,
             body: {
@@ -6558,19 +6735,16 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           };
         }
 
-        const { scopedRows, matchedRows, activeMatchHash } = await findMatchedClaimRowsForCredentials(
-          admin,
-          normCisf,
-          normAccount,
-          serviceRoleKey
-        );
+        const { scopedRows, matchedRows, activeMatchHash, activeLast4Hash } =
+          await findMatchedClaimRowsForCredentials(admin, normCisf, normLast4, serviceRoleKey);
 
         const existsInMasterRegister = scopedRows.length > 0;
         let nominalMatch: {
           matched: boolean;
           personnel: ClaimPersonnelInfo | null;
           activeMatchHash: string;
-        } = { matched: false, personnel: null, activeMatchHash: '' };
+          activeLast4Hash: string;
+        } = { matched: false, personnel: null, activeMatchHash: '', activeLast4Hash: '' };
 
         // Strictly verify against Nominal Roll ONLY when the individual is NOT in the Master Medical Register.
         // Never allow Nominal Roll to bypass a failed Master Register verification.
@@ -6578,7 +6752,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           nominalMatch = await findMatchedNominalRollForCredentials(
             admin,
             normCisf,
-            normAccount,
+            normLast4,
             serviceRoleKey
           );
         }
@@ -6593,11 +6767,19 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             { cisfNo: normCisf }
           );
 
+          void recordPortalAccessEvent(admin, {
+            eventType: 'verify_failed',
+            outcome: outcome.locked || outcome.alreadyLocked ? 'blocked' : 'failed',
+            cisfNo: normCisf,
+            attemptsUsed: outcome.failCount,
+            userAgent: req.headers['user-agent'],
+          });
+
           if (!settings.enabled) {
             return {
               status: 404 as const,
               body: {
-                error: 'Invalid CISF Number or Account Number combination.',
+                error: 'Invalid CISF Number or Bank Account last 4 digits combination.',
               },
             };
           }
@@ -6617,7 +6799,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             return {
               status: 429 as const,
               body: {
-                error: `Invalid CISF Number or Account Number combination. (${outcome.failCount}/${outcome.maxAttempts} attempts used.) ${buildClaimLockoutMessage(
+                error: `Invalid CISF Number or Bank Account last 4 digits combination. (${outcome.failCount}/${outcome.maxAttempts} attempts used.) ${buildClaimLockoutMessage(
                   outcome.retryAfterSeconds
                 )}`,
                 locked: true,
@@ -6628,10 +6810,15 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             };
           }
 
+          const finalAttemptHint =
+            outcome.maxAttempts > 1 && outcome.failCount === outcome.maxAttempts - 1
+              ? ' Warning: 1 final attempt remaining before temporary verification lock.'
+              : '';
+
           return {
             status: 404 as const,
             body: {
-              error: `Invalid CISF Number or Account Number combination. (${outcome.failCount}/${outcome.maxAttempts} attempts used.)`,
+              error: `Invalid CISF Number or Bank Account last 4 digits combination. (${outcome.failCount}/${outcome.maxAttempts} attempts used.)${finalAttemptHint}`,
               attemptsUsed: outcome.failCount,
               maxAttempts: outcome.maxAttempts,
             },
@@ -6645,10 +6832,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         );
         const tokenHashBind =
           matchedHashes[0] || activeMatchHash || nominalMatch.activeMatchHash;
-        const { token, expiresAt } = signClaimSessionToken(
+        const tokenLast4Bind = activeLast4Hash || nominalMatch.activeLast4Hash;
+        const { token, expiresAt, jti } = signClaimSessionToken(
           normCisf,
           tokenHashBind,
-          serviceRoleKey
+          serviceRoleKey,
+          tokenLast4Bind
         );
 
         const writerClaims = await loadUnreconciledWriterClaimsForCisf(admin, normCisf);
@@ -6660,6 +6849,16 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           nominalMatch.personnel,
           verificationSource
         );
+
+        void recordPortalAccessEvent(admin, {
+          eventType: 'status_check',
+          outcome: 'success',
+          cisfNo: normCisf,
+          rank: personnel?.rank || '',
+          name: personnel?.name || '',
+          sessionJti: jti,
+          userAgent: req.headers['user-agent'],
+        });
 
         return {
           status: 200 as const,
@@ -6682,6 +6881,83 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
   });
 
+  async function resolveVerifiedSessionClaims(
+    admin: SupabaseClient,
+    verified: VerifiedClaimSessionPayload,
+    serviceRoleKey?: string
+  ): Promise<{
+    rows: Array<Record<string, unknown>>;
+    nominalPerson: ClaimPersonnelInfo | null;
+  }> {
+    const allForCisf = await loadClaimsForCisf(admin, verified.sub);
+    const scopedMasterRows = allForCisf.filter((r) =>
+      doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub)
+    );
+    const directOrLast4Rows = scopedMasterRows.filter((r) =>
+      doesSessionLast4MatchRow(r, verified.sub, verified.ah, verified.l4, serviceRoleKey)
+    );
+
+    const legacyMatchedRows: Array<Record<string, unknown>> = [];
+    if (verified.l4) {
+      const legacyUnknownRows = scopedMasterRows.filter(
+        (r) =>
+          !directOrLast4Rows.includes(r) &&
+          String(r.account_last4_hash || '').trim() === '' &&
+          !/^\d{4}$/.test(extractLast4FromMaskedAccount(r.masked_account))
+      );
+      if (legacyUnknownRows.length > 0) {
+        const nominalRows = await loadNominalRollRowsForCisf(admin, verified.sub);
+        const nominalWithLast4 = nominalRows.filter(
+          (nr) =>
+            String(nr.account_last4_hash || '').trim() !== '' ||
+            /^\d{4}$/.test(extractLast4FromMaskedAccount(nr.masked_account))
+        );
+        if (nominalWithLast4.length > 0) {
+          for (const row of legacyUnknownRows) {
+            const rowAcctHash = String(row.account_hash || '').trim();
+            const linkedNominal = rowAcctHash
+              ? nominalWithLast4.find((nr) =>
+                  constantTimeHexEqual(String(nr.account_hash || ''), rowAcctHash)
+                )
+              : undefined;
+            if (linkedNominal) {
+              if (
+                doesSessionLast4MatchRow(
+                  linkedNominal,
+                  verified.sub,
+                  '',
+                  verified.l4,
+                  serviceRoleKey
+                )
+              ) {
+                legacyMatchedRows.push(row);
+              }
+            } else if (
+              nominalWithLast4.some((nr) =>
+                doesSessionLast4MatchRow(nr, verified.sub, '', verified.l4, serviceRoleKey)
+              )
+            ) {
+              legacyMatchedRows.push(row);
+            }
+          }
+        }
+      }
+    }
+
+    const nominalPerson =
+      scopedMasterRows.length === 0
+        ? await verifyNominalRollSessionHash(
+            admin,
+            verified.sub,
+            verified.ah,
+            verified.l4,
+            serviceRoleKey
+          )
+        : null;
+
+    return { rows: [...directOrLast4Rows, ...legacyMatchedRows], nominalPerson };
+  }
+
   // ---------- PERSONNEL AUTHENTICATED CLAIM LIST & SUMMARY ----------
   app.get('/api/claims/me', setNoStore, async (req: Request, res: Response) => {
     const { url, serviceRoleKey } = getSupabaseEnv();
@@ -6701,17 +6977,11 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     try {
-      const allForCisf = await loadClaimsForCisf(admin, verified.sub);
-      const scopedMasterRows = allForCisf.filter((r) =>
-        doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub)
+      const { rows, nominalPerson } = await resolveVerifiedSessionClaims(
+        admin,
+        verified,
+        serviceRoleKey
       );
-      const rows = scopedMasterRows.filter((r) =>
-        constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
-      );
-      const nominalPerson =
-        scopedMasterRows.length === 0
-          ? await verifyNominalRollSessionHash(admin, verified.sub, verified.ah)
-          : null;
 
       if (rows.length === 0 && !nominalPerson) {
         res.status(404).json({ error: 'No claim records found for the verified personnel.' });
@@ -6727,6 +6997,16 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         nominalPerson,
         verificationSource
       );
+
+      void recordPortalAccessEvent(admin, {
+        eventType: 'status_check',
+        outcome: 'success',
+        cisfNo: verified.sub,
+        rank: personnel?.rank || '',
+        name: personnel?.name || '',
+        sessionJti: verified.jti,
+        userAgent: req.headers['user-agent'],
+      });
 
       res.json({
         ok: true,
@@ -6766,17 +7046,11 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     try {
-      const allForCisf = await loadClaimsForCisf(admin, verified.sub);
-      const scopedMasterRows = allForCisf.filter((r) =>
-        doesRowCisfMatchInput(r.cisf_no_norm || r.cisf_no, verified.sub)
+      const { rows, nominalPerson } = await resolveVerifiedSessionClaims(
+        admin,
+        verified,
+        serviceRoleKey
       );
-      const rows = scopedMasterRows.filter((r) =>
-        constantTimeHexEqual(String(r.account_hash || ''), verified.ah)
-      );
-      const nominalPerson =
-        scopedMasterRows.length === 0
-          ? await verifyNominalRollSessionHash(admin, verified.sub, verified.ah)
-          : null;
 
       if (rows.length === 0 && !nominalPerson) {
         res.status(404).json({ error: 'Claim record not found for your verified session.' });
@@ -6796,6 +7070,17 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         res.status(404).json({ error: 'Claim record not found for your verified session.' });
         return;
       }
+
+      void recordPortalAccessEvent(admin, {
+        eventType: 'detail_view',
+        outcome: 'success',
+        cisfNo: verified.sub,
+        rank: matchedClaim.rank,
+        name: matchedClaim.personnelName,
+        sessionJti: verified.jti,
+        detailRef: claimId,
+        userAgent: req.headers['user-agent'],
+      });
 
       res.json({ ok: true, claim: matchedClaim });
     } catch (err) {

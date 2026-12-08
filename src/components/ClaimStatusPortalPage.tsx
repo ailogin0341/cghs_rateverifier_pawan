@@ -396,9 +396,9 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
   };
 
   const handleAccountChange = (rawValue: string) => {
-    const digitsOnly = rawValue.replace(/\D/g, '').slice(0, 11);
+    const digitsOnly = rawValue.replace(/\D/g, '').slice(0, 4);
     setAccountNo(digitsOnly);
-    if (digitsOnly.length === 11) {
+    if (digitsOnly.length === 4) {
       setAccountValidationErr(null);
     }
   };
@@ -412,11 +412,13 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
 
     setErrorMsg(null);
     const isCisfValid = /^\d{9}$/.test(cisfNo);
-    const isAccountValid = /^\d{11}$/.test(accountNo);
+    const isAccountValid = /^\d{4}$/.test(accountNo);
 
     setCisfValidationErr(isCisfValid ? null : 'CISF Number must contain exactly 9 digits.');
     setAccountValidationErr(
-      isAccountValid ? null : 'Account Number must contain exactly 11 digits.'
+      isAccountValid
+        ? null
+        : 'Last 4 Digits of Bank Account No. must contain exactly 4 numeric digits.'
     );
 
     if (!isCisfValid || !isAccountValid) {
@@ -430,7 +432,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           cisfNo,
-          accountNo,
+          accountLast4: accountNo,
         }),
       });
 
@@ -454,7 +456,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
         if (resp.status === 429 && retrySec > 0) {
           const prefix =
             typeof data.attemptsUsed === 'number' && typeof data.maxAttempts === 'number'
-              ? `Invalid CISF Number or Account Number combination. (${data.attemptsUsed}/${data.maxAttempts} attempts used.) `
+              ? `Invalid CISF Number or Bank Account last 4 digits combination. (${data.attemptsUsed}/${data.maxAttempts} attempts used.) `
               : '';
           setLockedCisfNo(cisfNo);
           setLockoutPrefix(prefix);
@@ -466,7 +468,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
               resp,
               data,
               rawText,
-              'Invalid CISF Number or Account Number combination.'
+              'Invalid CISF Number or Bank Account last 4 digits combination.'
             )
           );
         }
@@ -675,7 +677,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                   Check Your Medical Claim Status
                 </h2>
                 <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                  No user account is required. Verify your identity using your CISF Number and bank Account Number.
+                  No user account is required. Verify your identity using your CISF Number and the last 4 digits of your registered Bank Account Number.
                 </p>
               </div>
 
@@ -714,29 +716,37 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     htmlFor="claimAccountNo"
                     className="block text-sm font-medium text-slate-700 mb-1.5"
                   >
-                    Account No.
+                    Last 4 Digits of Bank Account No.
                   </label>
-                  <div className="relative">
+                  <div
+                    className={`relative flex items-center border rounded-lg overflow-hidden focus-within:ring-2 focus-within:ring-blue-600 focus-within:border-blue-600 ${
+                      accountValidationErr ? 'border-red-400' : 'border-slate-300'
+                    } ${isCurrentCisfLocked ? 'bg-slate-100' : 'bg-white'}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="px-3.5 py-2.5 bg-slate-100 border-r border-slate-200 text-sm font-mono font-semibold text-slate-500 tracking-wider select-none shrink-0"
+                    >
+                      XXXXXXX
+                    </span>
                     <input
                       id="claimAccountNo"
                       type={showAccount ? 'text' : 'password'}
                       inputMode="numeric"
                       pattern="[0-9]*"
-                      maxLength={11}
+                      maxLength={4}
                       value={accountNo}
                       onChange={(e) => handleAccountChange(e.target.value)}
                       disabled={isCurrentCisfLocked}
-                      placeholder="Enter 11-digit Bank Account Number"
+                      placeholder="Last 4 digits"
                       autoComplete="off"
                       aria-invalid={Boolean(accountValidationErr)}
-                      className={`w-full pl-3.5 pr-11 py-2.5 text-sm border rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900 font-mono disabled:bg-slate-100 disabled:text-slate-500 ${
-                        accountValidationErr ? 'border-red-400' : 'border-slate-300'
-                      }`}
+                      className="w-full pl-3 pr-11 py-2.5 text-sm bg-transparent outline-none text-slate-900 font-mono tracking-widest disabled:bg-slate-100 disabled:text-slate-500"
                     />
                     <button
                       type="button"
                       onClick={() => setShowAccount((prev) => !prev)}
-                      aria-label={showAccount ? 'Hide Account Number' : 'Show Account Number'}
+                      aria-label={showAccount ? 'Hide Last 4 Digits' : 'Show Last 4 Digits'}
                       className="absolute right-3 top-2.5 p-1 text-slate-400 hover:text-slate-600"
                     >
                       {showAccount ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -748,7 +758,7 @@ export function ClaimStatusPortalPage({ onBackToLogin }: ClaimStatusPortalPagePr
                     </p>
                   )}
                   <p className="text-xs text-slate-500 mt-1">
-                    Enter your 9-digit CISF No. and 11-digit registered Bank Account No. Verified on the server and never saved in browser storage.
+                    Enter your 9-digit CISF No. and the last 4 digits of your registered Bank Account No. Details are used solely for identity verification, verified securely on the server and never saved in browser storage.
                   </p>
                 </div>
 

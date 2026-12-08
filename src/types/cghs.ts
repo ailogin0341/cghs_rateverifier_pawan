@@ -304,7 +304,12 @@ export type AppPage =
   | 'adminSettings'
   | 'userMgmt'
   | 'auditLog'
-  | 'loginHistory';
+  | 'loginHistory'
+  | 'monitoringOverview'
+  | 'monitoringPersonnelHistory'
+  | 'monitoringCoyUtilization'
+  | 'monitoringSecurityLogs'
+  | 'monitoringMisReports';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 

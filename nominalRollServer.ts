@@ -2,6 +2,8 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Express, NextFunction, Request, Response } from 'express';
 import * as XLSX from 'xlsx';
 import {
+  extractAccountLast4,
+  hashAccountLast4,
   hashAccountNo,
   maskAccountNo,
   normalizeAccountNo,
@@ -89,6 +91,7 @@ interface ParsedNominalValidRow {
   rank: string;
   fullName: string;
   accountHash: string;
+  accountLast4Hash: string;
   maskedAccount: string;
   hasAccountNo: boolean;
 }
@@ -298,6 +301,7 @@ export function parseNominalRollExcelBuffer(
     }
 
     let accountHash = '';
+    let accountLast4Hash = '';
     let maskedAccount = '';
     if (hasAccountValue) {
       if (!/^\d{11}$/.test(cleanAccount)) {
@@ -306,11 +310,16 @@ export function parseNominalRollExcelBuffer(
         );
         maskedAccount = maskAccountNo(cleanAccount);
       } else if (cleanCisf) {
+        const cleanCisfNorm = normalizeCisfNo(cleanCisf);
         accountHash = hashAccountNo(
-          normalizeCisfNo(cleanCisf),
+          cleanCisfNorm,
           cleanAccount,
           explicitServiceRoleKey
         );
+        const last4 = extractAccountLast4(cleanAccount);
+        accountLast4Hash = /^\d{4}$/.test(last4)
+          ? hashAccountLast4(cleanCisfNorm, last4, explicitServiceRoleKey)
+          : '';
         maskedAccount = maskAccountNo(cleanAccount);
       }
     }
@@ -359,6 +368,7 @@ export function parseNominalRollExcelBuffer(
         rank: cleanRank,
         fullName: cleanName,
         accountHash,
+        accountLast4Hash,
         maskedAccount,
         hasAccountNo: Boolean(accountHash),
       });
@@ -1015,6 +1025,7 @@ export function attachNominalRollServer(
               rank: r.rank,
               full_name: r.fullName,
               account_hash: r.accountHash || '',
+              account_last4_hash: r.accountLast4Hash || '',
               masked_account: r.maskedAccount || '',
             }));
             const { data: rpcRes, error: rpcErr } = await db.rpc(
@@ -1066,13 +1077,29 @@ export function attachNominalRollServer(
                     rank: r.rank,
                     full_name: r.fullName,
                     account_hash: r.accountHash,
+                    account_last4_hash: r.accountLast4Hash,
                     masked_account: r.maskedAccount,
                     updated_by: auth.profile.username,
                     updated_at: nowIso,
                   }));
-                  const { error: upsErr } = await db
+                  let { error: upsErr } = await db
                     .from('nominal_roll')
                     .upsert(payloadWithAcct, { onConflict: 'cisf_no' });
+                  if (upsErr && isSchemaFallbackError(upsErr)) {
+                    const retryPayload = withAcct.map((r) => ({
+                      cisf_no: r.cisfNo,
+                      rank: r.rank,
+                      full_name: r.fullName,
+                      account_hash: r.accountHash,
+                      masked_account: r.maskedAccount,
+                      updated_by: auth.profile.username,
+                      updated_at: nowIso,
+                    }));
+                    const retryRes = await db
+                      .from('nominal_roll')
+                      .upsert(retryPayload, { onConflict: 'cisf_no' });
+                    upsErr = retryRes.error;
+                  }
                   if (upsErr) {
                     if (isSchemaFallbackError(upsErr)) {
                       schemaFallbackTriggered = true;
@@ -1137,10 +1164,16 @@ export function attachNominalRollServer(
               }
             }
 
-            // Preserve existing accountHash, maskedAccount, and Coy mapping in fallback user_work store
+            // Preserve existing accountHash, accountLast4Hash, maskedAccount, and Coy mapping in fallback user_work store
             const existingFallbackMeta = new Map<
               string,
-              { accountHash: string; maskedAccount: string; coy: string; isNewArrival: boolean }
+              {
+                accountHash: string;
+                accountLast4Hash: string;
+                maskedAccount: string;
+                coy: string;
+                isNewArrival: boolean;
+              }
             >();
             const chunkWorkIds = chunk.map((r) => `${NOMINAL_ROLL_WORK_PREFIX}${r.cisfNo}`);
             const { data: existingWorkRows } = await db
@@ -1154,6 +1187,7 @@ export function attachNominalRollServer(
               if (ew.id && ew.content && typeof ew.content === 'object') {
                 existingFallbackMeta.set(ew.id, {
                   accountHash: String(ew.content.accountHash || '').trim(),
+                  accountLast4Hash: String(ew.content.accountLast4Hash || '').trim(),
                   maskedAccount: String(ew.content.maskedAccount || '').trim(),
                   coy: normalizeCoyLabel(ew.content.coy) || '',
                   isNewArrival: Boolean(ew.content.isNewArrival),
@@ -1173,6 +1207,9 @@ export function attachNominalRollServer(
                 reconciledNewArrivalsCount += 1;
               }
               const finalHash = r.accountHash || preserved?.accountHash || '';
+              const finalLast4Hash = r.accountHash
+                ? r.accountLast4Hash
+                : preserved?.accountLast4Hash || '';
               const finalMasked = r.accountHash
                 ? r.maskedAccount
                 : preserved?.maskedAccount || '';
@@ -1188,7 +1225,11 @@ export function attachNominalRollServer(
                   ...(finalCoy ? { coy: finalCoy } : {}),
                   isNewArrival: false,
                   ...(finalHash
-                    ? { accountHash: finalHash, maskedAccount: finalMasked }
+                    ? {
+                        accountHash: finalHash,
+                        ...(finalLast4Hash ? { accountLast4Hash: finalLast4Hash } : {}),
+                        maskedAccount: finalMasked,
+                      }
                     : {}),
                   updatedBy: auth.profile.username,
                 },
@@ -1345,8 +1386,8 @@ export function attachNominalRollServer(
     }
   );
 
-  // ---------- HQRS WRITER ONLY: COY-WISE NOMINAL ROLL UPLOAD ----------
-  const requireHqrsWriterRole = async (
+  // ---------- ADMIN, APPROVED USERS & APPROVED HQRS WRITERS: COY-WISE NOMINAL ROLL UPLOAD ----------
+  const requireCoyNominalRollUploadRole = async (
     req: AuthedReqLike,
     res: Response,
     next: NextFunction
@@ -1354,12 +1395,14 @@ export function attachNominalRollServer(
     const auth = req.sbAuth;
     const rawCoy = (auth?.profile as { coy?: unknown } | undefined)?.coy;
     const normalizedCoy = normalizeCoyLabel(rawCoy);
-    if (
-      !auth ||
-      auth.profile.status !== 'active' ||
-      auth.profile.role !== 'writer' ||
-      normalizedCoy !== 'HQrs-Coy'
-    ) {
+    const isAllowed =
+      Boolean(auth) &&
+      auth!.profile.status === 'active' &&
+      (auth!.profile.role === 'admin' ||
+        auth!.profile.role === 'user' ||
+        (auth!.profile.role === 'writer' && normalizedCoy === 'HQrs-Coy'));
+
+    if (!isAllowed) {
       try {
         const { url, serviceRoleKey } = getSupabaseEnv();
         const db = createAdminClient(url, serviceRoleKey) || auth?.client;
@@ -1368,7 +1411,7 @@ export function attachNominalRollServer(
             user_id: auth.uid,
             username: auth.profile.username,
             action: 'UNAUTHORIZED_COY_NOMINAL_ACCESS',
-            details: `Denied Coy-wise Nominal Roll access to ${auth.profile.username} (role=${auth.profile.role}, coy=${String(rawCoy || '-')}) on ${req.path}`,
+            details: `Denied Coy-wise Nominal Roll access to ${auth.profile.username} (role=${auth.profile.role}, status=${auth.profile.status}, coy=${String(rawCoy || '-')}) on ${req.path}`,
             device: 'Web Browser',
           });
         }
@@ -1376,7 +1419,8 @@ export function attachNominalRollServer(
         // non-fatal audit log write
       }
       res.status(403).json({
-        error: 'Access denied. Coy-wise Nominal Roll Upload is restricted exclusively to approved HQrs Writers.',
+        error:
+          'Access denied. Coy-wise Nominal Roll Upload is restricted to Administrators, approved Users, and approved HQrs Writers.',
       });
       return;
     }
@@ -1386,7 +1430,7 @@ export function attachNominalRollServer(
   app.get(
     '/api/coy-nominal-roll/stats',
     requireSupabaseAuth,
-    requireHqrsWriterRole,
+    requireCoyNominalRollUploadRole,
     async (req: AuthedReqLike, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const auth = req.sbAuth!;
@@ -1405,7 +1449,7 @@ export function attachNominalRollServer(
   app.post(
     '/api/coy-nominal-roll/validate',
     requireSupabaseAuth,
-    requireHqrsWriterRole,
+    requireCoyNominalRollUploadRole,
     async (req: AuthedReqLike, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const auth = req.sbAuth!;
@@ -1456,7 +1500,7 @@ export function attachNominalRollServer(
   app.get(
     '/api/coy-nominal-roll/revalidate',
     requireSupabaseAuth,
-    requireHqrsWriterRole,
+    requireCoyNominalRollUploadRole,
     async (req: AuthedReqLike, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const auth = req.sbAuth!;
@@ -1511,7 +1555,7 @@ export function attachNominalRollServer(
   app.post(
     '/api/coy-nominal-roll/confirm',
     requireSupabaseAuth,
-    requireHqrsWriterRole,
+    requireCoyNominalRollUploadRole,
     async (req: AuthedReqLike, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const auth = req.sbAuth!;
@@ -1808,6 +1852,7 @@ export function attachNominalRollServer(
                         coy: nr.coy,
                         isNewArrival: true,
                         updatedBy: auth.profile.username,
+                        updatedByRole: auth.profile.role,
                       },
                       updated_at: nowIso,
                     })),
@@ -1830,6 +1875,7 @@ export function attachNominalRollServer(
                     coy: r.coy,
                     isNewArrival: r.isNewArrival,
                     coyUpdatedBy: auth.profile.username,
+                    coyUpdatedByRole: auth.profile.role,
                     coyUpdatedAt: nowIso,
                   },
                   updated_at: nowIso,
@@ -1840,12 +1886,19 @@ export function attachNominalRollServer(
           }
         }
 
+        const actorRoleLabel =
+          auth.profile.role === 'admin'
+            ? 'Administrator'
+            : auth.profile.role === 'user'
+              ? 'Authorized User'
+              : 'HQrs Writer';
+
         // Write comprehensive audit logs (no approval required)
         await db.from('audit_logs').insert({
           user_id: auth.uid,
           username: auth.profile.username,
           action: 'COY_NOMINAL_ROLL_UPLOAD',
-          details: `HQrs Writer ${auth.profile.username} uploaded Coy Nominal Roll "${fileName}": ${matchedUpdatedCount} matched, ${coyAssignedCount} Coy assigned, ${coyChangedCount} Coy updated, ${newArrivalsConfirmedCount} New Arrival(s), ${correctedMatchedCount} corrected, ${autoDedupConfirmedCount} duplicate(s) skipped, ${removedCount} removed`,
+          details: `${actorRoleLabel} ${auth.profile.username} (role=${auth.profile.role}) uploaded Coy Nominal Roll "${fileName}" at ${nowIso}: ${matchedUpdatedCount} matched, ${coyAssignedCount} Coy assigned, ${coyChangedCount} Coy updated, ${newArrivalsConfirmedCount} New Arrival(s), ${correctedMatchedCount} corrected, ${autoDedupConfirmedCount} duplicate(s) skipped, ${removedCount} removed`,
           device: 'Web Browser',
         });
 
@@ -1854,7 +1907,7 @@ export function attachNominalRollServer(
             user_id: auth.uid,
             username: auth.profile.username,
             action: 'COY_NEW_ARRIVAL_CONFIRMED',
-            details: `HQrs Writer ${auth.profile.username} confirmed ${newArrivalsConfirmedCount} New Arrival(s): ${newArrivalCisfs.slice(0, 20).join(', ')}${newArrivalCisfs.length > 20 ? ' ...' : ''}`,
+            details: `${actorRoleLabel} ${auth.profile.username} (role=${auth.profile.role}) confirmed ${newArrivalsConfirmedCount} New Arrival(s) at ${nowIso}: ${newArrivalCisfs.slice(0, 20).join(', ')}${newArrivalCisfs.length > 20 ? ' ...' : ''}`,
             device: 'Web Browser',
           });
         }
@@ -1864,7 +1917,7 @@ export function attachNominalRollServer(
             user_id: auth.uid,
             username: auth.profile.username,
             action: 'COY_MAPPING_UPDATED',
-            details: `HQrs Writer ${auth.profile.username} updated Coy mappings (${coyAssignedCount} assigned, ${coyChangedCount} changed)`,
+            details: `${actorRoleLabel} ${auth.profile.username} (role=${auth.profile.role}) updated Coy mappings at ${nowIso} (${coyAssignedCount} assigned, ${coyChangedCount} changed)`,
             device: 'Web Browser',
           });
         }

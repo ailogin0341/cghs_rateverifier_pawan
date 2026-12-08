@@ -201,13 +201,14 @@ export function CoyNominalRollUploadPage({
   const [rowFeedback, setRowFeedback] = useState<Record<string, { type: 'error' | 'success'; msg: string }>>({});
   const [confirmResult, setConfirmResult] = useState<CoyNominalRollConfirmResponse | null>(null);
 
-  const isAuthorizedHqrs =
-    currentUser.role === 'writer' &&
+  const isAuthorizedCoyUploader =
     currentUser.status === 'active' &&
-    normalizeCoyClient(currentUser.coy) === 'HQrs-Coy';
+    (currentUser.role === 'admin' ||
+      currentUser.role === 'user' ||
+      (currentUser.role === 'writer' && normalizeCoyClient(currentUser.coy) === 'HQrs-Coy'));
 
   const fetchStats = useCallback(async () => {
-    if (!isAuthorizedHqrs) return;
+    if (!isAuthorizedCoyUploader) return;
     if (!supabaseEnabled) {
       const local = readLocalNominalRoll();
       const vals = Object.values(local);
@@ -234,7 +235,7 @@ export function CoyNominalRollUploadPage({
     } finally {
       setStatsLoading(false);
     }
-  }, [isAuthorizedHqrs, supabaseEnabled, sbFetch]);
+  }, [isAuthorizedCoyUploader, supabaseEnabled, sbFetch]);
 
   useEffect(() => {
     void fetchStats();
@@ -271,7 +272,7 @@ export function CoyNominalRollUploadPage({
   };
 
   const handleFileSelected = async (file: File) => {
-    if (!isAuthorizedHqrs) return;
+    if (!isAuthorizedCoyUploader) return;
     setErrorMsg(null);
     setConfirmResult(null);
     setValidation(null);
@@ -854,9 +855,15 @@ export function CoyNominalRollUploadPage({
           storageSaved: false,
         });
         resetStaging();
+        const actorRoleLabel =
+          currentUser.role === 'admin'
+            ? 'Administrator'
+            : currentUser.role === 'user'
+              ? 'Authorized User'
+              : 'HQrs Writer';
         onLogAudit(
           'COY_NOMINAL_ROLL_UPLOAD',
-          `HQrs Writer uploaded Coy Nominal Roll "${validation.fileName}": ${matchedUpdatedCount} matched, ${newArrivalsConfirmedCount} New Arrivals`
+          `${actorRoleLabel} ${currentUser.username} (role=${currentUser.role}) uploaded Coy Nominal Roll "${validation.fileName}" at ${nowIso}: ${matchedUpdatedCount} matched, ${coyAssignedCount} Coy assigned, ${coyChangedCount} Coy updated, ${newArrivalsConfirmedCount} New Arrivals`
         );
         onToast('Coy-wise Nominal Roll updated successfully.', 'success');
         return;
@@ -895,9 +902,15 @@ export function CoyNominalRollUploadPage({
       setConfirmResult(data);
       resetStaging();
       notifyNominalRollUpdated();
+      const actorRoleLabel =
+        currentUser.role === 'admin'
+          ? 'Administrator'
+          : currentUser.role === 'user'
+            ? 'Authorized User'
+            : 'HQrs Writer';
       onLogAudit(
         'COY_NOMINAL_ROLL_UPLOAD',
-        `Coy Nominal Roll "${data.fileName}" saved: ${data.coyAssignedCount} assigned, ${data.coyChangedCount} updated, ${data.newArrivalsConfirmedCount} New Arrivals`
+        `${actorRoleLabel} ${currentUser.username} (role=${currentUser.role}) saved Coy Nominal Roll "${data.fileName}" at ${data.lastUpdated || new Date().toISOString()}: ${data.coyAssignedCount} assigned, ${data.coyChangedCount} updated, ${data.newArrivalsConfirmedCount} New Arrivals`
       );
       onToast(
         `Coy Nominal Roll saved: ${data.matchedUpdatedCount} matched, ${data.newArrivalsConfirmedCount} New Arrival(s).`,
@@ -910,14 +923,15 @@ export function CoyNominalRollUploadPage({
     }
   };
 
-  if (!isAuthorizedHqrs) {
+  if (!isAuthorizedCoyUploader) {
     return (
       <div className="bg-red-50 border border-red-200 rounded-xl p-6 text-red-900 flex items-start gap-3">
         <AlertCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
         <div className="text-sm">
           <div className="font-bold">Access Restricted</div>
           <p className="text-xs text-red-800 mt-1">
-            Coy-wise Nominal Roll Upload is accessible exclusively to approved HQrs Writers.
+            Coy-wise Nominal Roll Upload is accessible exclusively to Administrators, approved
+            Users, and approved HQrs Writers.
           </p>
         </div>
       </div>
@@ -958,7 +972,7 @@ export function CoyNominalRollUploadPage({
                 : 'Not uploaded yet'}
             </div>
             <div className="text-[11px] text-slate-500 mt-0.5">
-              Direct HQrs Coy mapping (no approval delay)
+              Direct Coy mapping (no approval delay)
             </div>
           </div>
           <button

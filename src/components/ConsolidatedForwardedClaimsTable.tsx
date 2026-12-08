@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -166,6 +167,7 @@ interface ConsolidatedForwardedClaimsTableProps {
   ) => void;
   onWriterEditClaim?: (claim: WriterClaimSubmission) => void;
   onWriterForwardClaim?: (claim: WriterClaimSubmission) => void;
+  onDeleteClaimItem?: (claim: WriterClaimSubmission, item: WriterClaimItem) => void;
 }
 
 export function ConsolidatedForwardedClaimsTable({
@@ -184,6 +186,7 @@ export function ConsolidatedForwardedClaimsTable({
   onReviewAction,
   onWriterEditClaim,
   onWriterForwardClaim,
+  onDeleteClaimItem,
 }: ConsolidatedForwardedClaimsTableProps) {
   const [statusFilter, setStatusFilter] = useState<ConsolidatedStatusFilter>(
     initialStatusFilter || 'All'
@@ -201,6 +204,11 @@ export function ConsolidatedForwardedClaimsTable({
   const isUnitStaff =
     (currentUser.role === 'admin' || currentUser.role === 'user') && Boolean(onReviewAction);
   const isWriter = currentUser.role === 'writer';
+  const canDeleteClaims =
+    !isWriter &&
+    (currentUser.role === 'admin' || currentUser.role === 'user') &&
+    currentUser.status === 'active' &&
+    Boolean(onDeleteClaimItem);
 
   const coyOptions = useMemo(() => {
     const set = new Set<string>(WRITER_COY_OPTIONS);
@@ -623,6 +631,23 @@ export function ConsolidatedForwardedClaimsTable({
                             </button>
                           </>
                         )}
+
+                        {canDeleteClaims &&
+                          onDeleteClaimItem &&
+                          (claim.status === 'Forwarded' ||
+                            claim.status === 'Under Review' ||
+                            claim.status === 'Returned' ||
+                            claim.status === 'Accepted') && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteClaimItem(claim, item)}
+                              title="Permanently Delete Claim"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Delete</span>
+                            </button>
+                          )}
 
                         {writerCanEdit && onWriterEditClaim && (
                           <button

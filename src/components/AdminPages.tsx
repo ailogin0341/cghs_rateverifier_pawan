@@ -58,6 +58,7 @@ interface AdminSettingsPageProps {
   onRestoreBackup: (jsonText: string) => void;
   onLogAudit: (action: string, details: string) => void;
   onToast: (msg: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function AdminSettingsPage({
@@ -70,6 +71,7 @@ export function AdminSettingsPage({
   onRestoreBackup,
   onLogAudit,
   onToast,
+  onDirtyChange,
 }: AdminSettingsPageProps) {
   const [aiProvider, setAiProvider] = useState<'gemini' | 'openai'>(
     config.aiProvider === 'openai' ? 'openai' : 'gemini'
@@ -199,6 +201,34 @@ export function AdminSettingsPage({
       cancelled = true;
     };
   }, [supabaseEnabled, sbFetch]);
+
+  const hasUnsavedChanges =
+    aiProvider !== (config.aiProvider === 'openai' ? 'openai' : 'gemini') ||
+    openaiKey !== config.openaiKey ||
+    openaiModel !== config.openaiModel ||
+    googleKey !== config.googleKey ||
+    slab1 !== String(config.slab1) ||
+    slab2 !== String(config.slab2) ||
+    sessionTimeout !== String(config.sessionTimeout) ||
+    maxAttempts !== String(config.maxAttempts) ||
+    lockoutDuration !== String(config.lockoutDuration) ||
+    adminSecretKey !== config.adminSecretKey ||
+    requireApproval !== Boolean(config.requireRegistrationApproval) ||
+    (!claimSecLoading &&
+      (claimSecEnabled !== Boolean(claimSecActive.enabled) ||
+        claimSecMaxAttempts !== String(claimSecActive.maxAttempts) ||
+        claimSecLockoutDuration !== String(claimSecActive.lockoutDuration) ||
+        claimSecLockoutUnit !== (claimSecActive.lockoutUnit === 'hours' ? 'hours' : 'minutes')));
+
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedChanges);
+  }, [hasUnsavedChanges, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   const handleSaveClaimSecuritySettings = async () => {
     setClaimSecError(null);
@@ -926,6 +956,8 @@ interface UserManagementPageProps {
   users: User[];
   currentUser: User;
   writerOnlyMode?: boolean;
+  initialStatusFilter?: 'all' | UserStatus;
+  statusFilterTrigger?: number;
   onUpdateUsers: (next: User[], auditAction: string, auditDetails: string, toastMsg: string) => void;
   onApproveUser?: (username: string) => Promise<boolean>;
   onRejectUser?: (username: string, remarks?: string) => Promise<boolean>;
@@ -952,6 +984,8 @@ export function UserManagementPage({
   users,
   currentUser,
   writerOnlyMode = false,
+  initialStatusFilter,
+  statusFilterTrigger,
   onUpdateUsers,
   onApproveUser,
   onRejectUser,
@@ -960,8 +994,14 @@ export function UserManagementPage({
   onToast,
 }: UserManagementPageProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | UserStatus>(
-    writerOnlyMode ? 'pending' : 'all'
+    initialStatusFilter ?? (writerOnlyMode ? 'pending' : 'all')
   );
+
+  useEffect(() => {
+    if (statusFilterTrigger !== undefined && initialStatusFilter) {
+      setStatusFilter(initialStatusFilter);
+    }
+  }, [initialStatusFilter, statusFilterTrigger]);
   const [reviewingUser, setReviewingUser] = useState<string | null>(null);
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editIdx, setEditIdx] = useState(-1);
