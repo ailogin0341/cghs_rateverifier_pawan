@@ -29,6 +29,7 @@ import {
 import { inr } from '../utils/calculations';
 import { safeParseJsonResponse } from '../utils/safeJson';
 import { ConsolidatedStatusFilter } from './ConsolidatedForwardedClaimsTable';
+import { ClaimRegisterReconciliationAlert } from './ClaimRegisterReconciliationAlert';
 import { readLocalNominalRoll } from './NominalRollUploadPage';
 
 interface DashboardPageProps {
@@ -134,6 +135,12 @@ export function DashboardPage({
 
   return (
     <div className="space-y-6">
+      <ClaimRegisterReconciliationAlert
+        supabaseEnabled={supabaseEnabled}
+        sbFetch={sbFetch}
+        onNavigate={onNavigate}
+      />
+
       {/* A. Overall Audit Statistics */}
       <section aria-labelledby="admin-audit-stats-heading" className="space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">

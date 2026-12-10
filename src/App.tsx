@@ -3837,6 +3837,8 @@ export default function App() {
                     masterCount={persisted.cghsMaster.length}
                     users={persisted.users.filter((u) => u.role === 'writer')}
                     forwardedClaims={forwardedClaims}
+                    supabaseEnabled={supabaseEnabled}
+                    sbFetch={sbFetch}
                     onNavigate={handleNavigate}
                     onOpenForwardedWithFilter={openForwardedWithFilter}
                   />

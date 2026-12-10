@@ -58,53 +58,60 @@ const MONTHS: Array<{ value: number; label: string }> = [
   { value: 12, label: 'December' },
 ];
 
+const STATUS_ORDER: ClaimAnalyticsStatusKey[] = [
+  'unit_pending',
+  'management_pending',
+  'passed',
+  'returned',
+];
+
 const STATUS_VISUALS: Record<
   ClaimAnalyticsStatusKey,
   {
-    shortLabel: string;
+    label: string;
     topStart: string;
     topEnd: string;
     wallStart: string;
     wallEnd: string;
     swatchClass: string;
-    badgeClass: string;
+    dotHex: string;
   }
 > = {
-  passed: {
-    shortLabel: 'Passed',
-    topStart: '#22C55E',
-    topEnd: '#15803D',
-    wallStart: '#166534',
-    wallEnd: '#14532D',
-    swatchClass: 'bg-emerald-600',
-    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  unit_pending: {
+    label: 'Unit Level Pending',
+    topStart: '#FB923C',
+    topEnd: '#EA580C',
+    wallStart: '#C2410C',
+    wallEnd: '#9A3412',
+    swatchClass: 'bg-orange-500',
+    dotHex: '#EA580C',
   },
-  pending: {
-    shortLabel: 'Pending',
+  management_pending: {
+    label: 'Pending with Management',
     topStart: '#3B82F6',
     topEnd: '#1D4ED8',
     wallStart: '#1E40AF',
     wallEnd: '#172554',
     swatchClass: 'bg-blue-600',
-    badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
+    dotHex: '#2563EB',
+  },
+  passed: {
+    label: 'Passed',
+    topStart: '#22C55E',
+    topEnd: '#15803D',
+    wallStart: '#166534',
+    wallEnd: '#14532D',
+    swatchClass: 'bg-emerald-600',
+    dotHex: '#16A34A',
   },
   returned: {
-    shortLabel: 'Returned',
+    label: 'Returned / Objection',
     topStart: '#EF4444',
     topEnd: '#B91C1C',
     wallStart: '#991B1B',
     wallEnd: '#7F1D1D',
     swatchClass: 'bg-red-600',
-    badgeClass: 'bg-red-50 text-red-800 border-red-200',
-  },
-  paid: {
-    shortLabel: 'Paid',
-    topStart: '#FACC15',
-    topEnd: '#D97706',
-    wallStart: '#B45309',
-    wallEnd: '#78350F',
-    swatchClass: 'bg-amber-400',
-    badgeClass: 'bg-amber-50 text-amber-900 border-amber-200',
+    dotHex: '#DC2626',
   },
 };
 
@@ -211,23 +218,37 @@ function getFrontFacingIntervals(start: number, end: number): Array<[number, num
   return intervals;
 }
 
-interface ComputedSlice {
+interface ComputedPieSlice {
   item: ClaimAnalyticsBreakdownItem;
   startAngle: number;
   endAngle: number;
   midAngle: number;
+  sweep: number;
   isFullCircle: boolean;
   sharePct: number;
   value: number;
 }
 
+interface PieCalloutLayout {
+  slice: ComputedPieSlice;
+  isRight: boolean;
+  ax: number;
+  ay: number;
+  elbowX: number;
+  elbowY: number;
+  endX: number;
+  labelY: number;
+}
+
 function Pie3DChart({
   breakdown,
+  totalClaims,
   metricMode,
   activeKey,
   onSelectKey,
 }: {
   breakdown: ClaimAnalyticsBreakdownItem[];
+  totalClaims: number;
   metricMode: MetricMode;
   activeKey: ClaimAnalyticsStatusKey | null;
   onSelectKey: (key: ClaimAnalyticsStatusKey | null) => void;
@@ -239,21 +260,24 @@ function Pie3DChart({
     return () => window.cancelAnimationFrame(id);
   }, []);
 
-  const cx = 210;
-  const cy = 128;
-  const rx = 156;
-  const ry = 102;
+  const cx = 220;
+  const cy = 132;
+  const rx = 152;
+  const ry = 98;
   const depth = 34;
 
-  const slices: ComputedSlice[] = useMemo(() => {
-    const values = breakdown.map((b) =>
+  const slices: ComputedPieSlice[] = useMemo(() => {
+    const nonZero = breakdown.filter((b) =>
+      metricMode === 'amount' ? Number(b.amountClaimed) > 0 : Number(b.count) > 0
+    );
+    const values = nonZero.map((b) =>
       metricMode === 'amount' ? Math.max(0, b.amountClaimed) : Math.max(0, b.count)
     );
     const total = values.reduce((acc, v) => acc + v, 0);
     if (total <= 0) return [];
 
     let cursor = -Math.PI * 0.68;
-    return breakdown.map((item, idx) => {
+    return nonZero.map((item, idx) => {
       const val = values[idx];
       const frac = val / total;
       const sweep = frac * Math.PI * 2;
@@ -265,9 +289,9 @@ function Pie3DChart({
         startAngle,
         endAngle,
         midAngle: (startAngle + endAngle) / 2,
+        sweep,
         isFullCircle: sweep >= Math.PI * 2 - 1e-4,
-        sharePct:
-          metricMode === 'amount' ? item.amountSharePct : item.claimSharePct,
+        sharePct: metricMode === 'amount' ? item.amountSharePct : item.claimSharePct,
         value: val,
       };
     });
@@ -275,7 +299,7 @@ function Pie3DChart({
 
   const frontWalls = useMemo(() => {
     const list: Array<{
-      slice: ComputedSlice;
+      slice: ComputedPieSlice;
       a0: number;
       a1: number;
       scx: number;
@@ -310,16 +334,75 @@ function Pie3DChart({
     });
   }, [slices, activeKey]);
 
+  const calloutLayouts: PieCalloutLayout[] = useMemo(() => {
+    const narrow = slices.filter((s) => !s.isFullCircle && s.sweep < 0.44);
+    if (narrow.length === 0) return [];
+
+    const rawLayouts: PieCalloutLayout[] = narrow.map((s) => {
+      const isActive = activeKey === s.item.key;
+      const offset = isActive ? 10 : 0;
+      const scx = cx + offset * Math.cos(s.midAngle);
+      const scy = cy + offset * Math.sin(s.midAngle) - (isActive ? 4 : 0);
+      const cos = Math.cos(s.midAngle);
+      const sin = Math.sin(s.midAngle);
+      const isRight = cos >= 0;
+      const ax = scx + (rx - 4) * cos;
+      const ay = scy + (ry - 4) * sin;
+      const elbowX = scx + (rx + 14) * cos;
+      const elbowY = scy + (ry + 14) * sin;
+      const endX = isRight ? cx + rx + 24 : cx - rx - 24;
+      return {
+        slice: s,
+        isRight,
+        ax,
+        ay,
+        elbowX,
+        elbowY,
+        endX,
+        labelY: elbowY,
+      };
+    });
+
+    const resolveSideSpacing = (items: PieCalloutLayout[]) => {
+      const sorted = [...items].sort((a, b) => a.labelY - b.labelY);
+      const minGap = 22;
+      for (let i = 1; i < sorted.length; i += 1) {
+        if (sorted[i].labelY - sorted[i - 1].labelY < minGap) {
+          sorted[i].labelY = sorted[i - 1].labelY + minGap;
+        }
+      }
+      for (let i = sorted.length - 1; i >= 0; i -= 1) {
+        if (sorted[i].labelY > 282) {
+          sorted[i].labelY = 282;
+        }
+        if (i > 0 && sorted[i].labelY - sorted[i - 1].labelY < minGap) {
+          sorted[i - 1].labelY = sorted[i].labelY - minGap;
+        }
+      }
+      return sorted;
+    };
+
+    const rightItems = resolveSideSpacing(rawLayouts.filter((l) => l.isRight));
+    const leftItems = resolveSideSpacing(rawLayouts.filter((l) => !l.isRight));
+    return [...rightItems, ...leftItems];
+  }, [slices, activeKey]);
+
   if (slices.length === 0) return null;
 
   return (
     <div
-      className={`relative w-full max-w-[440px] mx-auto select-none transition-all duration-500 ease-out ${
+      className={`relative w-full max-w-[460px] mx-auto select-none transition-all duration-500 ease-out ${
         entered ? 'opacity-100 scale-100' : 'opacity-0 scale-95'
       }`}
     >
+      <div className="text-center mb-1">
+        <span className="text-xs font-semibold text-slate-600">Total Medical Claims: </span>
+        <span className="font-display text-base font-extrabold text-[#0A254F] tabular-nums">
+          {totalClaims.toLocaleString('en-IN')}
+        </span>
+      </div>
       <svg
-        viewBox="0 0 420 302"
+        viewBox="0 0 440 302"
         className="w-full h-auto overflow-visible"
         role="img"
         aria-label="3D Medical Claim Status Distribution Pie Chart"
@@ -382,10 +465,21 @@ function Pie3DChart({
           .map((s) => (
             <g
               key={`top-${s.item.key}`}
-              className="cursor-pointer"
+              className="cursor-pointer focus:outline-none"
+              tabIndex={0}
+              role="button"
+              aria-label={`${STATUS_VISUALS[s.item.key].label}: ${s.item.count} claims, ${s.sharePct.toFixed(1)}%`}
               onMouseEnter={() => onSelectKey(s.item.key)}
               onMouseLeave={() => onSelectKey(null)}
+              onFocus={() => onSelectKey(s.item.key)}
+              onBlur={() => onSelectKey(null)}
               onClick={() => onSelectKey(s.item.key)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectKey(s.item.key);
+                }
+              }}
             >
               {s.isFullCircle ? (
                 <ellipse
@@ -420,9 +514,19 @@ function Pie3DChart({
             return (
               <g
                 key={`active-slice-${s.item.key}`}
-                className="cursor-pointer"
+                className="cursor-pointer focus:outline-none"
+                tabIndex={0}
+                role="button"
+                aria-label={`${STATUS_VISUALS[s.item.key].label}: ${s.item.count} claims, ${s.sharePct.toFixed(1)}%`}
                 onMouseLeave={() => onSelectKey(null)}
+                onBlur={() => onSelectKey(null)}
                 onClick={() => onSelectKey(null)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectKey(null);
+                  }
+                }}
               >
                 {!s.isFullCircle && (
                   <>
@@ -472,9 +576,9 @@ function Pie3DChart({
             );
           })}
 
-        {/* Slice labels */}
+        {/* Inside-Slice Labels */}
         {slices.map((s) => {
-          if (s.sharePct < 6 && !s.isFullCircle) return null;
+          if (!s.isFullCircle && s.sweep < 0.44) return null;
           const isActive = activeKey === s.item.key;
           const offset = isActive && !s.isFullCircle ? 10 : 0;
           const scx = cx + offset * Math.cos(s.midAngle);
@@ -486,8 +590,7 @@ function Pie3DChart({
           const primaryText =
             metricMode === 'amount'
               ? formatInrCompact(s.item.amountClaimed)
-              : String(s.item.count);
-          const vis = STATUS_VISUALS[s.item.key];
+              : s.item.count.toLocaleString('en-IN');
 
           return (
             <g
@@ -497,36 +600,67 @@ function Pie3DChart({
             >
               <text
                 x={lx}
-                y={ly - 9}
+                y={ly + 1}
                 textAnchor="middle"
                 fill="#FFFFFF"
-                fontSize={s.sharePct < 14 ? '10.5' : '12'}
-                fontWeight="700"
-                fontFamily="Public Sans, Segoe UI, sans-serif"
-              >
-                {vis.shortLabel}
-              </text>
-              <text
-                x={lx}
-                y={ly + 9}
-                textAnchor="middle"
-                fill="#FFFFFF"
-                fontSize={metricMode === 'amount' ? '13.5' : '17'}
+                fontSize={metricMode === 'amount' ? '13.5' : '16'}
                 fontWeight="800"
                 fontFamily="Plus Jakarta Sans, Segoe UI, sans-serif"
+                style={{ fontVariantNumeric: 'tabular-nums' }}
               >
                 {primaryText}
               </text>
               <text
                 x={lx}
-                y={ly + 23}
+                y={ly + 16}
                 textAnchor="middle"
                 fill="#F8FAFC"
                 fontSize="11"
-                fontWeight="600"
+                fontWeight="700"
                 fontFamily="Public Sans, Segoe UI, sans-serif"
+                style={{ fontVariantNumeric: 'tabular-nums' }}
               >
                 ({s.sharePct.toFixed(1)}%)
+              </text>
+            </g>
+          );
+        })}
+
+        {/* External Leader Callout Labels for narrow slices */}
+        {calloutLayouts.map((c) => {
+          const vis = STATUS_VISUALS[c.slice.item.key];
+          const primaryText =
+            metricMode === 'amount'
+              ? formatInrCompact(c.slice.item.amountClaimed)
+              : c.slice.item.count.toLocaleString('en-IN');
+          const textAnchor = c.isRight ? 'start' : 'end';
+          const textX = c.isRight ? c.endX + 4 : c.endX - 4;
+
+          return (
+            <g key={`ext-lbl-${c.slice.item.key}`} className="pointer-events-none">
+              <polyline
+                points={`${c.ax.toFixed(1)},${c.ay.toFixed(1)} ${c.elbowX.toFixed(1)},${c.labelY.toFixed(1)} ${c.endX.toFixed(1)},${c.labelY.toFixed(1)}`}
+                fill="none"
+                stroke={vis.dotHex}
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle cx={c.ax} cy={c.ay} r="2.5" fill={vis.dotHex} />
+              <text
+                x={textX}
+                y={c.labelY + 3.5}
+                textAnchor={textAnchor}
+                fill="#0F172A"
+                fontSize="11.5"
+                fontWeight="700"
+                fontFamily="Plus Jakarta Sans, Segoe UI, sans-serif"
+                paintOrder="stroke"
+                stroke="#FFFFFF"
+                strokeWidth="4"
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+              >
+                {`${primaryText} (${c.slice.sharePct.toFixed(1)}%)`}
               </text>
             </g>
           );
@@ -713,44 +847,60 @@ export function MedicalClaimAnalytics() {
       .filter((item): item is { value: number; label: string } => Boolean(item));
   }, [analytics?.availableMonths, selectedMonth]);
 
-  const activeItem = useMemo(() => {
-    if (!activeKey || !analytics?.breakdown) return null;
-    return analytics.breakdown.find((b) => b.key === activeKey) || null;
-  }, [activeKey, analytics?.breakdown]);
-
   const summary = analytics?.summary || {
     totalClaims: 0,
     totalClaimed: 0,
     totalPassed: 0,
     totalPending: 0,
   };
-  const breakdown = analytics?.breakdown || [];
-  const totalClaimedKpi = useMemo(() => {
-    const pendingPassedSum = breakdown
-      .filter((row) => row.key === 'pending' || row.key === 'passed')
-      .reduce((acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100, 0);
-    return breakdown.length > 0 ? pendingPassedSum : summary.totalClaimed;
-  }, [breakdown, summary.totalClaimed]);
-  const totalPendingKpi = useMemo(() => {
-    if (breakdown.length === 0) return summary.totalPending;
-    const activeRows = breakdown.filter((row) => row.key === 'pending' || row.key === 'passed');
-    const activeClaimed = activeRows.reduce(
+
+  // Guarantee deterministic 4-category ordering and exact public category labels
+  const orderedBreakdown = useMemo(() => {
+    const source = analytics?.breakdown || [];
+    if (summary.totalClaims === 0 && source.length === 0) return [];
+    const byKey = new Map<ClaimAnalyticsStatusKey, ClaimAnalyticsBreakdownItem>();
+    for (const row of source) {
+      if (row && STATUS_ORDER.includes(row.key)) {
+        byKey.set(row.key, {
+          ...row,
+          status: STATUS_VISUALS[row.key].label,
+        });
+      }
+    }
+    return STATUS_ORDER.map((key) => {
+      return (
+        byKey.get(key) || {
+          key,
+          status: STATUS_VISUALS[key].label,
+          count: 0,
+          amountClaimed: 0,
+          amountPassed: 0,
+          amountPending: 0,
+          claimSharePct: 0,
+          amountSharePct: 0,
+        }
+      );
+    });
+  }, [analytics?.breakdown, summary.totalClaims]);
+
+  const activeItem = useMemo(() => {
+    if (!activeKey) return null;
+    return orderedBreakdown.find((b) => b.key === activeKey) || null;
+  }, [activeKey, orderedBreakdown]);
+
+  const grandTotalClaimedAmount = useMemo(() => {
+    const returnedAmount =
+      orderedBreakdown.find((row) => row.key === 'returned')?.amountClaimed || 0;
+    const total = Math.round(((Number(summary.totalClaimed) || 0) + returnedAmount) * 100) / 100;
+    if (total > 0 || summary.totalClaims > 0) return total;
+    return orderedBreakdown.reduce(
       (acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100,
       0
     );
-    const activePassed = activeRows.reduce(
-      (acc, row) => Math.round((acc + (Number(row.amountPassed) || 0)) * 100) / 100,
-      0
-    );
-    return Math.round(Math.max(0, activeClaimed - activePassed) * 100) / 100;
-  }, [breakdown, summary.totalPending]);
-  const breakdownGrandTotalAmount = useMemo(() => {
-    const allSum = breakdown.reduce(
-      (acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100,
-      0
-    );
-    return breakdown.length > 0 ? allSum : summary.totalClaimed;
-  }, [breakdown, summary.totalClaimed]);
+  }, [orderedBreakdown, summary.totalClaimed, summary.totalClaims]);
+
+  const grandTotalShareText = summary.totalClaims === 0 ? '0%' : '100%';
+
   const writerPending = useMemo(() => {
     const rawCount = Number(analytics?.writerPendingUnitClaims?.count);
     const rawAmount = Number(analytics?.writerPendingUnitClaims?.totalAmount);
@@ -760,6 +910,7 @@ export function MedicalClaimAnalytics() {
         Number.isFinite(rawAmount) && rawAmount > 0 ? Math.round(rawAmount * 100) / 100 : 0,
     };
   }, [analytics?.writerPendingUnitClaims]);
+
   const hasFilters = selectedYear !== 'all' || selectedMonth !== 'all';
 
   return (
@@ -876,7 +1027,7 @@ export function MedicalClaimAnalytics() {
                 disabled={refreshing}
                 aria-label="Refresh medical claim analytics"
                 title="Refresh analytics"
-                className="bg-[#1B56A6] hover:bg-[#2366BF] disabled:opacity-70 text-white px-2.5 py-1.5 rounded-lg border border-blue-300/40 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="bg-[#1B56A6] hover:bg-[#2366BF] disabled:opacity-70 text-white px-2.5 py-1.5 rounded-lg border border-blue-300/40 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
                 <span className="hidden sm:inline">Refresh</span>
@@ -900,7 +1051,7 @@ export function MedicalClaimAnalytics() {
               </div>
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
                 <div className="lg:col-span-6 flex justify-center py-4">
-                  <div className="w-64 h-44 rounded-full bg-slate-100 border border-slate-200" />
+                  <div className="w-56 h-56 rounded-full bg-slate-100 border-[24px] border-slate-200/80" />
                 </div>
                 <div className="lg:col-span-6 space-y-2.5">
                   <div className="h-10 rounded-lg bg-slate-100" />
@@ -953,7 +1104,7 @@ export function MedicalClaimAnalytics() {
                       Total Amount Claimed
                     </div>
                     <div className="mt-0.5 font-display text-xl sm:text-2xl font-extrabold text-[#0A254F] tabular-nums truncate">
-                      {formatInrFull(totalClaimedKpi)}
+                      {formatInrFull(summary.totalClaimed)}
                     </div>
                   </div>
                 </div>
@@ -981,7 +1132,7 @@ export function MedicalClaimAnalytics() {
                       Total Amount Pending
                     </div>
                     <div className="mt-0.5 font-display text-xl sm:text-2xl font-extrabold text-orange-600 tabular-nums truncate">
-                      {formatInrFull(totalPendingKpi)}
+                      {formatInrFull(summary.totalPending)}
                     </div>
                   </div>
                 </div>
@@ -1024,18 +1175,51 @@ export function MedicalClaimAnalytics() {
                   />
                 </div>
               ) : (
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-                  {/* Left: 3D Pie Chart & Interactive Detail Readout */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                  {/* Left: 3D Pie Chart, Clean 4-Category Legend & Interactive Detail Readout */}
                   <div className="lg:col-span-6 flex flex-col items-center">
                     <Pie3DChart
-                      breakdown={breakdown}
+                      breakdown={orderedBreakdown}
+                      totalClaims={summary.totalClaims}
                       metricMode={metricMode}
                       activeKey={activeKey}
                       onSelectKey={setActiveKey}
                     />
 
+                    {/* Clean Public Legend: Strictly Four Category Names Only */}
+                    <div
+                      aria-label="Claim Status Legend"
+                      className="w-full max-w-[460px] mt-1 grid grid-cols-2 gap-2"
+                    >
+                      {STATUS_ORDER.map((key) => {
+                        const vis = STATUS_VISUALS[key];
+                        const isSelected = activeKey === key;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onMouseEnter={() => setActiveKey(key)}
+                            onMouseLeave={() => setActiveKey(null)}
+                            onClick={() => setActiveKey((prev) => (prev === key ? null : key))}
+                            aria-pressed={isSelected}
+                            className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-left text-xs font-semibold transition-colors cursor-pointer flex items-center gap-2 ${
+                              isSelected
+                                ? 'bg-blue-50 border-blue-300 text-[#0A254F] shadow-2xs'
+                                : 'bg-white border-slate-200 text-slate-800 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span
+                              className={`w-3 h-3 rounded-xs shrink-0 ${vis.swatchClass}`}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">{vis.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
                     {/* Aggregate Hover/Tap Readout Box */}
-                    <div className="w-full max-w-[440px] mt-2 min-h-[54px] rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-2xs flex items-center justify-between gap-3 flex-wrap text-xs">
+                    <div className="w-full max-w-[460px] mt-2.5 min-h-[52px] rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-2xs flex items-center justify-between gap-3 flex-wrap text-xs">
                       {activeItem ? (
                         <>
                           <div className="flex items-center gap-2 font-bold text-slate-900">
@@ -1044,13 +1228,14 @@ export function MedicalClaimAnalytics() {
                                 STATUS_VISUALS[activeItem.key].swatchClass
                               }`}
                             />
-                            <span>{activeItem.status}</span>
+                            <span>{STATUS_VISUALS[activeItem.key].label}</span>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-700 tabular-nums">
                             <span>
                               Claims:{' '}
                               <strong className="text-slate-900">
-                                {activeItem.count} ({activeItem.claimSharePct.toFixed(1)}%)
+                                {activeItem.count.toLocaleString('en-IN')} (
+                                {activeItem.claimSharePct.toFixed(1)}%)
                               </strong>
                             </span>
                             <span>
@@ -1081,7 +1266,7 @@ export function MedicalClaimAnalytics() {
                         <div className="w-full flex items-center justify-between gap-2 text-slate-500 flex-wrap">
                           <span>Hover or tap any chart slice or status row to inspect totals</span>
                           <span className="font-semibold text-[#0B4D9B]">
-                            Mode: {metricMode === 'claims' ? 'Claim Count' : 'Amount (₹)'}
+                            Mode: {metricMode === 'claims' ? 'No. of Claims' : 'Amount (₹)'}
                           </span>
                         </div>
                       )}
@@ -1105,18 +1290,16 @@ export function MedicalClaimAnalytics() {
                                 Amount (₹)
                               </th>
                               <th scope="col" className="px-3.5 py-3 text-right whitespace-nowrap">
-                                Share
+                                Share (%)
                               </th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
-                            {breakdown.map((row) => {
+                            {orderedBreakdown.map((row) => {
                               const vis = STATUS_VISUALS[row.key];
                               const isHighlighted = activeKey === row.key;
                               const share =
-                                metricMode === 'amount'
-                                  ? row.amountSharePct
-                                  : row.claimSharePct;
+                                metricMode === 'amount' ? row.amountSharePct : row.claimSharePct;
                               return (
                                 <tr
                                   key={row.key}
@@ -1133,8 +1316,9 @@ export function MedicalClaimAnalytics() {
                                     <div className="flex items-center gap-2.5">
                                       <span
                                         className={`w-3.5 h-3.5 rounded-xs shrink-0 shadow-2xs ${vis.swatchClass}`}
+                                        aria-hidden="true"
                                       />
-                                      <span>{row.status}</span>
+                                      <span>{vis.label}</span>
                                     </div>
                                   </td>
                                   <td className="px-3 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">
@@ -1157,10 +1341,10 @@ export function MedicalClaimAnalytics() {
                                 {summary.totalClaims.toLocaleString('en-IN')}
                               </td>
                               <td className="px-3 py-3 text-right tabular-nums whitespace-nowrap">
-                                {formatInrFull(breakdownGrandTotalAmount)}
+                                {formatInrFull(grandTotalClaimedAmount)}
                               </td>
                               <td className="px-3.5 py-3 text-right tabular-nums whitespace-nowrap">
-                                100%
+                                {grandTotalShareText}
                               </td>
                             </tr>
                           </tfoot>

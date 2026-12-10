@@ -13,6 +13,7 @@ import {
 import type {
   BlockedClaimVerificationEntry,
   ClaimAnalyticsBreakdownItem,
+  ClaimAnalyticsReconciliation,
   ClaimAnalyticsStatusKey,
   ClaimLockoutUnit,
   ClaimPersonnelInfo,
@@ -7494,7 +7495,153 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
   );
 
-  // ---------- PUBLIC AGGREGATE MEDICAL CLAIM ANALYTICS (NO PII / NO RAW ROWS) ----------
+  async function loadAnalyticsClaimRowsFromStore(admin: SupabaseClient): Promise<{
+    sanitizedRows: AnalyticsClaimInputRow[];
+    latestHistoryTs: string;
+  }> {
+    const [primaryRes, latestHistRes] = await Promise.all([
+      fetchAllPrimaryMedicalClaims(
+        admin,
+        'claim_key, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at'
+      ).catch((err) => ({
+        rows: [] as Array<Record<string, unknown>>,
+        tableMissing: isMissingClaimColumnOrTableError(err),
+      })),
+      (async () => {
+        try {
+          const r = await admin
+            .from('claim_import_history')
+            .select('created_at')
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          return (r.data as { created_at?: string } | null)?.created_at || null;
+        } catch {
+          return null;
+        }
+      })(),
+    ]);
+
+    let sanitizedRows: AnalyticsClaimInputRow[] = [];
+    let latestHistoryTs = latestHistRes ? String(latestHistRes) : '';
+
+    if (!primaryRes.tableMissing) {
+      sanitizedRows = primaryRes.rows.map((r) => ({
+        claimKey: String(r.claim_key || ''),
+        amountClaimed: Number(r.amount_claimed) || 0,
+        amountPassed: Number(r.amount_passed) || 0,
+        claimStatusOverride: String(r.claim_status_override || ''),
+        remarks: String(r.remarks || ''),
+        createdAt: String(r.created_at || ''),
+        updatedAt: String(r.updated_at || r.created_at || ''),
+      }));
+    } else {
+      // Fallback user_work buckets: strip all PII immediately on read
+      const [adminBuckets, userBuckets, histWork] = await Promise.all([
+        fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+        fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+        Promise.all([
+          admin
+            .from('user_work')
+            .select('created_at, content')
+            .like('id', `${WORK_HISTORY_PREFIX}%`)
+            .order('created_at', { ascending: false })
+            .limit(1),
+          admin
+            .from('user_work')
+            .select('created_at, content')
+            .like('id', `${WORK_USER_ROOT_PREFIX}%::history::%`)
+            .order('created_at', { ascending: false })
+            .limit(1),
+        ]),
+      ]);
+
+      const histCandidates = [...(histWork[0].data || []), ...(histWork[1].data || [])]
+        .map((row: Record<string, unknown>) =>
+          String((row.content as { created_at?: string } | null)?.created_at || row.created_at || '')
+        )
+        .filter(Boolean)
+        .sort((a, b) => Date.parse(b) - Date.parse(a));
+      if (histCandidates[0]) {
+        latestHistoryTs = histCandidates[0];
+      }
+
+      for (const bucket of [...adminBuckets, ...userBuckets]) {
+        const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+        for (const c of claims) {
+          sanitizedRows.push({
+            claimKey: String(c.claim_key || c.id || ''),
+            amountClaimed: Number(c.amount_claimed) || 0,
+            amountPassed: Number(c.amount_passed) || 0,
+            claimStatusOverride: String(c.claim_status_override || ''),
+            remarks: String(c.remarks || ''),
+            createdAt: String(c.created_at || bucket.created_at || ''),
+            updatedAt: String(c.updated_at || c.created_at || bucket.updated_at || ''),
+          });
+        }
+      }
+    }
+
+    return { sanitizedRows, latestHistoryTs };
+  }
+
+  // ---------- AUTHENTICATED ADMIN & AUTHORIZED USER: CLAIM REGISTER RECONCILIATION STATUS ----------
+  app.get(
+    '/api/claims/register/reconciliation',
+    setNoStore,
+    requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const role = req.sbAuth?.profile.role;
+      if (role !== 'admin' && role !== 'user') {
+        res.status(403).json({
+          error: 'Access denied. Only Administrators and Authorized Users can view reconciliation status.',
+        });
+        return;
+      }
+
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.json({
+          ok: true,
+          reconciliation: {
+            isComplete: true,
+            classifiedClaims: 0,
+            totalClaims: 0,
+            unclassifiedCount: 0,
+            unclassifiedAmountClaimed: 0,
+            unclassifiedAmountPending: 0,
+            grandTotalClaimedAmount: 0,
+            pendingCategoriesAmount: 0,
+            partialPassedPendingAmount: 0,
+            pendingAmountReconciled: true,
+          },
+          lastUpdated: null,
+        });
+        return;
+      }
+
+      try {
+        const { sanitizedRows, latestHistoryTs } = await loadAnalyticsClaimRowsFromStore(admin);
+        const analytics = computeClaimRegisterAnalytics(
+          sanitizedRows,
+          { year: 'all', month: 'all' },
+          latestHistoryTs || null
+        );
+        res.json({
+          ok: true,
+          reconciliation: analytics.reconciliation,
+          lastUpdated: analytics.lastUpdated,
+        });
+      } catch (err) {
+        console.error('Claim register reconciliation status error:', err);
+        res.status(500).json({ error: 'Unable to load claim register reconciliation status.' });
+      }
+    }
+  );
+
+  // ---------- PUBLIC AGGREGATE MEDICAL CLAIM ANALYTICS (NO PII / NO RAW ROWS / NO RECONCILIATION WARNINGS) ----------
   app.get('/api/claims/analytics', setNoStore, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const rateCheck = checkRateLimit(
@@ -7561,93 +7708,13 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     }
 
     try {
-      // Strictly query minimal non-PII columns only
-      const [primaryRes, latestHistRes, writerPendingRes] = await Promise.all([
-        fetchAllPrimaryMedicalClaims(
-          admin,
-          'claim_key, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at'
-        ).catch((err) => ({
-          rows: [] as Array<Record<string, unknown>>,
-          tableMissing: isMissingClaimColumnOrTableError(err),
-        })),
-        (async () => {
-          try {
-            const r = await admin
-              .from('claim_import_history')
-              .select('created_at')
-              .order('created_at', { ascending: false })
-              .limit(1)
-              .maybeSingle();
-            return (r.data as { created_at?: string } | null)?.created_at || null;
-          } catch {
-            return null;
-          }
-        })(),
+      const [{ sanitizedRows, latestHistoryTs }, writerPendingRes] = await Promise.all([
+        loadAnalyticsClaimRowsFromStore(admin),
         fetchPendingUnitWriterClaimsAnalytics(admin, hydrateWriterFallbackClaimItems, {
           year: yearFilter,
           month: monthFilter,
         }),
       ]);
-
-      let sanitizedRows: AnalyticsClaimInputRow[] = [];
-      let latestHistoryTs = latestHistRes ? String(latestHistRes) : '';
-
-      if (!primaryRes.tableMissing) {
-        sanitizedRows = primaryRes.rows.map((r) => ({
-          claimKey: String(r.claim_key || ''),
-          amountClaimed: Number(r.amount_claimed) || 0,
-          amountPassed: Number(r.amount_passed) || 0,
-          claimStatusOverride: String(r.claim_status_override || ''),
-          remarks: String(r.remarks || ''),
-          createdAt: String(r.created_at || ''),
-          updatedAt: String(r.updated_at || r.created_at || ''),
-        }));
-      } else {
-        // Fallback user_work buckets: strip all PII immediately on read
-        const [adminBuckets, userBuckets, histWork] = await Promise.all([
-          fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
-          fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
-          Promise.all([
-            admin
-              .from('user_work')
-              .select('created_at, content')
-              .like('id', `${WORK_HISTORY_PREFIX}%`)
-              .order('created_at', { ascending: false })
-              .limit(1),
-            admin
-              .from('user_work')
-              .select('created_at, content')
-              .like('id', `${WORK_USER_ROOT_PREFIX}%::history::%`)
-              .order('created_at', { ascending: false })
-              .limit(1),
-          ]),
-        ]);
-
-        const histCandidates = [...(histWork[0].data || []), ...(histWork[1].data || [])]
-          .map((row: Record<string, unknown>) =>
-            String((row.content as { created_at?: string } | null)?.created_at || row.created_at || '')
-          )
-          .filter(Boolean)
-          .sort((a, b) => Date.parse(b) - Date.parse(a));
-        if (histCandidates[0]) {
-          latestHistoryTs = histCandidates[0];
-        }
-
-        for (const bucket of [...adminBuckets, ...userBuckets]) {
-          const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
-          for (const c of claims) {
-            sanitizedRows.push({
-              claimKey: String(c.claim_key || c.id || ''),
-              amountClaimed: Number(c.amount_claimed) || 0,
-              amountPassed: Number(c.amount_passed) || 0,
-              claimStatusOverride: String(c.claim_status_override || ''),
-              remarks: String(c.remarks || ''),
-              createdAt: String(c.created_at || bucket.created_at || ''),
-              updatedAt: String(c.updated_at || c.created_at || bucket.updated_at || ''),
-            });
-          }
-        }
-      }
 
       const analytics = computeClaimRegisterAnalytics(
         sanitizedRows,
@@ -7667,7 +7734,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       }
       analytics.writerPendingUnitClaims = writerPendingRes.summary;
 
-      res.json(analytics);
+      const { reconciliation: _internalReconciliation, ...publicAnalytics } = analytics;
+      res.json(publicAnalytics);
     } catch (err) {
       console.error('Public claim analytics error:', err);
       res.status(500).json({ error: 'Unable to load medical claim analytics at this time.' });
@@ -7873,6 +7941,45 @@ export interface AnalyticsClaimInputRow {
 const REMARKS_DT_DATE_REGEX =
   /(?:^|[^a-z])dt\.?\s*[:\-]?\s*(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})(?!\d|\.\d)/gi;
 
+function parseValidatedAnalyticsDate(
+  dayRaw: string,
+  monthRaw: string,
+  yearRaw: string
+): { year: number; month: number; day: number } | null {
+  const day = Number(dayRaw);
+  const month = Number(monthRaw);
+  const yearToken = String(yearRaw || '').trim();
+  if (!yearToken || (yearToken.length !== 2 && yearToken.length !== 4)) {
+    return null;
+  }
+  const year = yearToken.length === 2 ? 2000 + Number(yearToken) : Number(yearToken);
+
+  if (
+    !Number.isInteger(day) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(year) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    year < 2000 ||
+    year > 2100
+  ) {
+    return null;
+  }
+
+  const utcCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return { year, month, day };
+}
+
 export function extractRemarksDateYearMonth(
   remarks?: string
 ): { year: number; month: number } | null {
@@ -7882,69 +7989,175 @@ export function extractRemarksDateYearMonth(
   REMARKS_DT_DATE_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = REMARKS_DT_DATE_REGEX.exec(text)) !== null) {
-    const day = Number(match[1]);
-    const month = Number(match[2]);
-    const yearToken = match[3];
-    const year = yearToken.length === 2 ? 2000 + Number(yearToken) : Number(yearToken);
-
-    if (
-      !Number.isInteger(day) ||
-      !Number.isInteger(month) ||
-      !Number.isInteger(year) ||
-      month < 1 ||
-      month > 12 ||
-      day < 1 ||
-      day > 31 ||
-      year < 2000 ||
-      year > 2100
-    ) {
-      continue;
-    }
-
-    const utcCheck = new Date(Date.UTC(year, month - 1, day));
-    if (
-      utcCheck.getUTCFullYear() === year &&
-      utcCheck.getUTCMonth() === month - 1 &&
-      utcCheck.getUTCDate() === day
-    ) {
-      return { year, month };
+    const parsed = parseValidatedAnalyticsDate(match[1], match[2], match[3]);
+    if (parsed) {
+      return { year: parsed.year, month: parsed.month };
     }
   }
 
   return null;
 }
 
+const ANALYTICS_REMARKS_DT_DATE_FLEX_REGEX =
+  /(?:^|[^a-z])(?:dt\.?|dtd\.?|dated)\s*[:\-]?\s*(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})(?!\d|[./-]\d)/gi;
+
+const ANALYTICS_PREF_REF_BARE_DATE_REGEX =
+  /(?:^|[\s,;(\[])(?:IPD|OPD|BILL|REF|MRC|CGHS|SL|LETTER|L\.?\s*NO\.?)(?:[\s./-]+(?:no\.?|#))?[\s./:-]*(\d{1,8}(?:[/-]\d{1,4})?)\s*(?:[,/\-\s]|\()\s*(\d{1,2})([./-])(\d{1,2})\3(\d{2}|\d{4})(?!\d|[./-]\d)/gi;
+
+export function extractAnalyticsRemarksDateYearMonth(
+  remarks?: string
+): { year: number; month: number } | null {
+  const text = String(remarks || '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+
+  ANALYTICS_REMARKS_DT_DATE_FLEX_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ANALYTICS_REMARKS_DT_DATE_FLEX_REGEX.exec(text)) !== null) {
+    const parsed = parseValidatedAnalyticsDate(match[1], match[3], match[4]);
+    if (parsed) {
+      return { year: parsed.year, month: parsed.month };
+    }
+  }
+
+  ANALYTICS_PREF_REF_BARE_DATE_REGEX.lastIndex = 0;
+  while ((match = ANALYTICS_PREF_REF_BARE_DATE_REGEX.exec(text)) !== null) {
+    if (!/[1-9]/.test(match[1])) continue;
+    const parsed = parseValidatedAnalyticsDate(match[2], match[4], match[5]);
+    if (parsed) {
+      return { year: parsed.year, month: parsed.month };
+    }
+  }
+
+  return null;
+}
+
+const CLAIM_ANALYTICS_LABELS: Record<ClaimAnalyticsStatusKey, string> = {
+  unit_pending: 'Unit Level Pending',
+  management_pending: 'Pending with Management',
+  passed: 'Passed',
+  returned: 'Returned / Objection',
+};
+
+function hasUnitLevelPendingIndicator(overrideLower: string, remarksRaw: string): boolean {
+  const normalizedRemarks = String(remarksRaw || '').replace(/\s+/g, ' ').trim();
+  const combined = `${overrideLower} ${normalizedRemarks}`.trim();
+  if (!combined) return false;
+
+  if (/\bdep(?:endency)?[\s._-]*(?:chk|check(?:ing)?|verif(?:ication)?)\b/i.test(combined)) {
+    return true;
+  }
+
+  if (
+    /\b(?:pending[\s._-]*(?:at|in|with)?[\s._-]*)?unit[\s._-]*(?:lvl|level)\b(?:\s*[-:]?\s*\d+)?/i.test(
+      combined
+    )
+  ) {
+    return true;
+  }
+
+  if (/\b(?:pending[\s._-]*)?lvl[\s._:-]*[1-9]\d*\b/i.test(combined)) {
+    return true;
+  }
+
+  if (/\b(?:pending[\s._-]*(?:at|in|with)?[\s._-]*)?level[\s._:-]*[123]\b/i.test(combined)) {
+    return true;
+  }
+
+  if (
+    /\b(?:pending[\s._-]*(?:at|in|with)[\s._-]*unit|unit[\s._-]*level[\s._-]*pending|pending[\s._-]*unit|unit[\s._-]*pending|unit[\s._-]*scrutiny|unit[\s._-]*verif(?:ication)?)\b/i.test(
+      combined
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+const MANAGEMENT_REF_DT_REGEX =
+  /(?:^|[\s,;(\[])(?:([A-Za-z]{1,12}(?:[\s./-]+(?:no\.?|#))?)[\s./:-]*)?(\d{1,8}(?:[/-]\d{1,4})?)\s*(?:dt\.?|dtd\.?|dated)\s*[:\-]?\s*(\d{1,2})([./-])(\d{1,2})\4(\d{2}|\d{4})(?!\d|[./-]\d)/gi;
+
+function hasManagementReferenceAndDate(remarksRaw: string): boolean {
+  const text = String(remarksRaw || '').replace(/\s+/g, ' ').trim();
+  if (!text) return false;
+
+  MANAGEMENT_REF_DT_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MANAGEMENT_REF_DT_REGEX.exec(text)) !== null) {
+    const prefixToken = String(match[1] || '').trim().toLowerCase();
+    const refToken = String(match[2] || '').trim();
+    if (!/[1-9]/.test(refToken)) continue;
+    if (/^(?:lvl|level)$/i.test(prefixToken)) continue;
+    const parsed = parseValidatedAnalyticsDate(match[3], match[5], match[6]);
+    if (parsed) {
+      return true;
+    }
+  }
+
+  ANALYTICS_PREF_REF_BARE_DATE_REGEX.lastIndex = 0;
+  while ((match = ANALYTICS_PREF_REF_BARE_DATE_REGEX.exec(text)) !== null) {
+    const refToken = String(match[1] || '').trim();
+    if (!/[1-9]/.test(refToken)) continue;
+    const parsed = parseValidatedAnalyticsDate(match[2], match[4], match[5]);
+    if (parsed) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export type ClassifiedClaimAnalyticsResult =
+  | { key: ClaimAnalyticsStatusKey; status: string }
+  | { key: 'unclassified'; status: 'Unclassified' };
+
 export function classifyClaimAnalyticsStatus(row: {
   amountClaimed: number;
   amountPassed: number;
   claimStatusOverride?: string;
   remarks?: string;
-}): { key: ClaimAnalyticsStatusKey; status: string } {
+}): ClassifiedClaimAnalyticsResult {
   const passed = roundCurrency(Math.max(0, Number(row.amountPassed) || 0));
   const override = String(row.claimStatusOverride || '').trim().toLowerCase();
-  const remarks = String(row.remarks || '').trim().toLowerCase();
+  const remarksRaw = String(row.remarks || '').trim();
 
-  if (
-    passed > 0 &&
-    (/\b(paid|disbursed|credited|ecs\s*done|neft\s*done|settled)\b/i.test(remarks) ||
-      /\bpaid\b/i.test(override))
-  ) {
-    return { key: 'paid', status: 'Paid' };
-  }
-
+  // Priority 1: Explicit Returned / Objection (with passed <= 0, preserving financial rules)
   if (
     passed <= 0 &&
     (override === 'rejected' ||
-      /\b(returned|return|objection|rejected|reject|disallowed|declined|cancelled)\b/i.test(remarks))
+      override === 'returned' ||
+      /\b(returned|return|objection|rejected|reject|disallowed|declined|cancelled)\b/i.test(
+        override
+      ) ||
+      /\b(returned|return|objection|rejected|reject|disallowed|declined|cancelled)\b/i.test(
+        remarksRaw
+      ))
   ) {
-    return { key: 'returned', status: 'Returned / Objection' };
+    return { key: 'returned', status: CLAIM_ANALYTICS_LABELS.returned };
   }
 
-  if (passed > 0) {
-    return { key: 'passed', status: 'Passed' };
+  // Priority 2: Explicit Passed status & positive passed amount (takes priority over pending/ref-date)
+  if (
+    passed > 0 ||
+    override === 'passed' ||
+    override === 'paid' ||
+    override === 'partially passed'
+  ) {
+    return { key: 'passed', status: CLAIM_ANALYTICS_LABELS.passed };
   }
 
-  return { key: 'pending', status: 'Pending / Under Process' };
+  // Priority 3: Unit Level Pending
+  if (hasUnitLevelPendingIndicator(override, remarksRaw)) {
+    return { key: 'unit_pending', status: CLAIM_ANALYTICS_LABELS.unit_pending };
+  }
+
+  // Priority 4: Pending with Management (reference/bill number + valid calendar date in Remarks)
+  if (hasManagementReferenceAndDate(remarksRaw)) {
+    return { key: 'management_pending', status: CLAIM_ANALYTICS_LABELS.management_pending };
+  }
+
+  // Retain unclassifiable / blank remark pending claims without silent drop or misclassification
+  return { key: 'unclassified', status: 'Unclassified' };
 }
 
 export function computeClaimRegisterAnalytics(
@@ -7987,7 +8200,7 @@ export function computeClaimRegisterAnalytics(
   let latestRowMs = 0;
 
   for (const row of allUniqueRows) {
-    const ym = extractRemarksDateYearMonth(row.remarks);
+    const ym = extractAnalyticsRemarksDateYearMonth(row.remarks);
     if (ym && ym.year >= 2000 && ym.year <= 2100) {
       yearsSet.add(ym.year);
       if (yearFilter === 'all' || ym.year === yearFilter) {
@@ -8010,7 +8223,7 @@ export function computeClaimRegisterAnalytics(
 
   const filteredRows = allUniqueRows.filter((row) => {
     if (yearFilter === 'all' && monthFilter === 'all') return true;
-    const ym = extractRemarksDateYearMonth(row.remarks);
+    const ym = extractAnalyticsRemarksDateYearMonth(row.remarks);
     if (!ym) return false;
     if (yearFilter !== 'all' && ym.year !== yearFilter) return false;
     if (monthFilter !== 'all' && ym.month !== monthFilter) return false;
@@ -8029,10 +8242,32 @@ export function computeClaimRegisterAnalytics(
     }
   >();
 
+  const STATUS_ORDER: ClaimAnalyticsStatusKey[] = [
+    'unit_pending',
+    'management_pending',
+    'passed',
+    'returned',
+  ];
+  for (const k of STATUS_ORDER) {
+    bucketMap.set(k, {
+      key: k,
+      status: CLAIM_ANALYTICS_LABELS[k],
+      count: 0,
+      amountClaimed: 0,
+      amountPassed: 0,
+      amountPending: 0,
+    });
+  }
+
   let totalClaimed = 0;
   let allClaimedTotal = 0;
   let totalPassed = 0;
   let totalPending = 0;
+
+  let classifiedClaims = 0;
+  let unclassifiedCount = 0;
+  let unclassifiedAmountClaimed = 0;
+  let unclassifiedAmountPending = 0;
 
   for (const row of filteredRows) {
     const claimed = roundCurrency(Math.max(0, Number(row.amountClaimed) || 0));
@@ -8046,44 +8281,69 @@ export function computeClaimRegisterAnalytics(
     });
 
     allClaimedTotal = roundCurrency(allClaimedTotal + claimed);
-    if (classified.key === 'pending' || classified.key === 'passed') {
+    if (classified.key !== 'returned') {
       totalClaimed = roundCurrency(totalClaimed + claimed);
       totalPending = roundCurrency(totalPending + pending);
     }
     totalPassed = roundCurrency(totalPassed + passed);
 
-    const bucket = bucketMap.get(classified.key) || {
-      key: classified.key,
-      status: classified.status,
-      count: 0,
-      amountClaimed: 0,
-      amountPassed: 0,
-      amountPending: 0,
-    };
+    if (classified.key === 'unclassified') {
+      unclassifiedCount += 1;
+      unclassifiedAmountClaimed = roundCurrency(unclassifiedAmountClaimed + claimed);
+      unclassifiedAmountPending = roundCurrency(unclassifiedAmountPending + pending);
+      continue;
+    }
+
+    classifiedClaims += 1;
+    const bucket = bucketMap.get(classified.key)!;
     bucket.count += 1;
     bucket.amountClaimed = roundCurrency(bucket.amountClaimed + claimed);
     bucket.amountPassed = roundCurrency(bucket.amountPassed + passed);
     bucket.amountPending = roundCurrency(bucket.amountPending + pending);
-    bucketMap.set(classified.key, bucket);
   }
 
   const totalClaims = filteredRows.length;
 
-  const STATUS_ORDER: ClaimAnalyticsStatusKey[] = ['pending', 'passed', 'returned', 'paid'];
-  const breakdown: ClaimAnalyticsBreakdownItem[] = [];
-  for (const key of STATUS_ORDER) {
-    const bucket = bucketMap.get(key);
-    if (!bucket || bucket.count <= 0) continue;
-    breakdown.push({
-      ...bucket,
-      claimSharePct:
-        totalClaims > 0 ? Number(((bucket.count / totalClaims) * 100).toFixed(1)) : 0,
-      amountSharePct:
-        allClaimedTotal > 0
-          ? Number(((bucket.amountClaimed / allClaimedTotal) * 100).toFixed(1))
-          : 0,
-    });
-  }
+  const breakdown: ClaimAnalyticsBreakdownItem[] =
+    totalClaims === 0
+      ? []
+      : STATUS_ORDER.map((key) => {
+          const bucket = bucketMap.get(key)!;
+          return {
+            ...bucket,
+            claimSharePct:
+              totalClaims > 0 ? Number(((bucket.count / totalClaims) * 100).toFixed(1)) : 0,
+            amountSharePct:
+              allClaimedTotal > 0
+                ? Number(((bucket.amountClaimed / allClaimedTotal) * 100).toFixed(1))
+                : 0,
+          };
+        });
+
+  const unitPendingBucket = bucketMap.get('unit_pending')!;
+  const mgmtPendingBucket = bucketMap.get('management_pending')!;
+  const passedBucket = bucketMap.get('passed')!;
+
+  const pendingCategoriesAmount = roundCurrency(
+    unitPendingBucket.amountPending + mgmtPendingBucket.amountPending
+  );
+  const partialPassedPendingAmount = roundCurrency(passedBucket.amountPending);
+  const expectedTotalPending = roundCurrency(
+    pendingCategoriesAmount + partialPassedPendingAmount + unclassifiedAmountPending
+  );
+
+  const reconciliation: ClaimAnalyticsReconciliation = {
+    isComplete: unclassifiedCount === 0 && classifiedClaims === totalClaims,
+    classifiedClaims,
+    totalClaims,
+    unclassifiedCount,
+    unclassifiedAmountClaimed,
+    unclassifiedAmountPending,
+    grandTotalClaimedAmount: allClaimedTotal,
+    pendingCategoriesAmount,
+    partialPassedPendingAmount,
+    pendingAmountReconciled: Math.abs(totalPending - expectedTotalPending) < 0.01,
+  };
 
   return {
     ok: true,
@@ -8100,6 +8360,7 @@ export function computeClaimRegisterAnalytics(
       totalPending,
     },
     breakdown,
+    reconciliation,
     lastUpdated: latestRowMs > 0 ? new Date(latestRowMs).toISOString() : null,
     source: 'Medical Register (Excel Upload)',
   };

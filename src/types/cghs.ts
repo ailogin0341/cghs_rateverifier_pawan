@@ -511,7 +511,11 @@ export interface ClaimPortalStats {
   totalPending: number;
 }
 
-export type ClaimAnalyticsStatusKey = 'passed' | 'pending' | 'returned' | 'paid';
+export type ClaimAnalyticsStatusKey =
+  | 'unit_pending'
+  | 'management_pending'
+  | 'passed'
+  | 'returned';
 
 export interface ClaimAnalyticsBreakdownItem {
   key: ClaimAnalyticsStatusKey;
@@ -536,6 +540,19 @@ export interface PublicWriterPendingUnitSummary {
   totalAmount: number;
 }
 
+export interface ClaimAnalyticsReconciliation {
+  isComplete: boolean;
+  classifiedClaims: number;
+  totalClaims: number;
+  unclassifiedCount: number;
+  unclassifiedAmountClaimed: number;
+  unclassifiedAmountPending: number;
+  grandTotalClaimedAmount: number;
+  pendingCategoriesAmount: number;
+  partialPassedPendingAmount: number;
+  pendingAmountReconciled: boolean;
+}
+
 export interface PublicClaimAnalyticsResponse {
   ok: boolean;
   filters: {
@@ -546,6 +563,7 @@ export interface PublicClaimAnalyticsResponse {
   availableMonths?: number[];
   summary: PublicClaimAnalyticsSummary;
   breakdown: ClaimAnalyticsBreakdownItem[];
+  reconciliation?: ClaimAnalyticsReconciliation;
   writerPendingUnitClaims?: PublicWriterPendingUnitSummary;
   lastUpdated: string | null;
   source: string;

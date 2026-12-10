@@ -21,6 +21,7 @@ import {
 } from '../types/cghs';
 import { inr } from '../utils/calculations';
 import { ConsolidatedStatusFilter } from './ConsolidatedForwardedClaimsTable';
+import { ClaimRegisterReconciliationAlert } from './ClaimRegisterReconciliationAlert';
 
 interface UserDashboardPageProps {
   currentUser: User;
@@ -28,6 +29,8 @@ interface UserDashboardPageProps {
   masterCount: number;
   users: User[];
   forwardedClaims: WriterClaimSubmission[];
+  supabaseEnabled?: boolean;
+  sbFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   onNavigate: (page: AppPage) => void;
   onOpenForwardedWithFilter?: (statusFilter: ConsolidatedStatusFilter) => void;
 }
@@ -38,6 +41,8 @@ export function UserDashboardPage({
   masterCount,
   users,
   forwardedClaims,
+  supabaseEnabled = false,
+  sbFetch,
   onNavigate,
   onOpenForwardedWithFilter,
 }: UserDashboardPageProps) {
@@ -69,6 +74,12 @@ export function UserDashboardPage({
 
   return (
     <div className="space-y-6">
+      <ClaimRegisterReconciliationAlert
+        supabaseEnabled={supabaseEnabled}
+        sbFetch={sbFetch}
+        onNavigate={onNavigate}
+      />
+
       {/* A. Audit Overview */}
       <section aria-labelledby="audit-overview-heading" className="space-y-3">
         <div className="flex items-center justify-between gap-2">
