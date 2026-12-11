@@ -5,6 +5,11 @@ import { attachClaimPortalServer } from './claimPortalServer.ts';
 import { attachNominalRollServer, lookupNominalRollEntry } from './nominalRollServer.ts';
 import { attachPortalMonitoringServer } from './portalMonitoringServer.ts';
 import { attachWriterExcelExportServer } from './writerExcelExportServer.ts';
+import {
+  PORTAL_ACCESS_DENIED_ERROR as SHARED_PORTAL_ACCESS_DENIED_ERROR,
+  REGISTRATION_PENDING_MESSAGE,
+  REGISTRATION_REJECTED_MESSAGE,
+} from './src/utils/authz.ts';
 
 export const VALID_WRITER_COYS = [
   'HQrs-Coy',
@@ -2066,8 +2071,7 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
-  const PORTAL_ACCESS_DENIED_ERROR =
-    'Access Denied. You are not authorized to log in through this portal. Please use the appropriate login page.';
+  const PORTAL_ACCESS_DENIED_ERROR = SHARED_PORTAL_ACCESS_DENIED_ERROR;
 
   app.post('/api/supabase/auth/login', requireSupabaseConfigured, async (req: Request, res: Response) => {
     const clientIp = getRequestIp(req);
@@ -2337,56 +2341,18 @@ export function attachSupabaseServer(app: Express) {
         }
 
         if (profile.status !== 'active') {
-          const denyReason =
-            profile.status === 'pending'
-              ? profile.role === 'writer'
-                ? 'Writer registration pending approval'
-                : 'Account pending Administrator approval'
-              : profile.status === 'rejected'
-                ? profile.role === 'writer'
-                  ? 'Writer registration rejected'
-                  : 'Registration request rejected'
-                : profile.role === 'writer'
-                  ? 'Writer account inactive'
-                  : 'Account deactivated';
+          const denial = buildNonActiveLoginDenialPayload(profile, validPortalMode);
           await Promise.allSettled([
             (admin || userClient).from('login_history').insert({
               user_id: authData.user.id,
               username: profile.username,
               success: false,
-              reason: denyReason,
+              reason: denial.auditReason,
               device: cleanDevice,
             }),
             terminateUnauthorizedSession(),
           ]);
-          const denyError =
-            profile.role === 'writer'
-              ? profile.status === 'pending'
-                ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
-                : profile.status === 'rejected'
-                  ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
-                  : 'Your Writer Account is currently inactive. Please contact your Unit Administration.'
-              : profile.status === 'pending'
-                ? 'Your account is Pending Administrator Approval. You can sign in once an Administrator approves your request.'
-                : profile.status === 'rejected'
-                  ? 'Your registration request was rejected by an Administrator. Access denied.'
-                  : 'Your account has been deactivated by an Administrator.';
-          const denyCode =
-            profile.role === 'writer'
-              ? profile.status === 'pending'
-                ? 'WRITER_PENDING_APPROVAL'
-                : profile.status === 'rejected'
-                  ? 'WRITER_REJECTED'
-                  : 'WRITER_INACTIVE'
-              : profile.status === 'pending'
-                ? 'PENDING_APPROVAL'
-                : profile.status === 'rejected'
-                  ? 'ACCOUNT_REJECTED'
-                  : 'ACCOUNT_INACTIVE';
-          res.status(403).json({
-            error: denyError,
-            code: denyCode,
-          });
+          res.status(403).json(denial.body);
           return;
         }
 
@@ -6237,4 +6203,105 @@ export function attachSupabaseServer(app: Express) {
     requireSupabaseAuth,
     requireAdminRole,
   });
+}
+
+export function buildNonActiveLoginDenialPayload(
+  profile: {
+    role: 'admin' | 'user' | 'writer';
+    status: 'active' | 'inactive' | 'pending' | 'rejected';
+    rejectionRemarks?: string | null;
+    approvalHistory?: ApprovalHistoryRecord[];
+  },
+  validPortalMode: 'admin' | 'user' | 'writer' | 'mobile_scanner'
+): {
+  auditReason: string;
+  body: {
+    error: string;
+    code: string;
+    registrationStatus?: 'pending' | 'rejected';
+    rejectionReason?: string;
+  };
+} {
+  const isUserOrWriterPortal =
+    (validPortalMode === 'user' && profile.role === 'user') ||
+    (validPortalMode === 'writer' && profile.role === 'writer');
+
+  const auditReason =
+    profile.status === 'pending'
+      ? profile.role === 'writer'
+        ? 'Writer registration pending approval'
+        : 'Account pending Administrator approval'
+      : profile.status === 'rejected'
+        ? profile.role === 'writer'
+          ? 'Writer registration rejected'
+          : 'Registration request rejected'
+        : profile.role === 'writer'
+          ? 'Writer account inactive'
+          : 'Account deactivated';
+
+  const denyCode =
+    profile.role === 'writer'
+      ? profile.status === 'pending'
+        ? 'WRITER_PENDING_APPROVAL'
+        : profile.status === 'rejected'
+          ? 'WRITER_REJECTED'
+          : 'WRITER_INACTIVE'
+      : profile.status === 'pending'
+        ? 'PENDING_APPROVAL'
+        : profile.status === 'rejected'
+          ? 'ACCOUNT_REJECTED'
+          : 'ACCOUNT_INACTIVE';
+
+  if (isUserOrWriterPortal && profile.status === 'pending') {
+    return {
+      auditReason,
+      body: {
+        error: REGISTRATION_PENDING_MESSAGE,
+        code: denyCode,
+        registrationStatus: 'pending',
+      },
+    };
+  }
+
+  if (isUserOrWriterPortal && profile.status === 'rejected') {
+    const existingReason =
+      (typeof profile.rejectionRemarks === 'string' && profile.rejectionRemarks.trim()) ||
+      [...(profile.approvalHistory || [])]
+        .reverse()
+        .find(
+          (entry) =>
+            entry.decision === 'rejected' &&
+            typeof entry.remarks === 'string' &&
+            entry.remarks.trim()
+        )
+        ?.remarks?.trim() ||
+      '';
+
+    return {
+      auditReason,
+      body: {
+        error: REGISTRATION_REJECTED_MESSAGE,
+        code: denyCode,
+        registrationStatus: 'rejected',
+        ...(existingReason ? { rejectionReason: existingReason } : {}),
+      },
+    };
+  }
+
+  const denyError =
+    profile.role === 'writer'
+      ? 'Your Writer Account is currently inactive. Please contact your Unit Administration.'
+      : profile.status === 'pending'
+        ? 'Your account is Pending Administrator Approval. You can sign in once an Administrator approves your request.'
+        : profile.status === 'rejected'
+          ? 'Your registration request was rejected by an Administrator. Access denied.'
+          : 'Your account has been deactivated by an Administrator.';
+
+  return {
+    auditReason,
+    body: {
+      error: denyError,
+      code: denyCode,
+    },
+  };
 }

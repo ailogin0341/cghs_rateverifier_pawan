@@ -41,7 +41,13 @@ interface LoginScreenProps {
     password: string,
     rememberMe: boolean,
     loginMode?: 'admin' | 'user' | 'writer'
-  ) => Promise<{ ok: boolean; error?: string; lockedMessage?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    lockedMessage?: string;
+    registrationStatus?: 'pending' | 'rejected';
+    rejectionReason?: string;
+  }>;
   onOpenForgot: () => void;
   onOpenRegister: () => void;
   onOpenAdminSetup?: () => void;
@@ -424,6 +430,11 @@ export function LoginScreen({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lockoutMsg, setLockoutMsg] = useState<string | null>(null);
+  const [registrationNotice, setRegistrationNotice] = useState<{
+    status: 'pending' | 'rejected';
+    message: string;
+    reason?: string;
+  } | null>(null);
 
   const [guardImgError, setGuardImgError] = useState(false);
   const [medImgError, setMedImgError] = useState(false);
@@ -442,6 +453,7 @@ export function LoginScreen({
   const openSignInModal = (mode: 'admin' | 'user' | 'writer') => {
     setErrorMsg(null);
     setLockoutMsg(null);
+    setRegistrationNotice(null);
     setSignInMode(mode);
   };
 
@@ -449,6 +461,7 @@ export function LoginScreen({
     e.preventDefault();
     setErrorMsg(null);
     setLockoutMsg(null);
+    setRegistrationNotice(null);
 
     const trimmedUser = username.trim();
     if (!trimmedUser || !password) {
@@ -467,6 +480,15 @@ export function LoginScreen({
       if (!result.ok) {
         if (result.lockedMessage) {
           setLockoutMsg(result.lockedMessage);
+        } else if (
+          result.registrationStatus === 'pending' ||
+          result.registrationStatus === 'rejected'
+        ) {
+          setRegistrationNotice({
+            status: result.registrationStatus,
+            message: result.error || '',
+            reason: result.rejectionReason,
+          });
         } else {
           setErrorMsg(result.error || 'Invalid username or password.');
         }
@@ -1044,6 +1066,33 @@ export function LoginScreen({
                   Forgot password?
                 </button>
               </div>
+
+              {registrationNotice?.status === 'pending' && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 bg-amber-50 border border-amber-300 text-amber-900 text-sm p-3.5 rounded-lg"
+                >
+                  <Hourglass className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" />
+                  <span className="font-medium leading-snug">{registrationNotice.message}</span>
+                </div>
+              )}
+
+              {registrationNotice?.status === 'rejected' && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 bg-red-50 border border-red-300 text-red-900 text-sm p-3.5 rounded-lg"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-700 mt-0.5 shrink-0" />
+                  <div className="space-y-1.5">
+                    <p className="font-medium leading-snug">{registrationNotice.message}</p>
+                    {registrationNotice.reason && (
+                      <p className="text-xs text-red-800 bg-red-100/70 border border-red-200 rounded px-2.5 py-1">
+                        <span className="font-semibold">Reason:</span> {registrationNotice.reason}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {errorMsg && (
                 <div

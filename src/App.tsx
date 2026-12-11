@@ -129,6 +129,8 @@ import {
   isHqrsCoyClient,
   isRoleAllowedOnLoginPortal,
   PORTAL_ACCESS_DENIED_ERROR,
+  REGISTRATION_PENDING_MESSAGE,
+  REGISTRATION_REJECTED_MESSAGE,
 } from './utils/authz';
 
 function notifyWriterContactsUpdated() {
@@ -1174,7 +1176,13 @@ export default function App() {
     password: string,
     rememberMe: boolean,
     loginMode?: 'admin' | 'user' | 'writer'
-  ): Promise<{ ok: boolean; error?: string; lockedMessage?: string }> => {
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    lockedMessage?: string;
+    registrationStatus?: 'pending' | 'rejected';
+    rejectionReason?: string;
+  }> => {
     if (loginMode !== 'admin' && loginMode !== 'user' && loginMode !== 'writer') {
       return { ok: false, error: PORTAL_ACCESS_DENIED_ERROR };
     }
@@ -1214,17 +1222,48 @@ export default function App() {
             createdAt: string;
           };
           error?: string;
+          code?: string;
+          registrationStatus?: 'pending' | 'rejected';
+          rejectionReason?: string;
         }>(resp);
         const data = parsedData ?? {};
         if (!resp.ok || !isJson || !data.accessToken || !data.user) {
+          const registrationStatus =
+            (loginMode === 'user' || loginMode === 'writer') &&
+            (data.registrationStatus === 'pending' ||
+              data.registrationStatus === 'rejected' ||
+              data.code === 'PENDING_APPROVAL' ||
+              data.code === 'WRITER_PENDING_APPROVAL' ||
+              data.code === 'ACCOUNT_REJECTED' ||
+              data.code === 'WRITER_REJECTED')
+              ? data.registrationStatus === 'pending' ||
+                data.code === 'PENDING_APPROVAL' ||
+                data.code === 'WRITER_PENDING_APPROVAL'
+                ? ('pending' as const)
+                : ('rejected' as const)
+              : undefined;
+          const rejectionReason =
+            registrationStatus === 'rejected' &&
+            typeof data.rejectionReason === 'string' &&
+            data.rejectionReason.trim()
+              ? data.rejectionReason.trim()
+              : undefined;
+
           return {
             ok: false,
-            error: extractSafeApiError(
-              resp,
-              data,
-              rawText,
-              'Invalid email/username or password.'
-            ),
+            error:
+              registrationStatus === 'pending'
+                ? REGISTRATION_PENDING_MESSAGE
+                : registrationStatus === 'rejected'
+                  ? REGISTRATION_REJECTED_MESSAGE
+                  : extractSafeApiError(
+                      resp,
+                      data,
+                      rawText,
+                      'Invalid email/username or password.'
+                    ),
+            ...(registrationStatus ? { registrationStatus } : {}),
+            ...(rejectionReason ? { rejectionReason } : {}),
           };
         }
 
@@ -1248,25 +1287,41 @@ export default function App() {
           if (sbClientRef.current) {
             void sbClientRef.current.auth.signOut().catch(() => {});
           }
+          const isUserOrWriter =
+            (loginMode === 'user' && data.user.role === 'user') ||
+            (loginMode === 'writer' && data.user.role === 'writer');
+          if (isUserOrWriter && data.user.status === 'pending') {
+            return {
+              ok: false,
+              error: REGISTRATION_PENDING_MESSAGE,
+              registrationStatus: 'pending',
+            };
+          }
+          if (isUserOrWriter && data.user.status === 'rejected') {
+            const reason =
+              (typeof data.user.rejectionRemarks === 'string' &&
+                data.user.rejectionRemarks.trim()) ||
+              [...(data.user.approvalHistory || [])]
+                .reverse()
+                .find((h) => h.decision === 'rejected' && h.remarks?.trim())
+                ?.remarks?.trim() ||
+              undefined;
+            return {
+              ok: false,
+              error: REGISTRATION_REJECTED_MESSAGE,
+              registrationStatus: 'rejected',
+              ...(reason ? { rejectionReason: reason } : {}),
+            };
+          }
           if (data.user.role === 'writer') {
             return {
               ok: false,
-              error:
-                data.user.status === 'pending'
-                  ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
-                  : data.user.status === 'rejected'
-                    ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
-                    : 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
+              error: 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
             };
           }
           return {
             ok: false,
-            error:
-              data.user.status === 'pending'
-                ? 'Your account is Pending Administrator Approval. You cannot sign in until approved.'
-                : data.user.status === 'rejected'
-                  ? 'Your registration request was rejected by an Administrator. Access denied.'
-                  : 'Your account has been deactivated by an Administrator.',
+            error: 'Your account has been deactivated by an Administrator.',
           };
         }
 
@@ -1426,25 +1481,40 @@ export default function App() {
             ? 'Registration rejected'
             : 'Account inactive';
       appendLoginHistory(username, false, reasonLabel);
+      const isUserOrWriter =
+        (loginMode === 'user' && user.role === 'user') ||
+        (loginMode === 'writer' && user.role === 'writer');
+      if (isUserOrWriter && user.status === 'pending') {
+        return {
+          ok: false,
+          error: REGISTRATION_PENDING_MESSAGE,
+          registrationStatus: 'pending',
+        };
+      }
+      if (isUserOrWriter && user.status === 'rejected') {
+        const existingReason =
+          (typeof user.rejectionRemarks === 'string' && user.rejectionRemarks.trim()) ||
+          [...(user.approvalHistory || [])]
+            .reverse()
+            .find((h) => h.decision === 'rejected' && h.remarks?.trim())
+            ?.remarks?.trim() ||
+          undefined;
+        return {
+          ok: false,
+          error: REGISTRATION_REJECTED_MESSAGE,
+          registrationStatus: 'rejected',
+          ...(existingReason ? { rejectionReason: existingReason } : {}),
+        };
+      }
       if (user.role === 'writer') {
         return {
           ok: false,
-          error:
-            user.status === 'pending'
-              ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
-              : user.status === 'rejected'
-                ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
-                : 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
+          error: 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
         };
       }
       return {
         ok: false,
-        error:
-          user.status === 'pending'
-            ? 'Your account is Pending Administrator Approval. You cannot sign in until an Administrator approves your request.'
-            : user.status === 'rejected'
-              ? 'Your registration request was rejected by an Administrator. Access denied.'
-              : 'Account is deactivated. Contact administrator.',
+        error: 'Account is deactivated. Contact administrator.',
       };
     }
 

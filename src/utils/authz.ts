@@ -5,6 +5,12 @@ export type PortalLoginMode = 'admin' | 'user' | 'writer';
 export const PORTAL_ACCESS_DENIED_ERROR =
   'Access Denied. You are not authorized to log in through this portal. Please use the appropriate login page.';
 
+export const REGISTRATION_PENDING_MESSAGE =
+  'Registration Pending: Your registration request is awaiting approval from Admin / Authorized User.';
+
+export const REGISTRATION_REJECTED_MESSAGE =
+  'Registration Rejected: Your registration request has been rejected by Admin / Authorized User. Please contact the Unit Medical Claim Section for further assistance.';
+
 export const WRITER_ONLY_PAGES: readonly AppPage[] = [
   'writerDashboard',
   'writerDrafts',
