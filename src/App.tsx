@@ -120,6 +120,15 @@ import {
   savePersistedState,
   saveRememberedSession,
 } from './utils/storage';
+import {
+  ADMIN_ONLY_PAGES_LIST,
+  extractRequestedAppPageFromLocation,
+  getDefaultPageForUser,
+  isAuthorizedPageForUser,
+  isHqrsCoyClient,
+  isRoleAllowedOnLoginPortal,
+  PORTAL_ACCESS_DENIED_ERROR,
+} from './utils/authz';
 
 function notifyWriterContactsUpdated() {
   if (typeof window === 'undefined') return;
@@ -299,26 +308,7 @@ function getAdminBreadcrumbGroup(page: AppPage): string | undefined {
   }
 }
 
-const ADMIN_ONLY_PAGES: AppPage[] = [
-  'masterImport',
-  'allBills',
-  'adminSettings',
-  'auditLog',
-  'loginHistory',
-  'monitoringOverview',
-  'monitoringPersonnelHistory',
-  'monitoringCoyUtilization',
-  'monitoringSecurityLogs',
-  'monitoringMisReports',
-];
-
-function isHqrsCoyClient(coy?: string | null): boolean {
-  const compact = String(coy || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_-]+/g, '');
-  return compact === 'hqrscoy' || compact === 'hqrs' || compact === 'hqcoy';
-}
+const ADMIN_ONLY_PAGES: readonly AppPage[] = ADMIN_ONLY_PAGES_LIST;
 
 function isClaimStatusRouteActive(): boolean {
   if (typeof window === 'undefined') return false;
@@ -850,9 +840,22 @@ export default function App() {
                     lastActivityRef.current = Date.now();
                     warningShownRef.current = false;
                     setCurrentUser(restoredUser);
-                    setActivePage(
-                      restoredUser.role === 'writer' ? 'writerDashboard' : 'dashboard'
-                    );
+                    const urlTarget =
+                      typeof window !== 'undefined'
+                        ? extractRequestedAppPageFromLocation(window.location)
+                        : { requestedPage: null, isProtectedPathAttempt: false };
+                    if (
+                      urlTarget.requestedPage &&
+                      isAuthorizedPageForUser(urlTarget.requestedPage, restoredUser)
+                    ) {
+                      setActivePage(urlTarget.requestedPage);
+                    } else {
+                      setActivePage(getDefaultPageForUser(restoredUser));
+                      if (urlTarget.isProtectedPathAttempt && typeof window !== 'undefined') {
+                        window.history.replaceState({}, '', '/');
+                        addToast('Access denied. You are not authorized to access that route.', 'error');
+                      }
+                    }
                     setAuthChecking(false);
                     if (restoredUser.role !== 'writer') {
                       void ratesPromise;
@@ -868,6 +871,12 @@ export default function App() {
               }
             }
 
+            if (active && typeof window !== 'undefined' && !isClaimStatusRouteActive()) {
+              const urlTarget = extractRequestedAppPageFromLocation(window.location);
+              if (urlTarget.isProtectedPathAttempt) {
+                window.history.replaceState({}, '', '/');
+              }
+            }
             if (active) setAuthChecking(false);
             return;
           } else if (active && !status.keysSwapped && !status.anonIsSecretOnly) {
@@ -911,11 +920,31 @@ export default function App() {
             return { ...prev, users: nextUsers };
           });
           setCurrentUser(updatedUser);
-          setActivePage(updatedUser.role === 'writer' ? 'writerDashboard' : 'dashboard');
+          const urlTarget =
+            typeof window !== 'undefined'
+              ? extractRequestedAppPageFromLocation(window.location)
+              : { requestedPage: null, isProtectedPathAttempt: false };
+          if (
+            urlTarget.requestedPage &&
+            isAuthorizedPageForUser(urlTarget.requestedPage, updatedUser)
+          ) {
+            setActivePage(urlTarget.requestedPage);
+          } else {
+            setActivePage(getDefaultPageForUser(updatedUser));
+            if (urlTarget.isProtectedPathAttempt && typeof window !== 'undefined') {
+              window.history.replaceState({}, '', '/');
+              addToast('Access denied. You are not authorized to access that route.', 'error');
+            }
+          }
           lastActivityRef.current = Date.now();
           appendAudit('AUTO_LOGIN', `Auto-login for ${found.username}`, found.username);
         } else {
           clearRememberedSession();
+        }
+      } else if (typeof window !== 'undefined' && !isClaimStatusRouteActive()) {
+        const urlTarget = extractRequestedAppPageFromLocation(window.location);
+        if (urlTarget.isProtectedPathAttempt) {
+          window.history.replaceState({}, '', '/');
         }
       }
       setAuthChecking(false);
@@ -1136,6 +1165,10 @@ export default function App() {
     rememberMe: boolean,
     loginMode?: 'admin' | 'user' | 'writer'
   ): Promise<{ ok: boolean; error?: string; lockedMessage?: string }> => {
+    if (loginMode !== 'admin' && loginMode !== 'user' && loginMode !== 'writer') {
+      return { ok: false, error: PORTAL_ACCESS_DENIED_ERROR };
+    }
+
     if (supabaseEnabled) {
       try {
         const resp = await fetch('/api/supabase/auth/login', {
@@ -1184,7 +1217,27 @@ export default function App() {
             ),
           };
         }
+
+        if (!isRoleAllowedOnLoginPortal(data.user.role, loginMode)) {
+          sbAccessTokenRef.current = '';
+          sbRefreshTokenRef.current = '';
+          sbExpiresAtRef.current = 0;
+          if (sbClientRef.current) {
+            void sbClientRef.current.auth.signOut().catch(() => {});
+          }
+          return {
+            ok: false,
+            error: PORTAL_ACCESS_DENIED_ERROR,
+          };
+        }
+
         if (data.user.status !== 'active') {
+          sbAccessTokenRef.current = '';
+          sbRefreshTokenRef.current = '';
+          sbExpiresAtRef.current = 0;
+          if (sbClientRef.current) {
+            void sbClientRef.current.auth.signOut().catch(() => {});
+          }
           if (data.user.role === 'writer') {
             return {
               ok: false,
@@ -1238,7 +1291,10 @@ export default function App() {
         lastActivityRef.current = Date.now();
         warningShownRef.current = false;
         setCurrentUser(loggedUser);
-        setActivePage(loggedUser.role === 'writer' ? 'writerDashboard' : 'dashboard');
+        setActivePage(getDefaultPageForUser(loggedUser));
+        if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+          window.history.replaceState({}, '', '/');
+        }
         addToast(`Welcome back, ${loggedUser.fullName}!`, 'success');
 
         // Persist client session & hydrate workspace/rates concurrently without blocking redirect
@@ -1254,6 +1310,17 @@ export default function App() {
         void hydrateFromBootstrap(accessToken, { skipRates: true }).then((hydratedUser) => {
           if (sbAccessTokenRef.current !== accessToken) return;
           if (hydratedUser) {
+            if (!isRoleAllowedOnLoginPortal(hydratedUser.role, loginMode)) {
+              if (sbClientRef.current) {
+                void sbClientRef.current.auth.signOut().catch(() => {});
+              }
+              sbAccessTokenRef.current = '';
+              sbRefreshTokenRef.current = '';
+              sbExpiresAtRef.current = 0;
+              setCurrentUser(null);
+              addToast(PORTAL_ACCESS_DENIED_ERROR, 'error');
+              return;
+            }
             setCurrentUser((prev) => (prev ? { ...prev, ...hydratedUser } : hydratedUser));
           }
         });
@@ -1275,49 +1342,6 @@ export default function App() {
     if (!user) {
       appendLoginHistory(username, false, 'User not found');
       return { ok: false, error: 'Invalid username or password.' };
-    }
-
-    if (loginMode === 'writer' && user.role !== 'writer') {
-      appendLoginHistory(username, false, 'Role mismatch on Writer Login');
-      return { ok: false, error: 'This sign-in option is restricted to approved Writer accounts.' };
-    }
-    if (loginMode === 'admin' && user.role !== 'admin') {
-      appendLoginHistory(username, false, 'Role mismatch on Admin Login');
-      return { ok: false, error: 'Administrator credentials are required for Admin Login.' };
-    }
-    if (loginMode === 'user' && user.role === 'writer') {
-      appendLoginHistory(username, false, 'Writer attempted User Login');
-      return { ok: false, error: 'Please use Writer Login to sign in with a Writer account.' };
-    }
-
-    if (user.status !== 'active') {
-      const reasonLabel =
-        user.status === 'pending'
-          ? 'Pending approval'
-          : user.status === 'rejected'
-            ? 'Registration rejected'
-            : 'Account inactive';
-      appendLoginHistory(username, false, reasonLabel);
-      if (user.role === 'writer') {
-        return {
-          ok: false,
-          error:
-            user.status === 'pending'
-              ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
-              : user.status === 'rejected'
-                ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
-                : 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
-        };
-      }
-      return {
-        ok: false,
-        error:
-          user.status === 'pending'
-            ? 'Your account is Pending Administrator Approval. You cannot sign in until an Administrator approves your request.'
-            : user.status === 'rejected'
-              ? 'Your registration request was rejected by an Administrator. Access denied.'
-              : 'Account is deactivated. Contact administrator.',
-      };
     }
 
     if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
@@ -1373,6 +1397,47 @@ export default function App() {
       }
     }
 
+    // Strict 1:1 portal role check AFTER credential verification and BEFORE status disclosures
+    if (!isRoleAllowedOnLoginPortal(user.role, loginMode)) {
+      appendLoginHistory(username, false, `Unauthorized portal login attempt (${user.role} -> ${loginMode})`);
+      appendAudit(
+        'ACCESS_DENIED',
+        `Blocked ${user.role} account ${user.username} from signing in via ${loginMode} login portal`,
+        user.username
+      );
+      return { ok: false, error: PORTAL_ACCESS_DENIED_ERROR };
+    }
+
+    if (user.status !== 'active') {
+      const reasonLabel =
+        user.status === 'pending'
+          ? 'Pending approval'
+          : user.status === 'rejected'
+            ? 'Registration rejected'
+            : 'Account inactive';
+      appendLoginHistory(username, false, reasonLabel);
+      if (user.role === 'writer') {
+        return {
+          ok: false,
+          error:
+            user.status === 'pending'
+              ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+              : user.status === 'rejected'
+                ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
+                : 'Your Writer Account is currently inactive. Please contact your Unit Administration.',
+        };
+      }
+      return {
+        ok: false,
+        error:
+          user.status === 'pending'
+            ? 'Your account is Pending Administrator Approval. You cannot sign in until an Administrator approves your request.'
+            : user.status === 'rejected'
+              ? 'Your registration request was rejected by an Administrator. Access denied.'
+              : 'Account is deactivated. Contact administrator.',
+      };
+    }
+
     const loggedInUser: User = {
       ...user,
       failedAttempts: 0,
@@ -1394,7 +1459,10 @@ export default function App() {
     lastActivityRef.current = Date.now();
     warningShownRef.current = false;
     setCurrentUser(loggedInUser);
-    setActivePage(loggedInUser.role === 'writer' ? 'writerDashboard' : 'dashboard');
+    setActivePage(getDefaultPageForUser(loggedInUser));
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.replaceState({}, '', '/');
+    }
 
     if (loggedInUser.mustChangePassword) {
       setPendingRememberMe(rememberMe);
@@ -2072,31 +2140,18 @@ export default function App() {
 
   // ---------- APP NAVIGATION & DATA HANDLERS ----------
   const handleNavigate = (page: AppPage) => {
+    if (!currentUser || currentUser.status !== 'active') {
+      addToast('Authentication required. Please sign in first.', 'error');
+      return;
+    }
+
     const isActiveApprovedHqrsWriter =
-      currentUser?.role === 'writer' &&
-      currentUser?.status === 'active' &&
+      currentUser.role === 'writer' &&
+      currentUser.status === 'active' &&
       isHqrsCoyClient(currentUser.coy);
 
-    if (currentUser?.role === 'writer') {
-      const allowedWriterPages: AppPage[] = isActiveApprovedHqrsWriter
-        ? [
-            'writerDashboard',
-            'writerDrafts',
-            'writerForwarded',
-            'coyMedicalClaimStatus',
-            'coyNominalRollUpload',
-            'myProfile',
-            'accountSettings',
-          ]
-        : [
-            'writerDashboard',
-            'writerDrafts',
-            'writerForwarded',
-            'coyMedicalClaimStatus',
-            'myProfile',
-            'accountSettings',
-          ];
-      if (!allowedWriterPages.includes(page)) {
+    if (currentUser.role === 'writer') {
+      if (!isAuthorizedPageForUser(page, currentUser)) {
         addToast(
           page === 'coyNominalRollUpload'
             ? 'Coy-wise Nominal Roll Upload is restricted to approved HQrs Writers.'
@@ -2131,15 +2186,21 @@ export default function App() {
       return;
     }
 
-    if (page === 'accountSettings' && currentUser?.role === 'admin') {
+    if (page === 'accountSettings' && currentUser.role === 'admin') {
       addToast('Self-account deletion is restricted to non-Administrator accounts.', 'error');
       appendAudit('ACCESS_DENIED', 'Admin attempted access to non-admin Account Settings');
       return;
     }
 
-    if (ADMIN_ONLY_PAGES.includes(page) && currentUser?.role !== 'admin') {
+    if (ADMIN_ONLY_PAGES.includes(page) && currentUser.role !== 'admin') {
       addToast('Access denied. Administrator privileges required.', 'error');
       appendAudit('ACCESS_DENIED', `Attempted access to ${page}`);
+      return;
+    }
+
+    if (!isAuthorizedPageForUser(page, currentUser)) {
+      addToast('Access denied. You are not authorized to access this page.', 'error');
+      appendAudit('ACCESS_DENIED', `Unauthorized navigation attempt to ${page}`);
       return;
     }
     if (
@@ -2651,11 +2712,41 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onPopState = () => {
-      setClaimPortalOpen(isClaimStatusRouteActive());
+      const claimActive = isClaimStatusRouteActive();
+      setClaimPortalOpen(claimActive);
+      if (claimActive) return;
+
+      const urlTarget = extractRequestedAppPageFromLocation(window.location);
+      if (!currentUser) {
+        if (urlTarget.isProtectedPathAttempt) {
+          window.history.replaceState({}, '', '/');
+          addToast('Please sign in through the authorized login portal to continue.', 'error');
+        }
+        return;
+      }
+      if (urlTarget.requestedPage && isAuthorizedPageForUser(urlTarget.requestedPage, currentUser)) {
+        setActivePage(urlTarget.requestedPage);
+      } else if (urlTarget.isProtectedPathAttempt) {
+        window.history.replaceState({}, '', '/');
+        addToast('Access denied. You are not authorized to access that route.', 'error');
+        appendAudit('ACCESS_DENIED', `Blocked unauthorized route navigation: ${window.location.pathname}`);
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [currentUser, addToast, appendAudit]);
+
+  // Continuous activePage + active status invariant guard against state/hash tampering
+  useEffect(() => {
+    if (!currentUser) return;
+    if (currentUser.status !== 'active') {
+      performLogout(false);
+      return;
+    }
+    if (!isAuthorizedPageForUser(activePage, currentUser)) {
+      setActivePage(getDefaultPageForUser(currentUser));
+    }
+  }, [currentUser, activePage, performLogout]);
 
   const openClaimPortal = useCallback(() => {
     setClaimPortalOpen(true);
@@ -3844,7 +3935,8 @@ export default function App() {
                   />
                 ))}
 
-              {activePage === 'wardCalculator' && !isWriter && (
+              {activePage === 'wardCalculator' &&
+                isAuthorizedPageForUser('wardCalculator', currentUser) && (
                 <WardEntitlementCalculatorPage
                   config={persisted.config}
                   value={wardCalcDraft}
@@ -3853,7 +3945,8 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'forwardedApplications' && isUnitStaff && (
+              {activePage === 'forwardedApplications' &&
+                isAuthorizedPageForUser('forwardedApplications', currentUser) && (
                 <ForwardedApplicationsPage
                   currentUser={currentUser}
                   claims={forwardedClaims}
@@ -3889,7 +3982,7 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'newAudit' && (
+              {activePage === 'newAudit' && isAuthorizedPageForUser('newAudit', currentUser) && (
                 <NewAuditPage
                   key={draftSessionId}
                   draft={draft}
@@ -3909,7 +4002,8 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'billHistory' && (
+              {activePage === 'billHistory' &&
+                isAuthorizedPageForUser('billHistory', currentUser) && (
                 <BillHistoryPage
                   mode="mine"
                   currentUser={currentUser}
@@ -3921,7 +4015,7 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'allBills' && isAdmin && (
+              {activePage === 'allBills' && isAuthorizedPageForUser('allBills', currentUser) && (
                 <BillHistoryPage
                   mode="all"
                   currentUser={currentUser}
@@ -3933,11 +4027,13 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'rateMaster' && (
+              {activePage === 'rateMaster' &&
+                isAuthorizedPageForUser('rateMaster', currentUser) && (
                 <RateMasterPage cghsMaster={persisted.cghsMaster} />
               )}
 
-              {activePage === 'masterImport' && isAdmin && (
+              {activePage === 'masterImport' &&
+                isAuthorizedPageForUser('masterImport', currentUser) && (
                 <MasterImportPage
                   cghsMaster={persisted.cghsMaster}
                   importHistory={persisted.importHistory}
@@ -3949,7 +4045,8 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'claimUpload' && (
+              {activePage === 'claimUpload' &&
+                isAuthorizedPageForUser('claimUpload', currentUser) && (
                 <AdminClaimUploadPage
                   portalRole={isAdmin ? 'admin' : 'user'}
                   supabaseEnabled={supabaseEnabled}
@@ -3959,7 +4056,8 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'nominalRollUpload' && isUnitStaff && (
+              {activePage === 'nominalRollUpload' &&
+                isAuthorizedPageForUser('nominalRollUpload', currentUser) && (
                 <NominalRollUploadPage
                   supabaseEnabled={supabaseEnabled}
                   sbFetch={sbFetch}
@@ -3969,8 +4067,7 @@ export default function App() {
               )}
 
               {activePage === 'coyNominalRollUpload' &&
-                isUnitStaff &&
-                currentUser.status === 'active' && (
+                isAuthorizedPageForUser('coyNominalRollUpload', currentUser) && (
                   <CoyNominalRollUploadPage
                     currentUser={currentUser}
                     supabaseEnabled={supabaseEnabled}
@@ -3980,7 +4077,8 @@ export default function App() {
                   />
                 )}
 
-              {activePage === 'adminSettings' && isAdmin && (
+              {activePage === 'adminSettings' &&
+                isAuthorizedPageForUser('adminSettings', currentUser) && (
                 <AdminSettingsPage
                   config={persisted.config}
                   cghsMaster={persisted.cghsMaster}
@@ -3995,7 +4093,7 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'userMgmt' && isUnitStaff && (
+              {activePage === 'userMgmt' && isAuthorizedPageForUser('userMgmt', currentUser) && (
                 <UserManagementPage
                   users={persisted.users}
                   currentUser={currentUser}
@@ -4135,7 +4233,7 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'auditLog' && isAdmin && (
+              {activePage === 'auditLog' && isAuthorizedPageForUser('auditLog', currentUser) && (
                 <AuditLogPage
                   auditLog={persisted.auditLog}
                   onClear={() => {
@@ -4155,11 +4253,13 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'loginHistory' && isAdmin && (
+              {activePage === 'loginHistory' &&
+                isAuthorizedPageForUser('loginHistory', currentUser) && (
                 <LoginHistoryPage loginHistory={persisted.loginHistory} />
               )}
 
               {isAdmin &&
+                isAuthorizedPageForUser(activePage, currentUser) &&
                 (activePage === 'monitoringOverview' ||
                   activePage === 'monitoringPersonnelHistory' ||
                   activePage === 'monitoringCoyUtilization' ||
@@ -4174,7 +4274,8 @@ export default function App() {
                   />
                 )}
 
-              {activePage === 'myProfile' && (
+              {activePage === 'myProfile' &&
+                isAuthorizedPageForUser('myProfile', currentUser) && (
                 <AccountSettingsPage
                   currentUser={currentUser}
                   mode="profile"
@@ -4186,7 +4287,8 @@ export default function App() {
                 />
               )}
 
-              {activePage === 'accountSettings' && !isAdmin && (
+              {activePage === 'accountSettings' &&
+                isAuthorizedPageForUser('accountSettings', currentUser) && (
                 <AccountSettingsPage
                   currentUser={currentUser}
                   mode="settings"

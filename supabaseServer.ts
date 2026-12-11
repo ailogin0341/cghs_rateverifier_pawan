@@ -258,17 +258,19 @@ function mapProfileRow(
   const registeredVia = (row.registered_via === 'admin' ? 'admin' : 'self') as 'self' | 'admin';
   const lastLogin = typeof row.last_login === 'string' ? row.last_login : null;
 
-  let status: ProfileApprovalStatus = 'active';
-  if (rawStatus === 'active') {
+  let status: ProfileApprovalStatus = 'inactive';
+  if (rowApproval === 'pending' || rowApproval === 'rejected') {
+    status = rowApproval;
+  } else if (rawStatus === 'active') {
     status = 'active';
   } else if (rawStatus === 'pending') {
     status = 'pending';
   } else if (rawStatus === 'rejected') {
     status = 'rejected';
   } else if (rawStatus === 'inactive') {
-    if (rowApproval === 'pending' || metaApproval === 'pending') {
+    if (metaApproval === 'pending') {
       status = 'pending';
-    } else if (rowApproval === 'rejected' || metaApproval === 'rejected') {
+    } else if (metaApproval === 'rejected') {
       status = 'rejected';
     } else if (registeredVia === 'self' && !lastLogin && rowApproval !== 'approved' && metaApproval !== 'approved') {
       status = 'pending';
@@ -278,9 +280,8 @@ function mapProfileRow(
   }
 
   const rawRole = String(row.role || '').toLowerCase();
-  const metaRole = String(
-    authUserMeta?.account_role || writerMetaFallback?.role || ''
-  ).toLowerCase();
+  const trustedWriterMetaRole = String(writerMetaFallback?.role || '').toLowerCase();
+  const metaRole = (trustedWriterMetaRole || String(authUserMeta?.account_role || '')).toLowerCase();
   const role: 'admin' | 'user' | 'writer' =
     rawRole === 'admin'
       ? 'admin'
@@ -2065,6 +2066,9 @@ export function attachSupabaseServer(app: Express) {
     }
   });
 
+  const PORTAL_ACCESS_DENIED_ERROR =
+    'Access Denied. You are not authorized to log in through this portal. Please use the appropriate login page.';
+
   app.post('/api/supabase/auth/login', requireSupabaseConfigured, async (req: Request, res: Response) => {
     const clientIp = getRequestIp(req);
     const ipLimit = consumeIpRateLimit(loginIpRateWindow, clientIp, 25, 15 * 60 * 1000);
@@ -2080,12 +2084,24 @@ export function attachSupabaseServer(app: Express) {
       identifier?: string;
       password?: string;
       device?: string;
-      loginMode?: 'admin' | 'user' | 'writer';
+      loginMode?: 'admin' | 'user' | 'writer' | 'mobile_scanner';
     };
 
     const rawIdentifier = String(identifier || '').trim();
     const rawPassword = String(password || '');
     const cleanDevice = String(device || 'Web Browser').slice(0, 100);
+    const validPortalMode =
+      loginMode === 'admin' ||
+      loginMode === 'user' ||
+      loginMode === 'writer' ||
+      loginMode === 'mobile_scanner'
+        ? loginMode
+        : null;
+
+    if (!validPortalMode) {
+      res.status(400).json({ error: 'Invalid or missing login portal selection.' });
+      return;
+    }
 
     if (!rawIdentifier || !rawPassword) {
       res.status(400).json({ error: 'Email/username and password are required.' });
@@ -2191,187 +2207,224 @@ export function attachSupabaseServer(app: Express) {
 
       const accessToken = authData.session.access_token;
       const userClient = createUserClient(url, anonKey, accessToken);
-      const reader = admin || userClient;
+      let sessionTerminated = false;
+      const terminateUnauthorizedSession = async () => {
+        if (sessionTerminated) return;
+        sessionTerminated = true;
+        await Promise.allSettled([
+          userClient.auth.signOut(),
+          ...(admin ? [admin.auth.admin.signOut(accessToken, 'global')] : []),
+        ]);
+      };
 
-      const [profResult, adminRoleResult] = await Promise.all([
-        reader.from('profiles').select('*').eq('id', authData.user.id).maybeSingle(),
-        admin
-          ? admin
-              .from('admin_roles')
-              .select('role')
-              .eq('user_id', authData.user.id)
-              .maybeSingle()
-          : Promise.resolve({ data: null, error: { code: 'SKIP' } }),
-      ]);
+      try {
+        const reader = admin || userClient;
 
-      let { data: profileRow, error: profErr } = profResult;
+        const [profResult, adminRoleResult] = await Promise.all([
+          reader.from('profiles').select('*').eq('id', authData.user.id).maybeSingle(),
+          admin
+            ? admin
+                .from('admin_roles')
+                .select('role')
+                .eq('user_id', authData.user.id)
+                .maybeSingle()
+            : Promise.resolve({ data: null, error: { code: 'SKIP' } }),
+        ]);
 
-      const userEmailLower = String(authData.user.email || '').trim().toLowerCase();
-      let ensuredInitialAdmin = false;
-      if (admin) {
-        const shouldEnsureAdmin = Boolean(initialAdminEmail && userEmailLower === initialAdminEmail);
-        if (shouldEnsureAdmin) {
-          ensuredInitialAdmin = true;
-          if (!profileRow) {
-            const fallbackUsername =
-              String(authData.user.user_metadata?.username || '').trim() ||
-              userEmailLower.split('@')[0] ||
-              'admin';
-            const fallbackName =
-              String(authData.user.user_metadata?.full_name || '').trim() || 'Administrator';
-            const { data: createdAdmin } = await admin
-              .from('profiles')
-              .upsert(
-                {
-                  id: authData.user.id,
-                  username: fallbackUsername,
-                  full_name: fallbackName,
-                  email: userEmailLower,
-                  role: 'admin',
-                  status: 'active',
-                  registered_via: 'admin',
-                },
-                { onConflict: 'id' }
-              )
-              .select('*')
-              .maybeSingle();
-            if (createdAdmin) {
-              profileRow = createdAdmin;
-              profErr = null;
+        let { data: profileRow, error: profErr } = profResult;
+
+        const userEmailLower = String(authData.user.email || '').trim().toLowerCase();
+        let ensuredInitialAdmin = false;
+        if (admin) {
+          const shouldEnsureAdmin = Boolean(initialAdminEmail && userEmailLower === initialAdminEmail);
+          if (shouldEnsureAdmin) {
+            ensuredInitialAdmin = true;
+            if (!profileRow) {
+              const fallbackUsername =
+                String(authData.user.user_metadata?.username || '').trim() ||
+                userEmailLower.split('@')[0] ||
+                'admin';
+              const fallbackName =
+                String(authData.user.user_metadata?.full_name || '').trim() || 'Administrator';
+              const { data: createdAdmin } = await admin
+                .from('profiles')
+                .upsert(
+                  {
+                    id: authData.user.id,
+                    username: fallbackUsername,
+                    full_name: fallbackName,
+                    email: userEmailLower,
+                    role: 'admin',
+                    status: 'active',
+                    registered_via: 'admin',
+                  },
+                  { onConflict: 'id' }
+                )
+                .select('*')
+                .maybeSingle();
+              if (createdAdmin) {
+                profileRow = createdAdmin;
+                profErr = null;
+              }
+            } else if (profileRow.role !== 'admin' || profileRow.status !== 'active') {
+              const { data: promotedAdmin } = await admin
+                .from('profiles')
+                .update({ role: 'admin', status: 'active' })
+                .eq('id', authData.user.id)
+                .select('*')
+                .maybeSingle();
+              if (promotedAdmin) {
+                profileRow = promotedAdmin;
+              }
             }
-          } else if (profileRow.role !== 'admin' || profileRow.status !== 'active') {
-            const { data: promotedAdmin } = await admin
-              .from('profiles')
-              .update({ role: 'admin', status: 'active' })
-              .eq('id', authData.user.id)
-              .select('*')
-              .maybeSingle();
-            if (promotedAdmin) {
-              profileRow = promotedAdmin;
-            }
+            await syncAdminRoleBestEffort(admin, authData.user.id, true);
           }
-          await syncAdminRoleBestEffort(admin, authData.user.id, true);
         }
-      }
 
-      if (profErr || !profileRow) {
-        res.status(403).json({
-          error: 'User account profile is missing. Please sign up first.',
-        });
-        return;
-      }
+        if (profErr || !profileRow) {
+          await terminateUnauthorizedSession();
+          res.status(403).json({
+            error: 'User account profile is missing. Please sign up first.',
+          });
+          return;
+        }
 
-      const writerMeta = await loadWriterMetaForUid(reader, authData.user.id);
-      const metaMobile = normalizeMobileNumber(
-        String(authData.user.user_metadata?.mobile || authData.user.phone || '')
-      );
-      const profile = mapProfileRow(
-        profileRow as Record<string, unknown>,
-        metaMobile || undefined,
-        authData.user.user_metadata?.approval_status,
-        (authData.user.user_metadata || {}) as Record<string, unknown>,
-        writerMeta
-      );
+        const writerMeta = await loadWriterMetaForUid(reader, authData.user.id);
+        const metaMobile = normalizeMobileNumber(
+          String(authData.user.user_metadata?.mobile || authData.user.phone || '')
+        );
+        const profile = mapProfileRow(
+          profileRow as Record<string, unknown>,
+          metaMobile || undefined,
+          authData.user.user_metadata?.approval_status,
+          (authData.user.user_metadata || {}) as Record<string, unknown>,
+          writerMeta
+        );
 
-      if (!ensuredInitialAdmin && admin && profile.role === 'admin' && !adminRoleResult.error) {
-        profile.role = adminRoleResult.data?.role === 'admin' ? 'admin' : 'user';
-      }
+        if (!ensuredInitialAdmin && admin && profile.role === 'admin' && !adminRoleResult.error) {
+          profile.role = adminRoleResult.data?.role === 'admin' ? 'admin' : 'user';
+        }
 
-      if (profile.status !== 'active') {
-        const denyReason =
-          profile.status === 'pending'
-            ? profile.role === 'writer'
-              ? 'Writer registration pending approval'
-              : 'Account pending Administrator approval'
-            : profile.status === 'rejected'
+        // Strict 1:1 portal role check BEFORE exposing account approval/status details
+        const roleMatchesPortal =
+          validPortalMode === 'mobile_scanner'
+            ? profile.role === 'admin' || profile.role === 'user'
+            : profile.role === validPortalMode;
+
+        if (!roleMatchesPortal) {
+          await Promise.allSettled([
+            (admin || userClient).from('login_history').insert({
+              user_id: authData.user.id,
+              username: profile.username,
+              success: false,
+              reason: `Unauthorized portal login attempt (${profile.role} -> ${validPortalMode})`,
+              device: cleanDevice,
+            }),
+            (admin || userClient).from('audit_logs').insert({
+              user_id: authData.user.id,
+              username: profile.username,
+              action: 'ACCESS_DENIED',
+              details: `Blocked ${profile.role} account ${profile.username} from signing in via ${validPortalMode} login portal`,
+              device: cleanDevice,
+            }),
+            terminateUnauthorizedSession(),
+          ]);
+          res.status(403).json({
+            error: PORTAL_ACCESS_DENIED_ERROR,
+            code: 'PORTAL_ROLE_MISMATCH',
+          });
+          return;
+        }
+
+        if (profile.status !== 'active') {
+          const denyReason =
+            profile.status === 'pending'
               ? profile.role === 'writer'
-                ? 'Writer registration rejected'
-                : 'Registration request rejected'
-              : profile.role === 'writer'
-                ? 'Writer account inactive'
-                : 'Account deactivated';
-        await (admin || userClient).from('login_history').insert({
-          user_id: authData.user.id,
-          username: profile.username,
-          success: false,
-          reason: denyReason,
-          device: cleanDevice,
-        });
-        const denyError =
-          profile.role === 'writer'
-            ? profile.status === 'pending'
-              ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+                ? 'Writer registration pending approval'
+                : 'Account pending Administrator approval'
               : profile.status === 'rejected'
-                ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
-                : 'Your Writer Account is currently inactive. Please contact your Unit Administration.'
-            : profile.status === 'pending'
-              ? 'Your account is Pending Administrator Approval. You can sign in once an Administrator approves your request.'
-              : profile.status === 'rejected'
-                ? 'Your registration request was rejected by an Administrator. Access denied.'
-                : 'Your account has been deactivated by an Administrator.';
-        const denyCode =
-          profile.role === 'writer'
-            ? profile.status === 'pending'
-              ? 'WRITER_PENDING_APPROVAL'
-              : profile.status === 'rejected'
-                ? 'WRITER_REJECTED'
-                : 'WRITER_INACTIVE'
-            : profile.status === 'pending'
-              ? 'PENDING_APPROVAL'
-              : profile.status === 'rejected'
-                ? 'ACCOUNT_REJECTED'
-                : 'ACCOUNT_INACTIVE';
-        res.status(403).json({
-          error: denyError,
-          code: denyCode,
-        });
-        return;
-      }
+                ? profile.role === 'writer'
+                  ? 'Writer registration rejected'
+                  : 'Registration request rejected'
+                : profile.role === 'writer'
+                  ? 'Writer account inactive'
+                  : 'Account deactivated';
+          await Promise.allSettled([
+            (admin || userClient).from('login_history').insert({
+              user_id: authData.user.id,
+              username: profile.username,
+              success: false,
+              reason: denyReason,
+              device: cleanDevice,
+            }),
+            terminateUnauthorizedSession(),
+          ]);
+          const denyError =
+            profile.role === 'writer'
+              ? profile.status === 'pending'
+                ? 'Your Writer Registration is Pending Approval. Please contact your Unit Administration.'
+                : profile.status === 'rejected'
+                  ? 'Your Writer Registration has been rejected. Please contact your Unit Administration.'
+                  : 'Your Writer Account is currently inactive. Please contact your Unit Administration.'
+              : profile.status === 'pending'
+                ? 'Your account is Pending Administrator Approval. You can sign in once an Administrator approves your request.'
+                : profile.status === 'rejected'
+                  ? 'Your registration request was rejected by an Administrator. Access denied.'
+                  : 'Your account has been deactivated by an Administrator.';
+          const denyCode =
+            profile.role === 'writer'
+              ? profile.status === 'pending'
+                ? 'WRITER_PENDING_APPROVAL'
+                : profile.status === 'rejected'
+                  ? 'WRITER_REJECTED'
+                  : 'WRITER_INACTIVE'
+              : profile.status === 'pending'
+                ? 'PENDING_APPROVAL'
+                : profile.status === 'rejected'
+                  ? 'ACCOUNT_REJECTED'
+                  : 'ACCOUNT_INACTIVE';
+          res.status(403).json({
+            error: denyError,
+            code: denyCode,
+          });
+          return;
+        }
 
-      if (loginMode === 'writer' && profile.role !== 'writer') {
-        res.status(403).json({
-          error: 'This login portal is exclusively for approved Writer accounts. Please use Admin Login or User Login.',
-        });
-        return;
-      }
-      if ((loginMode === 'admin' || loginMode === 'user') && profile.role === 'writer') {
-        res.status(403).json({
-          error: 'Writer accounts must sign in through the Writer Login portal on the home page.',
-        });
-        return;
-      }
+        const nowIso = new Date().toISOString();
+        await Promise.allSettled([
+          (admin || userClient)
+            .from('profiles')
+            .update({ last_login: nowIso })
+            .eq('id', authData.user.id),
+          userClient.from('login_history').insert({
+            user_id: authData.user.id,
+            username: profile.username,
+            success: true,
+            reason: 'Success',
+            device: cleanDevice,
+          }),
+          userClient.from('audit_logs').insert({
+            user_id: authData.user.id,
+            username: profile.username,
+            action: 'LOGIN_SUCCESS',
+            details: `${profile.role === 'writer' ? 'Writer' : profile.role === 'admin' ? 'Administrator' : 'User'} ${profile.username} signed in via ${validPortalMode} portal`,
+            device: cleanDevice,
+          }),
+        ]);
 
-      const nowIso = new Date().toISOString();
-      await Promise.allSettled([
-        (admin || userClient)
-          .from('profiles')
-          .update({ last_login: nowIso })
-          .eq('id', authData.user.id),
-        userClient.from('login_history').insert({
-          user_id: authData.user.id,
-          username: profile.username,
-          success: true,
-          reason: 'Success',
-          device: cleanDevice,
-        }),
-        userClient.from('audit_logs').insert({
-          user_id: authData.user.id,
-          username: profile.username,
-          action: 'LOGIN_SUCCESS',
-          details: `${profile.role === 'writer' ? 'Writer' : 'User'} ${profile.username} signed in`,
-          device: cleanDevice,
-        }),
-      ]);
-
-      res.json({
-        accessToken,
-        refreshToken: authData.session.refresh_token,
-        expiresAt: authData.session.expires_at,
-        user: {
-          ...profile,
-          lastLogin: nowIso,
-        },
-      });
+        res.json({
+          accessToken,
+          refreshToken: authData.session.refresh_token,
+          expiresAt: authData.session.expires_at,
+          user: {
+            ...profile,
+            lastLogin: nowIso,
+          },
+        });
+      } catch (innerErr) {
+        await terminateUnauthorizedSession();
+        throw innerErr;
+      }
     } catch (err) {
       console.error('Supabase login error:', err);
       res.status(500).json({ error: 'Unable to sign in right now.' });
@@ -2398,23 +2451,44 @@ export function attachSupabaseServer(app: Express) {
         res.status(401).json({ error: 'Session refresh expired. Please sign in again.' });
         return;
       }
+
+      const admin = createAdminClient(url, serviceRoleKey);
+      const userClient = createUserClient(url, anonKey, data.session.access_token);
+      const terminateRefreshedSession = async () => {
+        await Promise.allSettled([
+          userClient.auth.signOut(),
+          ...(admin ? [admin.auth.admin.signOut(data.session!.access_token, 'global')] : []),
+        ]);
+      };
+
       if (revokedDeletedUids.has(data.user.id)) {
+        await terminateRefreshedSession();
         res.status(401).json({ error: 'This account has been deleted and login access has been permanently revoked.' });
         return;
       }
 
-      const admin = createAdminClient(url, serviceRoleKey);
-      const userClient = createUserClient(url, anonKey, data.session.access_token);
-      const { data: profRow } = await (admin || userClient)
-        .from('profiles')
-        .select('*')
-        .eq('id', data.user.id)
-        .maybeSingle();
+      const [profResult, adminRoleResult] = await Promise.all([
+        (admin || userClient)
+          .from('profiles')
+          .select('*')
+          .eq('id', data.user.id)
+          .maybeSingle(),
+        admin
+          ? admin
+              .from('admin_roles')
+              .select('role')
+              .eq('user_id', data.user.id)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: { code: 'SKIP' } }),
+      ]);
 
-      if (!profRow) {
+      const profRow = profResult.data;
+      if (profResult.error || !profRow) {
+        await terminateRefreshedSession();
         res.status(403).json({ error: 'Account profile not found.' });
         return;
       }
+
       const writerMeta = await loadWriterMetaForUid(admin || userClient, data.user.id);
       const profile = mapProfileRow(
         profRow as Record<string, unknown>,
@@ -2423,7 +2497,13 @@ export function attachSupabaseServer(app: Express) {
         (data.user.user_metadata || {}) as Record<string, unknown>,
         writerMeta
       );
+
+      if (admin && profile.role === 'admin' && !adminRoleResult.error) {
+        profile.role = adminRoleResult.data?.role === 'admin' ? 'admin' : 'user';
+      }
+
       if (profile.status !== 'active') {
+        await terminateRefreshedSession();
         res.status(403).json({
           error:
             profile.role === 'writer'

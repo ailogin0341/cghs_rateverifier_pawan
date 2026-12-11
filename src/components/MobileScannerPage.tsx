@@ -416,17 +416,24 @@ export function MobileScannerPage({ sessionId = '', token = '' }: MobileScannerP
           identifier: loginIdentifier.trim(),
           password: loginPassword,
           device: caps.deviceLabel,
+          loginMode: 'mobile_scanner',
         }),
       });
       const { data: parsedData, rawText, isJson } = await safeParseJsonResponse<{
         accessToken?: string;
         refreshToken?: string;
-        user?: { username?: string; fullName?: string; status?: string };
+        user?: { username?: string; fullName?: string; status?: string; role?: string };
         error?: string;
       }>(resp);
       const data = parsedData ?? {};
       if (!resp.ok || !isJson || !data.accessToken || !data.user) {
         setLoginError(extractSafeApiError(resp, data, rawText, 'Invalid credentials.'));
+        return;
+      }
+      if (data.user.role === 'writer') {
+        setLoginError(
+          'Access Denied. You are not authorized to log in through this portal. Please use the appropriate login page.'
+        );
         return;
       }
       if (data.user.status && data.user.status !== 'active') {

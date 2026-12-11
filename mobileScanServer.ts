@@ -34,7 +34,7 @@ interface AuthedScanRequest extends Request {
       username: string;
       fullName: string;
       email: string;
-      role: 'admin' | 'user';
+      role: 'admin' | 'user' | 'writer';
       status: string;
     };
   };
@@ -320,6 +320,10 @@ export function attachMobileScannerServer(app: Express) {
           });
           return;
         }
+        if (sbConfigured && req.sbAuth?.profile?.role === 'writer') {
+          res.status(403).json({ error: 'Access denied for Writer accounts.' });
+          return;
+        }
 
         const nowMs = Date.now();
         const sessionId = crypto.randomUUID();
@@ -450,6 +454,10 @@ export function attachMobileScannerServer(app: Express) {
           res.status(401).json({
             error: 'Sign in required on mobile device to pair with this audit session.',
           });
+          return;
+        }
+        if (sbConfigured && req.sbAuth?.profile?.role === 'writer') {
+          res.status(403).json({ error: 'Access denied for Writer accounts.' });
           return;
         }
 
