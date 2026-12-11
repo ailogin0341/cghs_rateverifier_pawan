@@ -19,6 +19,7 @@ import {
   ToastType,
 } from '../types/cghs';
 import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
+import { notifyNominalRollUpdated } from './CoyNominalRollUploadPage';
 
 const LOCAL_NOMINAL_ROLL_KEY = 'cghs_nominal_roll_v1';
 
@@ -464,6 +465,7 @@ export function NominalRollUploadPage({
           'NOMINAL_ROLL_IMPORT',
           `Nominal Roll uploaded (${preview.totalRows} total, ${insertedCount} inserted, ${updatedCount} updated, ${preview.rejectedCount} rejected)`
         );
+        notifyNominalRollUpdated();
         onToast('Nominal Roll updated successfully.', 'success');
         return;
       }
@@ -489,6 +491,7 @@ export function NominalRollUploadPage({
         'NOMINAL_ROLL_IMPORT',
         `Nominal Roll "${data.fileName}" processed: ${data.totalRows} total, ${data.insertedCount} inserted, ${data.updatedCount} updated, ${data.rejectedCount} rejected`
       );
+      notifyNominalRollUpdated();
       onToast(
         `Nominal Roll updated: ${data.insertedCount} inserted, ${data.updatedCount} updated.`,
         'success'

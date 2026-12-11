@@ -291,6 +291,7 @@ export type AppPage =
   | 'writerForwarded'
   | 'coyNominalRollUpload'
   | 'coyMedicalClaimStatus'
+  | 'unitMedicalClaimStatus'
   | 'myProfile'
   | 'accountSettings'
   | 'forwardedApplications'
@@ -553,6 +554,45 @@ export interface ClaimAnalyticsReconciliation {
   pendingAmountReconciled: boolean;
 }
 
+export type ManagementPendingSubType = 'ipd' | 'opd';
+
+export interface ManagementPendingSubBreakdownItem {
+  key: ManagementPendingSubType;
+  label: string;
+  count: number;
+  amountClaimed: number;
+  amountPassed: number;
+  amountPending: number;
+  claimSharePct: number;
+  amountSharePct: number;
+}
+
+export interface ManagementPendingClaimDetailRow {
+  claimKey: string;
+  subBillNo: string;
+  cisfNo: string;
+  rank: string;
+  personnelName: string;
+  patientRelation: string;
+  hospitalName: string;
+  amountClaimed: number;
+  amountPassed: number;
+  amountPending: number;
+  remarks: string;
+}
+
+export interface ManagementPendingDetailsResponse {
+  ok: boolean;
+  claimType: ManagementPendingSubType;
+  filters: {
+    year: number | 'all';
+    month: number | 'all';
+  };
+  totalCount: number;
+  totalAmount: number;
+  claims: ManagementPendingClaimDetailRow[];
+}
+
 export interface PublicClaimAnalyticsResponse {
   ok: boolean;
   filters: {
@@ -563,6 +603,7 @@ export interface PublicClaimAnalyticsResponse {
   availableMonths?: number[];
   summary: PublicClaimAnalyticsSummary;
   breakdown: ClaimAnalyticsBreakdownItem[];
+  managementPendingBreakdown?: ManagementPendingSubBreakdownItem[];
   reconciliation?: ClaimAnalyticsReconciliation;
   writerPendingUnitClaims?: PublicWriterPendingUnitSummary;
   lastUpdated: string | null;
@@ -876,6 +917,27 @@ export interface CoyMedicalClaimStatusResponse {
   availableYears: number[];
   selectedYear: number | 'all';
   summary: CoyMedicalClaimStatusDashboardSummary;
+  personnel: CoyPersonnelClaimSummaryRow[];
+  lastUpdated: string | null;
+}
+
+export interface UnitMedicalClaimStatusDashboardSummary {
+  totalUnitPersonnel: number;
+  personnelWithClaims: number;
+  totalMedicalClaims: number;
+  activeMedicalClaims: number;
+  totalClaimedAmount: number;
+  totalPassedAmount: number;
+  totalPendingAmount: number;
+  totalReturnedClaims: number;
+}
+
+export interface UnitMedicalClaimStatusResponse {
+  ok: boolean;
+  availableCoys: string[];
+  availableYears: number[];
+  selectedYear: number | 'all';
+  summary: UnitMedicalClaimStatusDashboardSummary;
   personnel: CoyPersonnelClaimSummaryRow[];
   lastUpdated: string | null;
 }

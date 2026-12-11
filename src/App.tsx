@@ -77,6 +77,7 @@ import {
 } from './components/PortalMonitoringPage';
 import { RateMasterPage } from './components/RateMasterPage';
 import { ToastContainer } from './components/ToastContainer';
+import { UnitMedicalClaimStatusPage } from './components/UnitMedicalClaimStatusPage';
 import { UserDashboardPage } from './components/UserDashboardPage';
 import {
   INITIAL_WARD_CALCULATOR_DRAFT,
@@ -211,6 +212,11 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGr
     subtitle: 'Monitor your Company personnel CGHS medical claim statuses and pass breakdowns',
     breadcrumbGroup: 'MONITORING',
   },
+  unitMedicalClaimStatus: {
+    title: 'Unit Medical Claim Status',
+    subtitle: 'Monitor Unit-wide personnel CGHS medical claim statuses and pass breakdowns',
+    breadcrumbGroup: 'MONITORING',
+  },
   myProfile: {
     title: 'My Profile',
     subtitle: 'View your account details, assigned role, and contact information',
@@ -264,6 +270,8 @@ function getUserBreadcrumbGroup(page: AppPage): string | undefined {
       return 'PERSONNEL & WRITERS';
     case 'rateMaster':
       return 'REFERENCE';
+    case 'unitMedicalClaimStatus':
+      return 'MONITORING';
     case 'myProfile':
     case 'accountSettings':
       return 'ACCOUNT';
@@ -295,6 +303,8 @@ function getAdminBreadcrumbGroup(page: AppPage): string | undefined {
     case 'auditLog':
     case 'loginHistory':
       return 'SYSTEM ADMINISTRATION';
+    case 'unitMedicalClaimStatus':
+      return 'MONITORING';
     case 'monitoringOverview':
     case 'monitoringPersonnelHistory':
     case 'monitoringCoyUtilization':
@@ -3280,6 +3290,29 @@ export default function App() {
                 )}
               </button>
 
+              {currentUser.status === 'active' && (
+                <>
+                  <div
+                    className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    MONITORING
+                  </div>
+                  <button
+                    type="button"
+                    title="Unit Medical Claim Status"
+                    onClick={() => handleNavigate('unitMedicalClaimStatus')}
+                    className={navItemClass('unitMedicalClaimStatus')}
+                  >
+                    <BarChart3 className="w-4 h-4 shrink-0" />
+                    <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                      Unit Medical Claim Status
+                    </span>
+                  </button>
+                </>
+              )}
+
               <div
                 className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
                   sidebarCollapsed ? 'md:hidden' : ''
@@ -3576,6 +3609,29 @@ export default function App() {
                   Login History
                 </span>
               </button>
+
+              {currentUser.status === 'active' && (
+                <>
+                  <div
+                    className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
+                      sidebarCollapsed ? 'md:hidden' : ''
+                    }`}
+                  >
+                    MONITORING
+                  </div>
+                  <button
+                    type="button"
+                    title="Unit Medical Claim Status"
+                    onClick={() => handleNavigate('unitMedicalClaimStatus')}
+                    className={navItemClass('unitMedicalClaimStatus')}
+                  >
+                    <BarChart3 className="w-4 h-4 shrink-0" />
+                    <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                      Unit Medical Claim Status
+                    </span>
+                  </button>
+                </>
+              )}
 
               <div
                 className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
@@ -4073,6 +4129,16 @@ export default function App() {
                     supabaseEnabled={supabaseEnabled}
                     sbFetch={sbFetch}
                     onLogAudit={appendAudit}
+                    onToast={addToast}
+                  />
+                )}
+
+              {activePage === 'unitMedicalClaimStatus' &&
+                isAuthorizedPageForUser('unitMedicalClaimStatus', currentUser) && (
+                  <UnitMedicalClaimStatusPage
+                    currentUser={currentUser}
+                    supabaseEnabled={supabaseEnabled}
+                    sbFetch={sbFetch}
                     onToast={addToast}
                   />
                 )}

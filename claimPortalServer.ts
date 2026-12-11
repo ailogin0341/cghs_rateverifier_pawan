@@ -23,21 +23,29 @@ import type {
   CoyName,
   CoyPersonnelClaimStatus,
   CoyPersonnelClaimSummaryRow,
+  ManagementPendingClaimDetailRow,
+  ManagementPendingDetailsResponse,
+  ManagementPendingSubBreakdownItem,
+  ManagementPendingSubType,
   MedicalClaimItem,
   MedicalClaimStatus,
   PendingBillStatus,
   PublicClaimAnalyticsResponse,
   PublicClaimSecuritySettings,
   PublicWriterPendingUnitSummary,
+  UnitMedicalClaimStatusResponse,
   WriterClaimStatus,
   WriterReconciliationReviewItem,
   WriterReconciliationSummaryCounters,
   WriterReconciliationUncertaintyReason,
 } from './src/types/cghs.ts';
+import { WRITER_COY_OPTIONS } from './src/types/cghs.ts';
 import {
+  loadAllUnitNominalRollPersonnel,
   loadCoyNominalRollPersonnel,
   normalizeCisfNineDigitsStrict,
   normalizeCoyLabel,
+  resolveUnitPersonnelCoyLabel,
   type NominalRollEntry,
 } from './nominalRollServer.ts';
 import { recordPortalAccessEvent } from './portalMonitoringServer.ts';
@@ -7700,6 +7708,28 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         availableMonths: [],
         summary: { totalClaims: 0, totalClaimed: 0, totalPassed: 0, totalPending: 0 },
         breakdown: [],
+        managementPendingBreakdown: [
+          {
+            key: 'ipd',
+            label: 'IPD Claims',
+            count: 0,
+            amountClaimed: 0,
+            amountPassed: 0,
+            amountPending: 0,
+            claimSharePct: 0,
+            amountSharePct: 0,
+          },
+          {
+            key: 'opd',
+            label: 'OPD Claims',
+            count: 0,
+            amountClaimed: 0,
+            amountPassed: 0,
+            amountPending: 0,
+            claimSharePct: 0,
+            amountSharePct: 0,
+          },
+        ],
         writerPendingUnitClaims: { count: 0, totalAmount: 0 },
         lastUpdated: null,
         source: 'Medical Register (Excel Upload)',
@@ -7741,6 +7771,151 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       res.status(500).json({ error: 'Unable to load medical claim analytics at this time.' });
     }
   });
+
+  // ---------- AUTHORIZED ADMIN & USER ONLY: MANAGEMENT PENDING IPD / OPD CLAIM DETAILS ----------
+  app.get(
+    '/api/claims/analytics/management-details',
+    setNoStore,
+    requireSupabaseAuth,
+    rejectWriterFromClaimRegister,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const role = req.sbAuth?.profile.role;
+      const status = req.sbAuth?.profile.status;
+      if ((role !== 'admin' && role !== 'user') || status !== 'active') {
+        res.status(403).json({
+          error:
+            'Access denied. Only active Administrators and Authorized Users can view individual claim details.',
+        });
+        return;
+      }
+
+      const rawType = String(req.query.type ?? '').trim().toLowerCase();
+      if (rawType !== 'ipd' && rawType !== 'opd') {
+        res.status(400).json({ error: 'Invalid claim type filter. Expected ipd or opd.' });
+        return;
+      }
+      const claimType: ManagementPendingSubType = rawType;
+
+      const rawYear = String(req.query.year ?? 'all').trim().toLowerCase();
+      const rawMonth = String(req.query.month ?? 'all').trim().toLowerCase();
+
+      let yearFilter: number | 'all' = 'all';
+      if (rawYear && rawYear !== 'all') {
+        if (!/^\d{4}$/.test(rawYear)) {
+          res.status(400).json({ error: 'Invalid calendar year filter.' });
+          return;
+        }
+        const parsedYear = Number(rawYear);
+        if (parsedYear < 2000 || parsedYear > 2100) {
+          res.status(400).json({ error: 'Invalid calendar year filter.' });
+          return;
+        }
+        yearFilter = parsedYear;
+      }
+
+      let monthFilter: number | 'all' = 'all';
+      if (rawMonth && rawMonth !== 'all') {
+        if (!/^\d{1,2}$/.test(rawMonth)) {
+          res.status(400).json({ error: 'Invalid month filter.' });
+          return;
+        }
+        const parsedMonth = Number(rawMonth);
+        if (parsedMonth < 1 || parsedMonth > 12) {
+          res.status(400).json({ error: 'Invalid month filter.' });
+          return;
+        }
+        monthFilter = parsedMonth;
+      }
+
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.json({
+          ok: true,
+          claimType,
+          filters: { year: yearFilter, month: monthFilter },
+          totalCount: 0,
+          totalAmount: 0,
+          claims: [],
+        } satisfies ManagementPendingDetailsResponse);
+        return;
+      }
+
+      try {
+        // Fetch ONLY non-account claim register fields — NEVER account_hash or bank digits
+        const primaryRes = await fetchAllPrimaryMedicalClaims(
+          admin,
+          'claim_key, sub_bill_no, cisf_no, rank, personnel_name, patient_relation, hospital_name, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at'
+        ).catch((err) => ({
+          rows: [] as Array<Record<string, unknown>>,
+          tableMissing: isMissingClaimColumnOrTableError(err),
+        }));
+
+        const detailInputs: ManagementPendingDetailInputRow[] = [];
+        if (!primaryRes.tableMissing) {
+          for (const r of primaryRes.rows) {
+            detailInputs.push({
+              claimKey: String(r.claim_key || ''),
+              subBillNo: String(r.sub_bill_no || ''),
+              cisfNo: String(r.cisf_no || ''),
+              rank: String(r.rank || ''),
+              personnelName: String(r.personnel_name || ''),
+              patientRelation: String(r.patient_relation || ''),
+              hospitalName: String(r.hospital_name || ''),
+              amountClaimed: Number(r.amount_claimed) || 0,
+              amountPassed: Number(r.amount_passed) || 0,
+              claimStatusOverride: String(r.claim_status_override || ''),
+              remarks: String(r.remarks || ''),
+              createdAt: String(r.created_at || ''),
+              updatedAt: String(r.updated_at || r.created_at || ''),
+            });
+          }
+        } else {
+          const [adminBuckets, userBuckets] = await Promise.all([
+            fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
+            fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+          ]);
+          for (const bucket of [...adminBuckets, ...userBuckets]) {
+            const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+            for (const c of claims) {
+              detailInputs.push({
+                claimKey: String(c.claim_key || c.id || ''),
+                subBillNo: String(c.sub_bill_no || ''),
+                cisfNo: String(c.cisf_no || ''),
+                rank: String(c.rank || ''),
+                personnelName: String(c.personnel_name || ''),
+                patientRelation: String(c.patient_relation || ''),
+                hospitalName: String(c.hospital_name || ''),
+                amountClaimed: Number(c.amount_claimed) || 0,
+                amountPassed: Number(c.amount_passed) || 0,
+                claimStatusOverride: String(c.claim_status_override || ''),
+                remarks: String(c.remarks || ''),
+                createdAt: String(c.created_at || bucket.created_at || ''),
+                updatedAt: String(c.updated_at || c.created_at || bucket.updated_at || ''),
+              });
+            }
+          }
+        }
+
+        const result = computeManagementPendingDetailRows(detailInputs, claimType, {
+          year: yearFilter,
+          month: monthFilter,
+        });
+
+        res.json({
+          ok: true,
+          claimType,
+          filters: { year: yearFilter, month: monthFilter },
+          totalCount: result.totalCount,
+          totalAmount: result.totalAmount,
+          claims: result.claims,
+        } satisfies ManagementPendingDetailsResponse);
+      } catch (err) {
+        console.error('Management pending claim details error:', err);
+        res.status(500).json({ error: 'Unable to load management pending claim details.' });
+      }
+    }
+  );
 
   // ---------- WRITER READ-ONLY COY MEDICAL CLAIM STATUS & DASHBOARD ----------
   app.get(
@@ -7922,6 +8097,134 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         console.error('Coy medical claim status error:', err);
         res.status(500).json({
           error: `Unable to load medical claim status for ${assignedCoy}.`,
+        });
+      }
+    }
+  );
+
+  // ---------- ADMIN & AUTHORIZED USER READ-ONLY UNIT MEDICAL CLAIM STATUS ----------
+  app.get(
+    '/api/claims/unit-claim-status',
+    setNoStore,
+    requireSupabaseAuth,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const auth = req.sbAuth!;
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      const reader = admin || auth.client;
+
+      const role = auth.profile.role;
+      const status = auth.profile.status;
+      if ((role !== 'admin' && role !== 'user') || status !== 'active') {
+        try {
+          await reader.from('audit_logs').insert({
+            user_id: auth.uid,
+            username: auth.profile.username,
+            action: 'UNAUTHORIZED_UNIT_CLAIMS_ACCESS',
+            details: `Denied Unit Medical Claim Status access to ${auth.profile.username} (role=${role}, status=${status})`,
+            device: 'Web Browser',
+          });
+        } catch {
+          // ignore non-fatal audit log error
+        }
+        res.status(403).json({
+          error:
+            'Access denied. Active Administrator or Authorized User privileges are required to view Unit Medical Claim Status.',
+        });
+        return;
+      }
+
+      const rawYear = String(req.query.year ?? 'all').trim().toLowerCase();
+      let yearFilter: number | 'all' = 'all';
+      if (rawYear && rawYear !== 'all') {
+        if (!/^\d{4}$/.test(rawYear)) {
+          res.status(400).json({ error: 'Invalid calendar year filter.' });
+          return;
+        }
+        const parsedYear = Number(rawYear);
+        if (parsedYear < 2000 || parsedYear > 2100) {
+          res.status(400).json({ error: 'Invalid calendar year filter.' });
+          return;
+        }
+        yearFilter = parsedYear;
+      }
+
+      try {
+        const unitPersonnel = await loadAllUnitNominalRollPersonnel(reader);
+
+        // Select ONLY non-account columns from medical_claims — NEVER account_hash
+        const claimSelectCols =
+          'id, claim_key, sub_bill_no, cisf_no, cisf_no_norm, rank, personnel_name, patient_relation, amount_claimed, amount_passed, claim_ref, claim_status_override, remarks, hospital_name, source_row, created_at, updated_at';
+
+        const primaryRes = await fetchAllPrimaryMedicalClaims(reader, claimSelectCols).catch(
+          (err) => ({
+            rows: [] as Array<Record<string, unknown>>,
+            tableMissing: isMissingClaimColumnOrTableError(err) || isMissingClaimTableError(err),
+          })
+        );
+
+        let rawClaims: Array<Record<string, unknown>> = [];
+        if (!primaryRes.tableMissing) {
+          rawClaims = primaryRes.rows;
+        } else {
+          const [adminBuckets, userBuckets] = await Promise.all([
+            fallbackLoadClaimBuckets(reader, WORK_CLAIM_PREFIX),
+            fallbackLoadClaimBuckets(reader, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+          ]);
+          for (const bucket of [...adminBuckets, ...userBuckets]) {
+            const claimsArr = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
+            for (const c of claimsArr) {
+              const cisfNorm = normalizeCisfNo(String(c.cisf_no_norm || c.cisf_no || ''));
+              rawClaims.push({
+                id: c.id || c.claim_key || '',
+                claim_key: c.claim_key || c.id || '',
+                sub_bill_no: c.sub_bill_no || '',
+                cisf_no: c.cisf_no || cisfNorm,
+                cisf_no_norm: cisfNorm,
+                rank: c.rank || '-',
+                personnel_name: c.personnel_name || '',
+                patient_relation: c.patient_relation || '',
+                amount_claimed: Number(c.amount_claimed) || 0,
+                amount_passed: Number(c.amount_passed) || 0,
+                claim_ref: c.claim_ref || '',
+                claim_status_override: c.claim_status_override || '',
+                remarks: c.remarks || '',
+                hospital_name: c.hospital_name || '',
+                source_row: Number(c.source_row) || 0,
+                created_at: c.created_at || bucket.created_at || '',
+                updated_at: c.updated_at || c.created_at || bucket.updated_at || '',
+              });
+            }
+          }
+        }
+
+        let latestHistoryTs: string | null = null;
+        try {
+          const histRes = await reader
+            .from('claim_import_history')
+            .select('created_at')
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (histRes.data && (histRes.data as { created_at?: string }).created_at) {
+            latestHistoryTs = String((histRes.data as { created_at?: string }).created_at);
+          }
+        } catch {
+          // ignore if claim_import_history hasn't been migrated yet
+        }
+
+        const payload = buildUnitMedicalClaimStatusResponse(
+          unitPersonnel,
+          rawClaims,
+          yearFilter,
+          latestHistoryTs
+        );
+
+        res.json(payload);
+      } catch (err) {
+        console.error('Unit medical claim status error:', err);
+        res.status(500).json({
+          error: 'Unable to load Unit medical claim status.',
         });
       }
     }
@@ -8162,19 +8465,30 @@ export function classifyClaimAnalyticsStatus(row: {
   return { key: 'unit_pending', status: CLAIM_ANALYTICS_LABELS.unit_pending };
 }
 
-export function computeClaimRegisterAnalytics(
-  inputRows: AnalyticsClaimInputRow[],
-  filters: { year?: number | 'all'; month?: number | 'all' } = {},
-  latestImportCreatedAt: string | null = null
-): PublicClaimAnalyticsResponse {
-  const yearFilter: number | 'all' =
-    typeof filters.year === 'number' && Number.isFinite(filters.year) ? filters.year : 'all';
-  const monthFilter: number | 'all' =
-    typeof filters.month === 'number' && Number.isFinite(filters.month) ? filters.month : 'all';
+const MANAGEMENT_IPD_REMARKS_REGEX = /(?:^|[^a-z])i[.\s/-]*p[.\s/-]*d\.?(?=$|[^a-z])/i;
 
-  // Deduplicate defensively by claimKey so counts & rupee totals never double-count
-  const dedupedMap = new Map<string, AnalyticsClaimInputRow>();
-  const anonymousRows: AnalyticsClaimInputRow[] = [];
+export function classifyManagementPendingClaimType(remarks?: string): ManagementPendingSubType {
+  const normalized = String(remarks || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return 'opd';
+  return MANAGEMENT_IPD_REMARKS_REGEX.test(normalized) ? 'ipd' : 'opd';
+}
+
+export interface ManagementPendingDetailInputRow extends AnalyticsClaimInputRow {
+  subBillNo?: string;
+  cisfNo?: string;
+  rank?: string;
+  personnelName?: string;
+  patientRelation?: string;
+  hospitalName?: string;
+}
+
+function dedupeAndFilterAnalyticsRows<T extends AnalyticsClaimInputRow>(
+  inputRows: T[],
+  yearFilter: number | 'all',
+  monthFilter: number | 'all'
+): { allUniqueRows: T[]; filteredRows: T[] } {
+  const dedupedMap = new Map<string, T>();
+  const anonymousRows: T[] = [];
 
   for (const row of inputRows) {
     const key = String(row.claimKey || '').trim();
@@ -8197,6 +8511,87 @@ export function computeClaimRegisterAnalytics(
   }
 
   const allUniqueRows = [...dedupedMap.values(), ...anonymousRows];
+  const filteredRows = allUniqueRows.filter((row) => {
+    if (yearFilter === 'all' && monthFilter === 'all') return true;
+    const ym = extractAnalyticsRemarksDateYearMonth(row.remarks);
+    if (!ym) return false;
+    if (yearFilter !== 'all' && ym.year !== yearFilter) return false;
+    if (monthFilter !== 'all' && ym.month !== monthFilter) return false;
+    return true;
+  });
+
+  return { allUniqueRows, filteredRows };
+}
+
+export function computeManagementPendingDetailRows(
+  inputRows: ManagementPendingDetailInputRow[],
+  claimType: ManagementPendingSubType,
+  filters: { year?: number | 'all'; month?: number | 'all' } = {}
+): {
+  totalCount: number;
+  totalAmount: number;
+  claims: ManagementPendingClaimDetailRow[];
+} {
+  const yearFilter: number | 'all' =
+    typeof filters.year === 'number' && Number.isFinite(filters.year) ? filters.year : 'all';
+  const monthFilter: number | 'all' =
+    typeof filters.month === 'number' && Number.isFinite(filters.month) ? filters.month : 'all';
+
+  const { filteredRows } = dedupeAndFilterAnalyticsRows(inputRows, yearFilter, monthFilter);
+  const claims: ManagementPendingClaimDetailRow[] = [];
+  let totalAmount = 0;
+
+  for (const row of filteredRows) {
+    const claimed = roundCurrency(Math.max(0, Number(row.amountClaimed) || 0));
+    const passed = roundCurrency(Math.max(0, Number(row.amountPassed) || 0));
+    const pending = roundCurrency(Math.max(0, claimed - passed));
+    const classified = classifyClaimAnalyticsStatus({
+      amountClaimed: claimed,
+      amountPassed: passed,
+      claimStatusOverride: row.claimStatusOverride,
+      remarks: row.remarks,
+    });
+    if (classified.key !== 'management_pending') continue;
+    if (classifyManagementPendingClaimType(row.remarks) !== claimType) continue;
+
+    totalAmount = roundCurrency(totalAmount + pending);
+    claims.push({
+      claimKey: String(row.claimKey || ''),
+      subBillNo: String(row.subBillNo || '').trim() || '-',
+      cisfNo: String(row.cisfNo || '').trim() || '-',
+      rank: String(row.rank || '').trim() || '-',
+      personnelName: String(row.personnelName || '').trim() || '-',
+      patientRelation: String(row.patientRelation || '').trim() || '-',
+      hospitalName: String(row.hospitalName || '').trim() || '-',
+      amountClaimed: claimed,
+      amountPassed: passed,
+      amountPending: pending,
+      remarks: String(row.remarks || '').trim() || '-',
+    });
+  }
+
+  return {
+    totalCount: claims.length,
+    totalAmount,
+    claims,
+  };
+}
+
+export function computeClaimRegisterAnalytics(
+  inputRows: AnalyticsClaimInputRow[],
+  filters: { year?: number | 'all'; month?: number | 'all' } = {},
+  latestImportCreatedAt: string | null = null
+): PublicClaimAnalyticsResponse {
+  const yearFilter: number | 'all' =
+    typeof filters.year === 'number' && Number.isFinite(filters.year) ? filters.year : 'all';
+  const monthFilter: number | 'all' =
+    typeof filters.month === 'number' && Number.isFinite(filters.month) ? filters.month : 'all';
+
+  const { allUniqueRows, filteredRows } = dedupeAndFilterAnalyticsRows(
+    inputRows,
+    yearFilter,
+    monthFilter
+  );
   const yearsSet = new Set<number>();
   const monthsSet = new Set<number>();
   let latestRowMs = 0;
@@ -8222,15 +8617,6 @@ export function computeClaimRegisterAnalytics(
       latestRowMs = histMs;
     }
   }
-
-  const filteredRows = allUniqueRows.filter((row) => {
-    if (yearFilter === 'all' && monthFilter === 'all') return true;
-    const ym = extractAnalyticsRemarksDateYearMonth(row.remarks);
-    if (!ym) return false;
-    if (yearFilter !== 'all' && ym.year !== yearFilter) return false;
-    if (monthFilter !== 'all' && ym.month !== monthFilter) return false;
-    return true;
-  });
 
   const bucketMap = new Map<
     ClaimAnalyticsStatusKey,
@@ -8271,6 +8657,14 @@ export function computeClaimRegisterAnalytics(
   let unclassifiedAmountClaimed = 0;
   let unclassifiedAmountPending = 0;
 
+  const mgmtSubBuckets: Record<
+    ManagementPendingSubType,
+    { count: number; amountClaimed: number; amountPassed: number; amountPending: number }
+  > = {
+    ipd: { count: 0, amountClaimed: 0, amountPassed: 0, amountPending: 0 },
+    opd: { count: 0, amountClaimed: 0, amountPassed: 0, amountPending: 0 },
+  };
+
   for (const row of filteredRows) {
     const claimed = roundCurrency(Math.max(0, Number(row.amountClaimed) || 0));
     const passed = roundCurrency(Math.max(0, Number(row.amountPassed) || 0));
@@ -8302,6 +8696,15 @@ export function computeClaimRegisterAnalytics(
     bucket.amountClaimed = roundCurrency(bucket.amountClaimed + claimed);
     bucket.amountPassed = roundCurrency(bucket.amountPassed + passed);
     bucket.amountPending = roundCurrency(bucket.amountPending + pending);
+
+    if (classified.key === 'management_pending') {
+      const subType = classifyManagementPendingClaimType(row.remarks);
+      const subBucket = mgmtSubBuckets[subType];
+      subBucket.count += 1;
+      subBucket.amountClaimed = roundCurrency(subBucket.amountClaimed + claimed);
+      subBucket.amountPassed = roundCurrency(subBucket.amountPassed + passed);
+      subBucket.amountPending = roundCurrency(subBucket.amountPending + pending);
+    }
   }
 
   const totalClaims = filteredRows.length;
@@ -8326,6 +8729,37 @@ export function computeClaimRegisterAnalytics(
   const mgmtPendingBucket = bucketMap.get('management_pending')!;
   const passedBucket = bucketMap.get('passed')!;
 
+  const mgmtSubtotalCount = mgmtPendingBucket.count;
+  const mgmtSubtotalAmount = mgmtPendingBucket.amountClaimed;
+  const managementPendingBreakdown: ManagementPendingSubBreakdownItem[] = [
+    {
+      key: 'ipd',
+      label: 'IPD Claims',
+      ...mgmtSubBuckets.ipd,
+      claimSharePct:
+        mgmtSubtotalCount > 0
+          ? Number(((mgmtSubBuckets.ipd.count / mgmtSubtotalCount) * 100).toFixed(1))
+          : 0,
+      amountSharePct:
+        mgmtSubtotalAmount > 0
+          ? Number(((mgmtSubBuckets.ipd.amountClaimed / mgmtSubtotalAmount) * 100).toFixed(1))
+          : 0,
+    },
+    {
+      key: 'opd',
+      label: 'OPD Claims',
+      ...mgmtSubBuckets.opd,
+      claimSharePct:
+        mgmtSubtotalCount > 0
+          ? Number(((mgmtSubBuckets.opd.count / mgmtSubtotalCount) * 100).toFixed(1))
+          : 0,
+      amountSharePct:
+        mgmtSubtotalAmount > 0
+          ? Number(((mgmtSubBuckets.opd.amountClaimed / mgmtSubtotalAmount) * 100).toFixed(1))
+          : 0,
+    },
+  ];
+
   const bucketCountSum = STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.count, 0);
   const bucketClaimedSum = roundCurrency(
     STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.amountClaimed, 0)
@@ -8344,6 +8778,14 @@ export function computeClaimRegisterAnalytics(
   const pendingAmountReconciled = Math.abs(totalPending - expectedTotalPending) < 0.01;
   const claimedAmountReconciled = Math.abs(allClaimedTotal - bucketClaimedSum) < 0.01;
   const passedAmountReconciled = Math.abs(totalPassed - bucketPassedSum) < 0.01;
+  const mgmtSubCountReconciled =
+    mgmtSubBuckets.ipd.count + mgmtSubBuckets.opd.count === mgmtPendingBucket.count;
+  const mgmtSubAmountReconciled =
+    Math.abs(
+      mgmtSubBuckets.ipd.amountClaimed +
+        mgmtSubBuckets.opd.amountClaimed -
+        mgmtPendingBucket.amountClaimed
+    ) < 0.01;
 
   const reconciliation: ClaimAnalyticsReconciliation = {
     isComplete:
@@ -8352,7 +8794,9 @@ export function computeClaimRegisterAnalytics(
       bucketCountSum === totalClaims &&
       claimedAmountReconciled &&
       passedAmountReconciled &&
-      pendingAmountReconciled,
+      pendingAmountReconciled &&
+      mgmtSubCountReconciled &&
+      mgmtSubAmountReconciled,
     classifiedClaims,
     totalClaims,
     unclassifiedCount,
@@ -8379,6 +8823,7 @@ export function computeClaimRegisterAnalytics(
       totalPending,
     },
     breakdown,
+    managementPendingBreakdown,
     reconciliation,
     lastUpdated: latestRowMs > 0 ? new Date(latestRowMs).toISOString() : null,
     source: 'Medical Register (Excel Upload)',
@@ -8922,6 +9367,239 @@ export function buildCoyMedicalClaimStatusResponse(
     summary: {
       coy,
       totalCoyPersonnel: personnelRows.length,
+      personnelWithClaims,
+      totalMedicalClaims,
+      activeMedicalClaims,
+      totalClaimedAmount,
+      totalPassedAmount,
+      totalPendingAmount,
+      totalReturnedClaims,
+    },
+    personnel: personnelRows,
+    lastUpdated: latestMs > 0 ? new Date(latestMs).toISOString() : null,
+  };
+}
+
+export function buildUnitMedicalClaimStatusResponse(
+  unitPersonnel: NominalRollEntry[],
+  rawClaims: Array<Record<string, unknown>>,
+  yearFilter: number | 'all' = 'all',
+  latestImportCreatedAt: string | null = null
+): UnitMedicalClaimStatusResponse {
+  // Deduplicate Nominal Roll personnel strictly by canonical 9-digit CISF No., preserving latest Coy mapping
+  const personnelMap = new Map<string, NominalRollEntry & { coy: string }>();
+  const variantToCanonical = new Map<string, string>();
+  for (const p of unitPersonnel) {
+    const cleanCisf = normalizeCisfNineDigitsStrict(p.cisfNo);
+    if (!cleanCisf) continue;
+    const resolvedCoy = resolveUnitPersonnelCoyLabel(p.coy);
+    const existing = personnelMap.get(cleanCisf);
+    if (!existing) {
+      personnelMap.set(cleanCisf, { ...p, cisfNo: cleanCisf, coy: resolvedCoy });
+    } else {
+      const prevTs = Date.parse(String(existing.updatedAt || '')) || 0;
+      const nextTs = Date.parse(String(p.updatedAt || '')) || 0;
+      if (
+        (existing.coy === 'Unassigned' && resolvedCoy !== 'Unassigned') ||
+        (nextTs > prevTs && resolvedCoy !== 'Unassigned')
+      ) {
+        personnelMap.set(cleanCisf, { ...p, cisfNo: cleanCisf, coy: resolvedCoy });
+      }
+    }
+    for (const v of buildCisfLookupVariants(cleanCisf)) {
+      if (!variantToCanonical.has(v)) {
+        variantToCanonical.set(v, cleanCisf);
+      }
+    }
+  }
+
+  // Deduplicate medical claims defensively by claim_key (never double-count)
+  const dedupedClaims = new Map<string, Record<string, unknown>>();
+  const anonymousClaims: Array<Record<string, unknown>> = [];
+  for (const row of rawClaims) {
+    const key = String(row.claim_key || row.id || '').trim();
+    if (!key) {
+      anonymousClaims.push(row);
+      continue;
+    }
+    const existing = dedupedClaims.get(key);
+    if (!existing) {
+      dedupedClaims.set(key, row);
+    } else {
+      const prevTs = Date.parse(String(existing.updated_at || existing.created_at || '')) || 0;
+      const nextTs = Date.parse(String(row.updated_at || row.created_at || '')) || 0;
+      const prevPassed = Number(existing.amount_passed) || 0;
+      const nextPassed = Number(row.amount_passed) || 0;
+      if (nextTs > prevTs || (nextTs === prevTs && nextPassed > prevPassed)) {
+        dedupedClaims.set(key, row);
+      }
+    }
+  }
+
+  const allUniqueClaims = [...dedupedClaims.values(), ...anonymousClaims];
+  const yearsSet = new Set<number>();
+  let latestMs = 0;
+
+  if (latestImportCreatedAt) {
+    const histMs = Date.parse(latestImportCreatedAt);
+    if (Number.isFinite(histMs) && histMs > latestMs) latestMs = histMs;
+  }
+
+  const claimsByPersonnel = new Map<string, CoyMedicalClaimDetailItem[]>();
+
+  for (const row of allUniqueClaims) {
+    const norm = normalizeCisfNo(String(row.cisf_no_norm || row.cisf_no || ''));
+    const canonicalCisf = variantToCanonical.get(norm);
+    if (!canonicalCisf) continue;
+
+    const remarks = String(row.remarks || '').trim();
+    const override = String(row.claim_status_override || '').trim();
+    const createdAt = String(row.created_at || '');
+    const updatedAt = String(row.updated_at || createdAt || '');
+    const rowMs = Date.parse(updatedAt || createdAt);
+    if (Number.isFinite(rowMs) && rowMs > latestMs) latestMs = rowMs;
+
+    const { claimDate, claimYear } = extractClaimDisplayDateAndYear(remarks, createdAt, updatedAt);
+    if (claimYear !== null) {
+      yearsSet.add(claimYear);
+    }
+
+    if (yearFilter !== 'all' && claimYear !== yearFilter) {
+      continue;
+    }
+
+    const amountClaimed = roundCurrency(Math.max(0, Number(row.amount_claimed) || 0));
+    const amountPassed = roundCurrency(Math.max(0, Number(row.amount_passed) || 0));
+    const evalRes = evaluatePortalClaimStatusAndAmounts(amountClaimed, amountPassed, override, remarks);
+
+    let detailStatus: CoyMedicalClaimDetailItem['status'];
+    if (evalRes.claimStatus === 'Returned') {
+      detailStatus = 'Returned';
+    } else if (evalRes.claimStatus === 'Passed') {
+      detailStatus = 'Passed';
+    } else if (
+      amountPassed <= 0 &&
+      (override.toLowerCase() === 'under process' || /\bunder\s*(?:review|process|verification)\b/i.test(remarks))
+    ) {
+      detailStatus = 'Under Review';
+    } else {
+      detailStatus = 'Pending';
+    }
+
+    const remainingAmount =
+      detailStatus === 'Returned'
+        ? 0
+        : roundCurrency(Math.max(0, amountClaimed - amountPassed));
+
+    const detail: CoyMedicalClaimDetailItem = {
+      id: String(row.id || row.claim_key || `${canonicalCisf}-${row.source_row || 0}`),
+      subBillNo: String(row.sub_bill_no || row.claim_ref || '-').trim() || '-',
+      hospitalName: String(row.hospital_name || '').trim() || '-',
+      patientRelation: String(row.patient_relation || '').trim() || '-',
+      amountClaimed,
+      amountPassed,
+      remainingAmount,
+      status: detailStatus,
+      claimDate,
+      claimYear,
+      remarks: remarks || '-',
+    };
+
+    const list = claimsByPersonnel.get(canonicalCisf) || [];
+    list.push(detail);
+    claimsByPersonnel.set(canonicalCisf, list);
+  }
+
+  let personnelWithClaims = 0;
+  let totalMedicalClaims = 0;
+  let activeMedicalClaims = 0;
+  let totalClaimedAmount = 0;
+  let totalPassedAmount = 0;
+  let totalPendingAmount = 0;
+  let totalReturnedClaims = 0;
+
+  const coyPresence = new Set<string>();
+  const personnelRows: CoyPersonnelClaimSummaryRow[] = [];
+
+  for (const p of personnelMap.values()) {
+    const pMs = Date.parse(String(p.updatedAt || ''));
+    if (Number.isFinite(pMs) && pMs > latestMs) latestMs = pMs;
+
+    const claims = claimsByPersonnel.get(p.cisfNo) || [];
+    const returnedClaims = claims.filter((c) => c.status === 'Returned');
+    const activeClaims = claims.filter((c) => c.status !== 'Returned');
+
+    const claimedAmount = roundCurrency(
+      activeClaims.reduce((sum, c) => sum + c.amountClaimed, 0)
+    );
+    const passedAmount = roundCurrency(
+      activeClaims.reduce((sum, c) => sum + c.amountPassed, 0)
+    );
+    const pendingAmount = roundCurrency(
+      activeClaims.reduce((sum, c) => sum + c.remainingAmount, 0)
+    );
+
+    let status: CoyPersonnelClaimStatus;
+    if (claims.length === 0) {
+      status = 'No Claims';
+    } else if (activeClaims.length === 0 && returnedClaims.length > 0) {
+      status = 'Returned';
+    } else if (pendingAmount > 0) {
+      const allUnderReview =
+        passedAmount <= 0 && activeClaims.every((c) => c.status === 'Under Review');
+      status = allUnderReview ? 'Under Review' : 'Pending';
+    } else if (passedAmount > 0 || activeClaims.every((c) => c.status === 'Passed')) {
+      status = 'Passed';
+    } else {
+      status = 'Pending';
+    }
+
+    if (claims.length > 0) personnelWithClaims += 1;
+    totalMedicalClaims += claims.length;
+    activeMedicalClaims += activeClaims.length;
+    totalReturnedClaims += returnedClaims.length;
+    totalClaimedAmount = roundCurrency(totalClaimedAmount + claimedAmount);
+    totalPassedAmount = roundCurrency(totalPassedAmount + passedAmount);
+    totalPendingAmount = roundCurrency(totalPendingAmount + pendingAmount);
+
+    coyPresence.add(p.coy);
+
+    personnelRows.push({
+      cisfNo: p.cisfNo,
+      rank: p.rank || '-',
+      fullName: p.fullName || '-',
+      coy: p.coy,
+      ...(p.isNewArrival ? { isNewArrival: true } : {}),
+      totalClaims: claims.length,
+      returnedClaimsCount: returnedClaims.length,
+      claimedAmount,
+      passedAmount,
+      pendingAmount,
+      status,
+      claims,
+    });
+  }
+
+  const canonicalOrderedCoys = (WRITER_COY_OPTIONS as readonly string[]).filter((c) =>
+    coyPresence.has(c)
+  );
+  const canonicalSet = new Set<string>(WRITER_COY_OPTIONS as readonly string[]);
+  const extraCoys = Array.from(coyPresence)
+    .filter((c) => c !== 'Unassigned' && !canonicalSet.has(c))
+    .sort((a, b) => a.localeCompare(b));
+  const availableCoys = [
+    ...canonicalOrderedCoys,
+    ...extraCoys,
+    ...(coyPresence.has('Unassigned') ? ['Unassigned'] : []),
+  ];
+
+  return {
+    ok: true,
+    availableCoys,
+    availableYears: Array.from(yearsSet).sort((a, b) => b - a),
+    selectedYear: yearFilter,
+    summary: {
+      totalUnitPersonnel: personnelRows.length,
       personnelWithClaims,
       totalMedicalClaims,
       activeMedicalClaims,

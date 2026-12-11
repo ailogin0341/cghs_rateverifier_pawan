@@ -422,24 +422,32 @@ async function loadCoyOverlayMap(
       return map;
     }
 
-    const { data, error } = await client
-      .from('user_work')
-      .select('id, content, updated_at')
-      .like('id', `${COY_MAP_WORK_PREFIX}%`);
-    if (error || !Array.isArray(data)) return map;
-    for (const row of data as Array<{ id?: string; content?: Record<string, unknown>; updated_at?: string }>) {
-      const cisf = String(row.id || '').slice(COY_MAP_WORK_PREFIX.length);
-      const content = row.content && typeof row.content === 'object' ? row.content : {};
-      const coy = normalizeCoyLabel(content.coy) || '';
-      if (cisf && (coy || content.isNewArrival)) {
-        map.set(cisf, {
-          coy,
-          isNewArrival: Boolean(content.isNewArrival),
-          rank: typeof content.rank === 'string' ? content.rank : undefined,
-          fullName: typeof content.fullName === 'string' ? content.fullName : undefined,
-          updatedAt: row.updated_at ? String(row.updated_at) : undefined,
-        });
+    let offset = 0;
+    const pageSize = 1000;
+    while (true) {
+      const { data, error } = await client
+        .from('user_work')
+        .select('id, content, updated_at')
+        .like('id', `${COY_MAP_WORK_PREFIX}%`)
+        .order('id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (error || !Array.isArray(data) || data.length === 0) break;
+      for (const row of data as Array<{ id?: string; content?: Record<string, unknown>; updated_at?: string }>) {
+        const cisf = String(row.id || '').slice(COY_MAP_WORK_PREFIX.length);
+        const content = row.content && typeof row.content === 'object' ? row.content : {};
+        const coy = normalizeCoyLabel(content.coy) || '';
+        if (cisf && (coy || content.isNewArrival)) {
+          map.set(cisf, {
+            coy,
+            isNewArrival: Boolean(content.isNewArrival),
+            rank: typeof content.rank === 'string' ? content.rank : undefined,
+            fullName: typeof content.fullName === 'string' ? content.fullName : undefined,
+            updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+          });
+        }
       }
+      if (data.length < pageSize) break;
+      offset += pageSize;
     }
   } catch {
     // non-fatal overlay read
@@ -713,6 +721,181 @@ export async function loadCoyNominalRollPersonnel(
   }
 
   return Array.from(resultMap.values()).sort((a, b) => a.cisfNo.localeCompare(b.cisfNo));
+}
+
+export function resolveUnitPersonnelCoyLabel(rawCoy: unknown): string {
+  const canonical = normalizeCoyLabel(rawCoy);
+  if (canonical) return canonical;
+  const trimmed = String(rawCoy || '').replace(/\s+/g, ' ').trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unassigned') return 'Unassigned';
+  return trimmed;
+}
+
+export async function loadAllUnitNominalRollPersonnel(
+  client: SupabaseClient | null
+): Promise<NominalRollEntry[]> {
+  if (!client) return [];
+
+  const resultMap = new Map<string, NominalRollEntry>();
+  let hasCoyColumn = true;
+  let hasPrimaryTable = true;
+  const pageSize = 1000;
+
+  // Paginate public.nominal_roll safely (select non-sensitive columns only — never account_hash or masked_account)
+  let offset = 0;
+  while (true) {
+    const { data, error } = await client
+      .from('nominal_roll')
+      .select('cisf_no, rank, full_name, coy, is_new_arrival, updated_at')
+      .order('cisf_no', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (error) {
+      if (isSchemaFallbackError(error)) {
+        hasCoyColumn = false;
+        break;
+      }
+      throw error;
+    }
+
+    const batch = (data || []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      const cleanCisf = normalizeCisfNineDigitsStrict(row.cisf_no);
+      if (!cleanCisf) continue;
+      const rawCoyStr = String(row.coy || '').trim();
+      const canonicalCoy = normalizeCoyLabel(rawCoyStr);
+      const resolvedCoy =
+        canonicalCoy || (rawCoyStr && rawCoyStr.toLowerCase() !== 'unassigned' ? rawCoyStr : '');
+      resultMap.set(cleanCisf, {
+        cisfNo: cleanCisf,
+        rank: String(row.rank || '-'),
+        fullName: String(row.full_name || ''),
+        coy: resolvedCoy,
+        isNewArrival: Boolean(row.is_new_arrival),
+        updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+      });
+    }
+    if (batch.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  // Fallback for legacy 3-column nominal_roll (coy / is_new_arrival columns not migrated yet)
+  if (!hasCoyColumn) {
+    let legacyOffset = 0;
+    while (true) {
+      const { data: legacyRows, error: legacyErr } = await client
+        .from('nominal_roll')
+        .select('cisf_no, rank, full_name, updated_at')
+        .order('cisf_no', { ascending: true })
+        .range(legacyOffset, legacyOffset + pageSize - 1);
+
+      if (legacyErr) {
+        if (isSchemaFallbackError(legacyErr)) {
+          hasPrimaryTable = false;
+          break;
+        }
+        throw legacyErr;
+      }
+
+      const batch = (legacyRows || []) as Array<Record<string, unknown>>;
+      for (const row of batch) {
+        const cleanCisf = normalizeCisfNineDigitsStrict(row.cisf_no);
+        if (!cleanCisf) continue;
+        resultMap.set(cleanCisf, {
+          cisfNo: cleanCisf,
+          rank: String(row.rank || '-'),
+          fullName: String(row.full_name || ''),
+          coy: '',
+          isNewArrival: false,
+          updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+        });
+      }
+      if (batch.length < pageSize) break;
+      legacyOffset += pageSize;
+    }
+  }
+
+  // Fallback __nominal_roll__::* store if nominal_roll table doesn't exist
+  if (!hasPrimaryTable) {
+    let workOffset = 0;
+    while (true) {
+      const { data: fallbackWork, error: workErr } = await client
+        .from('user_work')
+        .select('id, content, updated_at')
+        .like('id', `${NOMINAL_ROLL_WORK_PREFIX}%`)
+        .order('id', { ascending: true })
+        .range(workOffset, workOffset + pageSize - 1);
+
+      if (workErr) throw workErr;
+      const batch = (fallbackWork || []) as Array<{
+        id?: string;
+        content?: Record<string, unknown>;
+        updated_at?: string;
+      }>;
+      for (const w of batch) {
+        if (!w.content || typeof w.content !== 'object') continue;
+        const cleanCisf = normalizeCisfNineDigitsStrict(
+          w.content.cisfNo || String(w.id || '').slice(NOMINAL_ROLL_WORK_PREFIX.length)
+        );
+        if (!cleanCisf || resultMap.has(cleanCisf)) continue;
+        const rawCoyStr = String(w.content.coy || '').trim();
+        const canonicalCoy = normalizeCoyLabel(rawCoyStr);
+        const resolvedCoy =
+          canonicalCoy || (rawCoyStr && rawCoyStr.toLowerCase() !== 'unassigned' ? rawCoyStr : '');
+        resultMap.set(cleanCisf, {
+          cisfNo: cleanCisf,
+          rank: String(w.content.rank || '-'),
+          fullName: String(w.content.fullName || ''),
+          coy: resolvedCoy,
+          isNewArrival: Boolean(w.content.isNewArrival),
+          updatedAt: w.updated_at ? String(w.updated_at) : undefined,
+        });
+      }
+      if (batch.length < pageSize) break;
+      workOffset += pageSize;
+    }
+  }
+
+  // Merge Coy overlay map & New Arrivals without duplicating personnel or losing latest Coy transfer
+  const overlayMap = await loadCoyOverlayMap(client);
+  for (const [rawCisf, ov] of overlayMap.entries()) {
+    const cleanCisf = normalizeCisfNineDigitsStrict(rawCisf);
+    if (!cleanCisf) continue;
+    const existing = resultMap.get(cleanCisf);
+    if (!existing) {
+      if (ov.rank && ov.fullName) {
+        resultMap.set(cleanCisf, {
+          cisfNo: cleanCisf,
+          rank: ov.rank,
+          fullName: ov.fullName,
+          coy: ov.coy || 'Unassigned',
+          isNewArrival: Boolean(ov.isNewArrival),
+          updatedAt: ov.updatedAt,
+        });
+      }
+      continue;
+    }
+
+    const existingMs = Date.parse(String(existing.updatedAt || '')) || 0;
+    const ovMs = Date.parse(String(ov.updatedAt || '')) || 0;
+    if (ov.coy && (!hasCoyColumn || !existing.coy || ovMs > existingMs)) {
+      existing.coy = ov.coy;
+      existing.isNewArrival = Boolean(existing.isNewArrival || ov.isNewArrival);
+      if (ovMs > existingMs) {
+        existing.updatedAt = ov.updatedAt;
+      }
+    }
+  }
+
+  const normalized: NominalRollEntry[] = [];
+  for (const entry of resultMap.values()) {
+    normalized.push({
+      ...entry,
+      coy: resolveUnitPersonnelCoyLabel(entry.coy),
+    });
+  }
+
+  return normalized.sort((a, b) => a.cisfNo.localeCompare(b.cisfNo));
 }
 
 async function getExistingCisfSet(

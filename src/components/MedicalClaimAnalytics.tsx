@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
+  BedDouble,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Coins,
   FileClock,
   FileSpreadsheet,
@@ -10,10 +13,13 @@ import {
   Hourglass,
   IndianRupee,
   RefreshCw,
+  Stethoscope,
 } from 'lucide-react';
 import type {
   ClaimAnalyticsBreakdownItem,
   ClaimAnalyticsStatusKey,
+  ManagementPendingSubBreakdownItem,
+  ManagementPendingSubType,
   PublicClaimAnalyticsResponse,
 } from '../types/cghs';
 import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
@@ -726,6 +732,7 @@ export function MedicalClaimAnalytics() {
   const [selectedMonth, setSelectedMonth] = useState<string>('all');
   const [metricMode, setMetricMode] = useState<MetricMode>('claims');
   const [activeKey, setActiveKey] = useState<ClaimAnalyticsStatusKey | null>(null);
+  const [managementExpanded, setManagementExpanded] = useState<boolean>(false);
 
   const [analytics, setAnalytics] = useState<PublicClaimAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -910,6 +917,46 @@ export function MedicalClaimAnalytics() {
         Number.isFinite(rawAmount) && rawAmount > 0 ? Math.round(rawAmount * 100) / 100 : 0,
     };
   }, [analytics?.writerPendingUnitClaims]);
+
+  const managementSubBreakdown = useMemo((): {
+    ipd: ManagementPendingSubBreakdownItem;
+    opd: ManagementPendingSubBreakdownItem;
+  } => {
+    const source = analytics?.managementPendingBreakdown || [];
+    const findSub = (
+      key: ManagementPendingSubType,
+      label: string
+    ): ManagementPendingSubBreakdownItem => {
+      const found = source.find((item) => item.key === key);
+      if (!found) {
+        return {
+          key,
+          label,
+          count: 0,
+          amountClaimed: 0,
+          amountPassed: 0,
+          amountPending: 0,
+          claimSharePct: 0,
+          amountSharePct: 0,
+        };
+      }
+      return {
+        ...found,
+        label,
+        count: Math.max(0, Number(found.count) || 0),
+        amountClaimed: Math.max(0, Number(found.amountClaimed) || 0),
+        amountPassed: Math.max(0, Number(found.amountPassed) || 0),
+        amountPending: Math.max(0, Number(found.amountPending) || 0),
+        claimSharePct: Math.max(0, Number(found.claimSharePct) || 0),
+        amountSharePct: Math.max(0, Number(found.amountSharePct) || 0),
+      };
+    };
+
+    return {
+      ipd: findSub('ipd', 'IPD Claims'),
+      opd: findSub('opd', 'OPD Claims'),
+    };
+  }, [analytics?.managementPendingBreakdown]);
 
   const hasFilters = selectedYear !== 'all' || selectedMonth !== 'all';
 
@@ -1300,37 +1347,123 @@ export function MedicalClaimAnalytics() {
                               const isHighlighted = activeKey === row.key;
                               const share =
                                 metricMode === 'amount' ? row.amountSharePct : row.claimSharePct;
+                              const isManagementRow = row.key === 'management_pending';
                               return (
-                                <tr
-                                  key={row.key}
-                                  onMouseEnter={() => setActiveKey(row.key)}
-                                  onMouseLeave={() => setActiveKey(null)}
-                                  onClick={() =>
-                                    setActiveKey((prev) => (prev === row.key ? null : row.key))
-                                  }
-                                  className={`cursor-pointer transition-colors ${
-                                    isHighlighted ? 'bg-blue-50/90' : 'hover:bg-slate-50'
-                                  }`}
-                                >
-                                  <td className="px-3.5 py-3 font-semibold text-slate-900">
-                                    <div className="flex items-center gap-2.5">
-                                      <span
-                                        className={`w-3.5 h-3.5 rounded-xs shrink-0 shadow-2xs ${vis.swatchClass}`}
-                                        aria-hidden="true"
-                                      />
-                                      <span>{vis.label}</span>
-                                    </div>
-                                  </td>
-                                  <td className="px-3 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">
-                                    {row.count.toLocaleString('en-IN')}
-                                  </td>
-                                  <td className="px-3 py-3 text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                                    {formatInrFull(row.amountClaimed)}
-                                  </td>
-                                  <td className="px-3.5 py-3 text-right font-bold text-slate-800 tabular-nums whitespace-nowrap">
-                                    {share.toFixed(1)}%
-                                  </td>
-                                </tr>
+                                <React.Fragment key={row.key}>
+                                  <tr
+                                    onMouseEnter={() => setActiveKey(row.key)}
+                                    onMouseLeave={() => setActiveKey(null)}
+                                    onClick={() =>
+                                      setActiveKey((prev) => (prev === row.key ? null : row.key))
+                                    }
+                                    className={`cursor-pointer transition-colors ${
+                                      isHighlighted ? 'bg-blue-50/90' : 'hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <td className="px-3.5 py-3 font-semibold text-slate-900">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2.5 min-w-0">
+                                          <span
+                                            className={`w-3.5 h-3.5 rounded-xs shrink-0 shadow-2xs ${vis.swatchClass}`}
+                                            aria-hidden="true"
+                                          />
+                                          <span className="truncate">{vis.label}</span>
+                                        </div>
+                                        {isManagementRow && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setManagementExpanded((prev) => !prev);
+                                            }}
+                                            aria-expanded={managementExpanded}
+                                            aria-label={
+                                              managementExpanded
+                                                ? 'Collapse IPD Claims and OPD Claims breakdown'
+                                                : 'Expand IPD Claims and OPD Claims breakdown'
+                                            }
+                                            className="p-1 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
+                                          >
+                                            {managementExpanded ? (
+                                              <ChevronUp className="w-4 h-4" />
+                                            ) : (
+                                              <ChevronDown className="w-4 h-4" />
+                                            )}
+                                          </button>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                                      {row.count.toLocaleString('en-IN')}
+                                    </td>
+                                    <td className="px-3 py-3 text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                                      {formatInrFull(row.amountClaimed)}
+                                    </td>
+                                    <td className="px-3.5 py-3 text-right font-bold text-slate-800 tabular-nums whitespace-nowrap">
+                                      {share.toFixed(1)}%
+                                    </td>
+                                  </tr>
+
+                                  {isManagementRow && managementExpanded && (
+                                    <>
+                                      {/* Child Row 1: IPD Claims — Purple with hospital bed icon */}
+                                      <tr className="bg-purple-50/45 hover:bg-purple-50/80 transition-colors">
+                                        <td className="pl-8 sm:pl-10 pr-3 py-2 text-xs font-semibold text-purple-950">
+                                          <div className="flex items-center gap-2">
+                                            <span
+                                              className="w-5 h-5 rounded-md bg-purple-100 border border-purple-200 text-purple-700 flex items-center justify-center shrink-0"
+                                              aria-hidden="true"
+                                            >
+                                              <BedDouble className="w-3.5 h-3.5" />
+                                            </span>
+                                            <span>IPD Claims</span>
+                                          </div>
+                                        </td>
+                                        <td className="px-3 py-2 text-right text-xs font-bold text-purple-900 tabular-nums whitespace-nowrap">
+                                          {managementSubBreakdown.ipd.count.toLocaleString('en-IN')}
+                                        </td>
+                                        <td className="px-3 py-2 text-right text-xs font-semibold text-purple-900 tabular-nums whitespace-nowrap">
+                                          {formatInrFull(managementSubBreakdown.ipd.amountPending)}
+                                        </td>
+                                        <td className="px-3.5 py-2 text-right text-xs font-bold text-purple-800 tabular-nums whitespace-nowrap">
+                                          {(metricMode === 'amount'
+                                            ? managementSubBreakdown.ipd.amountSharePct
+                                            : managementSubBreakdown.ipd.claimSharePct
+                                          ).toFixed(1)}
+                                          %
+                                        </td>
+                                      </tr>
+
+                                      {/* Child Row 2: OPD Claims — Blue with stethoscope icon */}
+                                      <tr className="bg-blue-50/45 hover:bg-blue-50/80 transition-colors">
+                                        <td className="pl-8 sm:pl-10 pr-3 py-2 text-xs font-semibold text-[#0A254F]">
+                                          <div className="flex items-center gap-2">
+                                            <span
+                                              className="w-5 h-5 rounded-md bg-blue-100 border border-blue-200 text-[#0B4D9B] flex items-center justify-center shrink-0"
+                                              aria-hidden="true"
+                                            >
+                                              <Stethoscope className="w-3.5 h-3.5" />
+                                            </span>
+                                            <span>OPD Claims</span>
+                                          </div>
+                                        </td>
+                                        <td className="px-3 py-2 text-right text-xs font-bold text-[#0A254F] tabular-nums whitespace-nowrap">
+                                          {managementSubBreakdown.opd.count.toLocaleString('en-IN')}
+                                        </td>
+                                        <td className="px-3 py-2 text-right text-xs font-semibold text-[#0A254F] tabular-nums whitespace-nowrap">
+                                          {formatInrFull(managementSubBreakdown.opd.amountPending)}
+                                        </td>
+                                        <td className="px-3.5 py-2 text-right text-xs font-bold text-[#0B4D9B] tabular-nums whitespace-nowrap">
+                                          {(metricMode === 'amount'
+                                            ? managementSubBreakdown.opd.amountSharePct
+                                            : managementSubBreakdown.opd.claimSharePct
+                                          ).toFixed(1)}
+                                          %
+                                        </td>
+                                      </tr>
+                                    </>
+                                  )}
+                                </React.Fragment>
                               );
                             })}
                           </tbody>
