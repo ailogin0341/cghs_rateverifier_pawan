@@ -92,7 +92,17 @@ export function ClaimRegisterReconciliationAlert({
     };
   }, [loadReconciliation]);
 
-  if (!reconciliation || reconciliation.isComplete || reconciliation.unclassifiedCount <= 0) {
+  if (!reconciliation) {
+    return null;
+  }
+
+  const hasGenuineDiscrepancy =
+    !reconciliation.isComplete ||
+    !reconciliation.pendingAmountReconciled ||
+    reconciliation.classifiedClaims !== reconciliation.totalClaims ||
+    reconciliation.unclassifiedCount > 0;
+
+  if (!hasGenuineDiscrepancy) {
     return null;
   }
 
@@ -114,18 +124,42 @@ export function ClaimRegisterReconciliationAlert({
               Reconciliation Review Required
             </h4>
             <p className="text-xs text-amber-900 leading-relaxed">
-              <strong className="tabular-nums">{count.toLocaleString('en-IN')}</strong> Medical
-              Register {count === 1 ? 'record' : 'records'} totaling{' '}
-              <strong className="tabular-nums">
-                {formatInrFull(reconciliation.unclassifiedAmountClaimed)}
-              </strong>{' '}
-              (pending:{' '}
-              <strong className="tabular-nums">
-                {formatInrFull(reconciliation.unclassifiedAmountPending)}
-              </strong>
-              ) could not be matched to a classification category and require Status / Remarks
-              verification. These claims remain retained in overall register totals and are not
-              excluded or misclassified.
+              {count > 0 ? (
+                <>
+                  <strong className="tabular-nums">{count.toLocaleString('en-IN')}</strong> Medical
+                  Register {count === 1 ? 'record' : 'records'} totaling{' '}
+                  <strong className="tabular-nums">
+                    {formatInrFull(reconciliation.unclassifiedAmountClaimed)}
+                  </strong>{' '}
+                  (pending:{' '}
+                  <strong className="tabular-nums">
+                    {formatInrFull(reconciliation.unclassifiedAmountPending)}
+                  </strong>
+                  ) could not be matched to a classification category and require Status / Remarks
+                  verification. These claims remain retained in overall register totals and are not
+                  excluded or misclassified.
+                </>
+              ) : (
+                <>
+                  A reconciliation discrepancy was detected between classified category totals (
+                  <strong className="tabular-nums">
+                    {reconciliation.classifiedClaims.toLocaleString('en-IN')}
+                  </strong>{' '}
+                  of{' '}
+                  <strong className="tabular-nums">
+                    {reconciliation.totalClaims.toLocaleString('en-IN')}
+                  </strong>{' '}
+                  claims; category pending + partial passed:{' '}
+                  <strong className="tabular-nums">
+                    {formatInrFull(
+                      reconciliation.pendingCategoriesAmount +
+                        reconciliation.partialPassedPendingAmount
+                    )}
+                  </strong>
+                  ) and overall Medical Register totals. Please verify the uploaded Medical Register
+                  entries.
+                </>
+              )}
             </p>
           </div>
         </div>

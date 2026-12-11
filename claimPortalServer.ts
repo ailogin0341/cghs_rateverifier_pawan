@@ -8107,9 +8107,10 @@ function hasManagementReferenceAndDate(remarksRaw: string): boolean {
   return false;
 }
 
-export type ClassifiedClaimAnalyticsResult =
-  | { key: ClaimAnalyticsStatusKey; status: string }
-  | { key: 'unclassified'; status: 'Unclassified' };
+export type ClassifiedClaimAnalyticsResult = {
+  key: ClaimAnalyticsStatusKey;
+  status: string;
+};
 
 export function classifyClaimAnalyticsStatus(row: {
   amountClaimed: number;
@@ -8146,7 +8147,7 @@ export function classifyClaimAnalyticsStatus(row: {
     return { key: 'passed', status: CLAIM_ANALYTICS_LABELS.passed };
   }
 
-  // Priority 3: Unit Level Pending
+  // Priority 3: Explicit Unit Level Pending indicators
   if (hasUnitLevelPendingIndicator(override, remarksRaw)) {
     return { key: 'unit_pending', status: CLAIM_ANALYTICS_LABELS.unit_pending };
   }
@@ -8156,8 +8157,9 @@ export function classifyClaimAnalyticsStatus(row: {
     return { key: 'management_pending', status: CLAIM_ANALYTICS_LABELS.management_pending };
   }
 
-  // Retain unclassifiable / blank remark pending claims without silent drop or misclassification
-  return { key: 'unclassified', status: 'Unclassified' };
+  // Fallback (Analytics-only): Classify all remaining unmatched pending claims, blank remarks,
+  // unrecognized pending statuses, and uncategorized records as Unit Level Pending
+  return { key: 'unit_pending', status: CLAIM_ANALYTICS_LABELS.unit_pending };
 }
 
 export function computeClaimRegisterAnalytics(
@@ -8287,7 +8289,8 @@ export function computeClaimRegisterAnalytics(
     }
     totalPassed = roundCurrency(totalPassed + passed);
 
-    if (classified.key === 'unclassified') {
+    const bucket = bucketMap.get(classified.key);
+    if (!bucket) {
       unclassifiedCount += 1;
       unclassifiedAmountClaimed = roundCurrency(unclassifiedAmountClaimed + claimed);
       unclassifiedAmountPending = roundCurrency(unclassifiedAmountPending + pending);
@@ -8295,7 +8298,6 @@ export function computeClaimRegisterAnalytics(
     }
 
     classifiedClaims += 1;
-    const bucket = bucketMap.get(classified.key)!;
     bucket.count += 1;
     bucket.amountClaimed = roundCurrency(bucket.amountClaimed + claimed);
     bucket.amountPassed = roundCurrency(bucket.amountPassed + passed);
@@ -8324,6 +8326,14 @@ export function computeClaimRegisterAnalytics(
   const mgmtPendingBucket = bucketMap.get('management_pending')!;
   const passedBucket = bucketMap.get('passed')!;
 
+  const bucketCountSum = STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.count, 0);
+  const bucketClaimedSum = roundCurrency(
+    STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.amountClaimed, 0)
+  );
+  const bucketPassedSum = roundCurrency(
+    STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.amountPassed, 0)
+  );
+
   const pendingCategoriesAmount = roundCurrency(
     unitPendingBucket.amountPending + mgmtPendingBucket.amountPending
   );
@@ -8331,9 +8341,18 @@ export function computeClaimRegisterAnalytics(
   const expectedTotalPending = roundCurrency(
     pendingCategoriesAmount + partialPassedPendingAmount + unclassifiedAmountPending
   );
+  const pendingAmountReconciled = Math.abs(totalPending - expectedTotalPending) < 0.01;
+  const claimedAmountReconciled = Math.abs(allClaimedTotal - bucketClaimedSum) < 0.01;
+  const passedAmountReconciled = Math.abs(totalPassed - bucketPassedSum) < 0.01;
 
   const reconciliation: ClaimAnalyticsReconciliation = {
-    isComplete: unclassifiedCount === 0 && classifiedClaims === totalClaims,
+    isComplete:
+      unclassifiedCount === 0 &&
+      classifiedClaims === totalClaims &&
+      bucketCountSum === totalClaims &&
+      claimedAmountReconciled &&
+      passedAmountReconciled &&
+      pendingAmountReconciled,
     classifiedClaims,
     totalClaims,
     unclassifiedCount,
@@ -8342,7 +8361,7 @@ export function computeClaimRegisterAnalytics(
     grandTotalClaimedAmount: allClaimedTotal,
     pendingCategoriesAmount,
     partialPassedPendingAmount,
-    pendingAmountReconciled: Math.abs(totalPending - expectedTotalPending) < 0.01,
+    pendingAmountReconciled,
   };
 
   return {
