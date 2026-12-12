@@ -29,6 +29,7 @@ export const ADMIN_ONLY_PAGES_LIST: readonly AppPage[] = [
   'monitoringCoyUtilization',
   'monitoringSecurityLogs',
   'monitoringMisReports',
+  'monitoringVisitorLocations',
 ];
 
 export const USER_STAFF_PAGES: readonly AppPage[] = [
@@ -151,6 +152,8 @@ const ROUTE_ALIAS_TO_PAGE: Record<string, AppPage> = {
   monitoringcoyutilization: 'monitoringCoyUtilization',
   monitoringsecuritylogs: 'monitoringSecurityLogs',
   monitoringmisreports: 'monitoringMisReports',
+  monitoringvisitorlocations: 'monitoringVisitorLocations',
+  visitorlocations: 'monitoringVisitorLocations',
   myprofile: 'myProfile',
   accountsettings: 'accountSettings',
 };

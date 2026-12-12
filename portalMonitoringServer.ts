@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { attachVisitorLocationServer } from './visitorLocationServer.ts';
 
 export type PortalMonitoringEventType = 'status_check' | 'detail_view' | 'verify_failed';
 export type PortalMonitoringOutcome = 'success' | 'failed' | 'blocked';
@@ -672,6 +673,16 @@ export function attachPortalMonitoringServer(app: Express, deps: PortalMonitorin
     res.setHeader('Pragma', 'no-cache');
     next();
   };
+
+  attachVisitorLocationServer(app, {
+    getSupabaseEnv,
+    createAdminClient,
+    requireSupabaseAuth,
+    requireAdminRole,
+    setNoStore,
+    getIstDateParts,
+    parseUserAgentDevice,
+  });
 
   // ---------- 1. USAGE OVERVIEW ----------
   app.get(

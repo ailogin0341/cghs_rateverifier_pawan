@@ -193,3 +193,57 @@ export interface PortalMisReportResponse {
   personnelRows: PersonnelAccessSummaryRow[];
   securityLogs: PortalAccessLogEntry[];
 }
+
+export interface VisitorLocationCronStatus {
+  verified: boolean;
+  tableExists: boolean;
+  rlsEnabled: boolean;
+  adminSelectPolicyExists: boolean;
+  pgCronInstalled: boolean;
+  cronJobConfigured: boolean;
+  cronJobActive: boolean;
+  cronJobName: string;
+  cronSchedule: string | null;
+  cronLastRunStatus: string | null;
+  cronLastRunAt: string | null;
+  verificationError?: string;
+}
+
+export interface VisitorCitySummaryItem {
+  city: string;
+  state: string;
+  country: string;
+  visits: number;
+  sharePct: number;
+}
+
+export interface RecentVisitorRecordItem {
+  slNo: number;
+  id: string;
+  city: string;
+  state: string;
+  country: string;
+  visitDate: string;
+  visitTimeIst: string;
+  deviceType: PortalDeviceType;
+  visitedAt: string;
+}
+
+export interface PortalVisitorLocationsResponse {
+  ok: boolean;
+  migrationRequired: boolean;
+  retentionHours: number;
+  todayIstDate: string;
+  cutoffIso: string;
+  cronStatus: VisitorLocationCronStatus;
+  kpis: {
+    todayVisits: number;
+    last5DaysVisits: number;
+    citiesCovered: number;
+    statesCovered: number;
+  };
+  deviceStats: PortalDeviceStats;
+  citySummary: VisitorCitySummaryItem[];
+  recentRecords: RecentVisitorRecordItem[];
+}
+

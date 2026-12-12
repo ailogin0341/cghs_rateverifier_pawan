@@ -10,6 +10,7 @@ import {
   Download,
   FileSpreadsheet,
   History,
+  MapPin,
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ import type {
   PortalPersonnelHistoryResponse,
   PortalPersonnelTimelineResponse,
   PortalSecurityMonitoringResponse,
+  PortalVisitorLocationsResponse,
 } from '../types/portalMonitoring';
 import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 import { CoyUtilizationView } from './monitoring/CoyUtilizationView';
@@ -29,6 +31,7 @@ import { MisReportsView, type MisFilterValues } from './monitoring/MisReportsVie
 import { PersonnelAccessHistoryView } from './monitoring/PersonnelAccessHistoryView';
 import { SecurityLogsView } from './monitoring/SecurityLogsView';
 import { UsageOverviewView } from './monitoring/UsageOverviewView';
+import { VisitorLocationAnalyticsView } from './monitoring/VisitorLocationAnalyticsView';
 
 export type MonitoringSubPage = Extract<
   AppPage,
@@ -37,6 +40,7 @@ export type MonitoringSubPage = Extract<
   | 'monitoringCoyUtilization'
   | 'monitoringSecurityLogs'
   | 'monitoringMisReports'
+  | 'monitoringVisitorLocations'
 >;
 
 interface PortalMonitoringPageProps {
@@ -57,6 +61,7 @@ const SUB_TABS: Array<{
   { id: 'monitoringCoyUtilization', label: 'Coy-wise Utilization', icon: Building2 },
   { id: 'monitoringSecurityLogs', label: 'Security & Verification Logs', icon: ShieldCheck },
   { id: 'monitoringMisReports', label: 'MIS Reports', icon: FileSpreadsheet },
+  { id: 'monitoringVisitorLocations', label: 'Visitor Location Analytics', icon: MapPin },
 ];
 
 export function PortalMonitoringPage({
@@ -77,6 +82,8 @@ export function PortalMonitoringPage({
   const [coyData, setCoyData] = useState<PortalCoyUtilizationResponse | null>(null);
   const [securityData, setSecurityData] = useState<PortalSecurityMonitoringResponse | null>(null);
   const [misData, setMisData] = useState<PortalMisReportResponse | null>(null);
+  const [visitorLocationsData, setVisitorLocationsData] =
+    useState<PortalVisitorLocationsResponse | null>(null);
   const [misFilters, setMisFilters] = useState<MisFilterValues>({
     fromDate: '',
     toDate: '',
@@ -167,6 +174,25 @@ export function PortalMonitoringPage({
           }
           setMigrationRequired(Boolean(data.migrationRequired));
           setMisData(data);
+        } else if (activeSubPage === 'monitoringVisitorLocations') {
+          const resp = await sbFetch('/api/admin/monitoring/visitor-locations', {
+            cache: 'no-store',
+          });
+          const { data, rawText, isJson } = await safeParseJsonResponse<
+            PortalVisitorLocationsResponse & { error?: string }
+          >(resp);
+          if (!resp.ok || !isJson || !data) {
+            throw new Error(
+              extractSafeApiError(
+                resp,
+                data,
+                rawText,
+                'Failed to load visitor location analytics.'
+              )
+            );
+          }
+          setMigrationRequired(false);
+          setVisitorLocationsData(data);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to load monitoring data.';
@@ -396,6 +422,14 @@ export function PortalMonitoringPage({
           data={misData}
           loading={loading}
           onApplyFilters={handleApplyMisFilters}
+        />
+      )}
+      {activeSubPage === 'monitoringVisitorLocations' && (
+        <VisitorLocationAnalyticsView
+          data={visitorLocationsData}
+          loading={loading}
+          onRefresh={() => void loadActiveTab()}
+          onToast={onToast}
         />
       )}
     </div>

@@ -310,7 +310,8 @@ export type AppPage =
   | 'monitoringPersonnelHistory'
   | 'monitoringCoyUtilization'
   | 'monitoringSecurityLogs'
-  | 'monitoringMisReports';
+  | 'monitoringMisReports'
+  | 'monitoringVisitorLocations';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 

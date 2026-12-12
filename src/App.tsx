@@ -21,6 +21,7 @@ import {
   LayoutDashboard,
   LogIn,
   LogOut,
+  MapPin,
   Menu,
   Plus,
   Search,
@@ -253,6 +254,10 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGr
     title: 'MIS Reports',
     subtitle: 'Filterable Management Information System reports with Excel export & print view',
   },
+  monitoringVisitorLocations: {
+    title: 'Visitor Location Analytics',
+    subtitle: 'Privacy-friendly approximate location analytics for public homepage visits (5-day IST retention)',
+  },
 };
 
 function getUserBreadcrumbGroup(page: AppPage): string | undefined {
@@ -312,6 +317,7 @@ function getAdminBreadcrumbGroup(page: AppPage): string | undefined {
     case 'monitoringCoyUtilization':
     case 'monitoringSecurityLogs':
     case 'monitoringMisReports':
+    case 'monitoringVisitorLocations':
       return 'MONITORING & ANALYTICS';
     case 'myProfile':
       return 'ACCOUNT';
@@ -3765,6 +3771,17 @@ export default function App() {
                   MIS Reports
                 </span>
               </button>
+              <button
+                type="button"
+                title="Visitor Location Analytics"
+                onClick={() => handleNavigate('monitoringVisitorLocations')}
+                className={navItemClass('monitoringVisitorLocations')}
+              >
+                <MapPin className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Visitor Location Analytics
+                </span>
+              </button>
 
               <div
                 className={`px-3 pt-4 pb-1 text-[10px] font-semibold tracking-wider text-slate-500 uppercase ${
@@ -4400,7 +4417,8 @@ export default function App() {
                   activePage === 'monitoringPersonnelHistory' ||
                   activePage === 'monitoringCoyUtilization' ||
                   activePage === 'monitoringSecurityLogs' ||
-                  activePage === 'monitoringMisReports') && (
+                  activePage === 'monitoringMisReports' ||
+                  activePage === 'monitoringVisitorLocations') && (
                   <PortalMonitoringPage
                     activeSubPage={activePage as MonitoringSubPage}
                     supabaseEnabled={supabaseEnabled}

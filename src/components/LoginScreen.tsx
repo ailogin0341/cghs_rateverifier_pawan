@@ -412,6 +412,8 @@ function CoyWriterContactsTicker({
   );
 }
 
+let homepageVisitTrackSent = false;
+
 export function LoginScreen({
   needsInitialAdmin = false,
   localWritersFallback,
@@ -438,6 +440,23 @@ export function LoginScreen({
 
   const [guardImgError, setGuardImgError] = useState(false);
   const [medImgError, setMedImgError] = useState(false);
+
+  useEffect(() => {
+    if (homepageVisitTrackSent || typeof window === 'undefined') return;
+    if (window.navigator?.webdriver) return;
+    const pathname = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+    if (pathname !== '/') return;
+    const hash = window.location.hash || '';
+    if (hash.includes('access_token=') || hash.includes('type=recovery')) return;
+
+    homepageVisitTrackSent = true;
+    void fetch('/api/public/visitor-track', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      keepalive: true,
+    }).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (!signInMode) return;
