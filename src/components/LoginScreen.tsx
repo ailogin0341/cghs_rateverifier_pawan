@@ -48,7 +48,7 @@ interface LoginScreenProps {
     registrationStatus?: 'pending' | 'rejected';
     rejectionReason?: string;
   }>;
-  onOpenForgot: () => void;
+  onOpenForgot: (mode?: 'admin' | 'user' | 'writer') => void;
   onOpenRegister: () => void;
   onOpenAdminSetup?: () => void;
   onOpenClaimStatus?: () => void;
@@ -1077,8 +1077,9 @@ export function LoginScreen({
                 <button
                   type="button"
                   onClick={() => {
+                    const currentMode = signInMode || undefined;
                     setSignInMode(null);
-                    onOpenForgot();
+                    onOpenForgot(currentMode);
                   }}
                   className="text-sm font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
                 >

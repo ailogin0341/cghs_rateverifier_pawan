@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -10,6 +10,8 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Mail,
+  Shield,
   Smartphone,
   SquarePen,
   Unlock,
@@ -18,6 +20,13 @@ import {
 } from 'lucide-react';
 import { CoyName, WRITER_COY_OPTIONS } from '../types/cghs';
 import { getPasswordStrength, validatePassword } from '../utils/crypto';
+import {
+  AdminRecoveryModal,
+  AdminRecoveryOtpRequestResult,
+  AdminRecoveryResetPasswordResult,
+  AdminRecoveryStatusResult,
+  AdminRecoveryVerifyOtpResult,
+} from './AdminRecoveryModal';
 
 function isValidMobileInput(raw: string): boolean {
   const cleaned = raw.replace(/[\s\-().]/g, '');
@@ -353,6 +362,7 @@ export function ChangePasswordModal({
 interface ForgotPasswordModalProps {
   open: boolean;
   supabaseEnabled?: boolean;
+  portalMode?: 'admin' | 'user' | 'writer';
   onClose: () => void;
   onVerifyMobile?: (
     identifier: string,
@@ -370,20 +380,33 @@ interface ForgotPasswordModalProps {
     resetToken: string;
     newPassword: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-  onSubmit: (
-    username: string,
-    adminSecretKey: string,
-    newPassword: string
-  ) => Promise<{ ok: boolean; error?: string }>;
+  onRequestAdminRecoveryOtp?: (email: string) => Promise<AdminRecoveryOtpRequestResult>;
+  onCheckAdminRecoveryStatus?: (email: string) => Promise<AdminRecoveryStatusResult>;
+  onInvalidateAdminRecovery?: (challengeId: string) => Promise<void>;
+  onVerifyAdminRecoveryOtp?: (payload: {
+    email: string;
+    otp: string;
+    challengeId: string;
+  }) => Promise<AdminRecoveryVerifyOtpResult>;
+  onCompleteAdminRecoveryReset?: (payload: {
+    challengeId: string;
+    recoveryAuthToken: string;
+    newPassword: string;
+  }) => Promise<AdminRecoveryResetPasswordResult>;
 }
 
 export function ForgotPasswordModal({
   open,
   supabaseEnabled = false,
+  portalMode = 'user',
   onClose,
   onVerifyMobile,
   onDirectMobileReset,
-  onSubmit,
+  onRequestAdminRecoveryOtp,
+  onCheckAdminRecoveryStatus,
+  onInvalidateAdminRecovery,
+  onVerifyAdminRecoveryOtp,
+  onCompleteAdminRecoveryReset,
 }: ForgotPasswordModalProps) {
   const [identifier, setIdentifier] = useState('');
   const [mobile, setMobile] = useState('');
@@ -391,8 +414,6 @@ export function ForgotPasswordModal({
   const [verifiedMsg, setVerifiedMsg] = useState<string | null>(null);
   const [step, setStep] = useState<'verify_mobile' | 'reset_password'>('verify_mobile');
 
-  const [username, setUsername] = useState('');
-  const [adminKey, setAdminKey] = useState('');
   const [newPwd, setNewPwd] = useState('');
   const [confirmPwd, setConfirmPwd] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -400,14 +421,34 @@ export function ForgotPasswordModal({
 
   if (!open) return null;
 
+  if (
+    portalMode === 'admin' &&
+    supabaseEnabled &&
+    onRequestAdminRecoveryOtp &&
+    onCheckAdminRecoveryStatus &&
+    onInvalidateAdminRecovery &&
+    onVerifyAdminRecoveryOtp &&
+    onCompleteAdminRecoveryReset
+  ) {
+    return (
+      <AdminRecoveryModal
+        open={open}
+        onClose={onClose}
+        onRequestOtp={onRequestAdminRecoveryOtp}
+        onCheckStatus={onCheckAdminRecoveryStatus}
+        onInvalidateChallenge={onInvalidateAdminRecovery}
+        onVerifyOtp={onVerifyAdminRecoveryOtp}
+        onResetPassword={onCompleteAdminRecoveryReset}
+      />
+    );
+  }
+
   const resetForm = () => {
     setIdentifier('');
     setMobile('');
     setResetToken('');
     setVerifiedMsg(null);
     setStep('verify_mobile');
-    setUsername('');
-    setAdminKey('');
     setNewPwd('');
     setConfirmPwd('');
     setError(null);
@@ -486,41 +527,20 @@ export function ForgotPasswordModal({
     }
   };
 
-  const handleSubmitLocal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
-    const errors = validatePassword(newPwd);
-    if (errors.length > 0) {
-      setError('Password must include: ' + errors.join(', ') + '.');
-      return;
-    }
-
-    setSaving(true);
-    try {
-      const res = await onSubmit(username.trim(), adminKey, newPwd);
-      if (!res.ok) {
-        setError(res.error || 'Password reset failed.');
-      } else {
-        handleClose();
-      }
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white rounded-xl border border-slate-200 shadow-xl max-w-md w-full p-6 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
           <h3 className="font-display text-lg font-bold text-slate-900 flex items-center gap-2">
-            {supabaseEnabled ? (
-              <Smartphone className="w-5 h-5 text-blue-700" />
+            {portalMode === 'admin' ? (
+              <Shield className="w-5 h-5 text-blue-700" />
             ) : (
-              <Unlock className="w-5 h-5 text-blue-700" />
+              <Smartphone className="w-5 h-5 text-blue-700" />
             )}
             <span>
-              {supabaseEnabled ? 'Reset Password via Registered Mobile' : 'Reset Account Password'}
+              {portalMode === 'admin'
+                ? 'Administrator Recovery'
+                : 'Reset Password via Registered Mobile'}
             </span>
           </h3>
           <button
@@ -533,175 +553,59 @@ export function ForgotPasswordModal({
           </button>
         </div>
 
-        {supabaseEnabled ? (
-          step === 'verify_mobile' ? (
-            <form onSubmit={handleVerifyMobile} className="space-y-3">
-              <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-xs text-blue-900">
-                Enter the exact Mobile Number you gave during registration. No OTP is required — once your mobile number matches the database, you can set a new password right away.
-              </div>
-
-              <div>
-                <label className="text-xs font-medium text-slate-700 mb-1 block">
-                  Registered Mobile Number <span className="text-red-600">*</span>
-                </label>
-                <input
-                  type="tel"
-                  value={mobile}
-                  onChange={(e) => setMobile(e.target.value)}
-                  required
-                  placeholder="e.g. 9876543210 or +919876543210"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none font-mono"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Only the mobile number provided during new registration can reset your password.
-                </p>
-              </div>
-
-              <div>
-                <label className="text-xs font-medium text-slate-700 mb-1 block">
-                  Username or Email <span className="text-slate-400">(Optional)</span>
-                </label>
-                <input
-                  type="text"
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="Optional — leave blank to match by mobile"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
-                />
-              </div>
-
-              {error && (
-                <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-800 text-xs p-3 rounded-lg">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={saving}
-                className="w-full bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white py-2.5 px-4 rounded-lg text-sm font-semibold"
-              >
-                {saving ? 'Checking Database...' : 'Verify Registered Mobile'}
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleDirectPasswordReset} className="space-y-3">
-              {verifiedMsg && (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-900 flex items-start gap-2">
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
-                  <span>{verifiedMsg}</span>
-                </div>
-              )}
-
-              <div>
-                <label className="text-xs font-medium text-slate-700 mb-1 block">
-                  New Password
-                </label>
-                <input
-                  type="password"
-                  value={newPwd}
-                  onChange={(e) => setNewPwd(e.target.value)}
-                  required
-                  placeholder="Create a strong password"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
-                />
-              </div>
-
-              <PasswordRequirements password={newPwd} />
-
-              <div>
-                <label className="text-xs font-medium text-slate-700 mb-1 block">
-                  Confirm New Password
-                </label>
-                <input
-                  type="password"
-                  value={confirmPwd}
-                  onChange={(e) => setConfirmPwd(e.target.value)}
-                  required
-                  placeholder="Re-enter new password"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
-                />
-              </div>
-
-              {error && (
-                <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-800 text-xs p-3 rounded-lg">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={saving}
-                className="w-full bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white py-2.5 px-4 rounded-lg text-sm font-semibold"
-              >
-                {saving ? 'Resetting Password...' : 'Reset Password'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setResetToken('');
-                  setVerifiedMsg(null);
-                  setStep('verify_mobile');
-                  setError(null);
-                }}
-                className="w-full text-xs font-medium text-blue-700 hover:underline py-1"
-              >
-                Use a different mobile number
-              </button>
-            </form>
-          )
-        ) : (
-          <form onSubmit={handleSubmitLocal} className="space-y-3">
+        {portalMode === 'admin' || !supabaseEnabled ? (
+          <div className="space-y-4">
+            <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-900 text-xs p-3.5 rounded-lg">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+              <span>
+                {portalMode === 'admin'
+                  ? 'Administrator password recovery requires Supabase Email OTP verification. Connect the server authentication service to recover an administrator account.'
+                  : 'Password recovery service requires active server authentication.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleClose}
+              className="w-full bg-slate-800 hover:bg-slate-900 text-white py-2.5 px-4 rounded-lg text-sm font-semibold"
+            >
+              Close
+            </button>
+          </div>
+        ) : step === 'verify_mobile' ? (
+          <form onSubmit={handleVerifyMobile} className="space-y-3">
             <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-xs text-blue-900">
-              Local password resets require the Admin Secret Key configured in Admin Settings.
+              Enter the exact Mobile Number you gave during registration. No OTP is required — once your mobile number matches the database, you can set a new password right away.
             </div>
 
             <div>
               <label className="text-xs font-medium text-slate-700 mb-1 block">
-                Username
+                Registered Mobile Number <span className="text-red-600">*</span>
+              </label>
+              <input
+                type="tel"
+                value={mobile}
+                onChange={(e) => setMobile(e.target.value)}
+                required
+                placeholder="e.g. 9876543210 or +919876543210"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none font-mono"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Only the mobile number provided during new registration can reset your password.
+              </p>
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-slate-700 mb-1 block">
+                Username or Email <span className="text-slate-400">(Optional)</span>
               </label>
               <input
                 type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-                placeholder="e.g. admin"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
+                placeholder="Optional — leave blank to match by mobile"
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
               />
             </div>
-
-            <div>
-              <label className="text-xs font-medium text-slate-700 mb-1 block">
-                Admin Secret Key
-              </label>
-              <input
-                type="password"
-                value={adminKey}
-                onChange={(e) => setAdminKey(e.target.value)}
-                required
-                placeholder="Enter admin secret key"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs font-medium text-slate-700 mb-1 block">
-                New Password
-              </label>
-              <input
-                type="password"
-                value={newPwd}
-                onChange={(e) => setNewPwd(e.target.value)}
-                required
-                placeholder="At least 8 characters"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
-              />
-            </div>
-
-            <PasswordRequirements password={newPwd} />
 
             {error && (
               <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-800 text-xs p-3 rounded-lg">
@@ -715,7 +619,74 @@ export function ForgotPasswordModal({
               disabled={saving}
               className="w-full bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white py-2.5 px-4 rounded-lg text-sm font-semibold"
             >
-              {saving ? 'Resetting...' : 'Reset Password'}
+              {saving ? 'Checking Database...' : 'Verify Registered Mobile'}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleDirectPasswordReset} className="space-y-3">
+            {verifiedMsg && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-900 flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+                <span>{verifiedMsg}</span>
+              </div>
+            )}
+
+            <div>
+              <label className="text-xs font-medium text-slate-700 mb-1 block">
+                New Password
+              </label>
+              <input
+                type="password"
+                value={newPwd}
+                onChange={(e) => setNewPwd(e.target.value)}
+                required
+                placeholder="Create a strong password"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+              />
+            </div>
+
+            <PasswordRequirements password={newPwd} />
+
+            <div>
+              <label className="text-xs font-medium text-slate-700 mb-1 block">
+                Confirm New Password
+              </label>
+              <input
+                type="password"
+                value={confirmPwd}
+                onChange={(e) => setConfirmPwd(e.target.value)}
+                required
+                placeholder="Re-enter new password"
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 outline-none"
+              />
+            </div>
+
+            {error && (
+              <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-800 text-xs p-3 rounded-lg">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white py-2.5 px-4 rounded-lg text-sm font-semibold"
+            >
+              {saving ? 'Resetting Password...' : 'Reset Password'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setResetToken('');
+                setVerifiedMsg(null);
+                setStep('verify_mobile');
+                setError(null);
+              }}
+              className="w-full text-xs font-medium text-blue-700 hover:underline py-1"
+            >
+              Use a different mobile number
             </button>
           </form>
         )}

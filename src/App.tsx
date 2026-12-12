@@ -57,6 +57,12 @@ import {
   RegisterWriterPayload,
   SessionWarningModal,
 } from './components/AuthModals';
+import {
+  AdminRecoveryOtpRequestResult,
+  AdminRecoveryResetPasswordResult,
+  AdminRecoveryStatusResult,
+  AdminRecoveryVerifyOtpResult,
+} from './components/AdminRecoveryModal';
 import { BillHistoryPage } from './components/BillHistoryPage';
 import { ClaimStatusPortalPage } from './components/ClaimStatusPortalPage';
 import { CoyMedicalClaimStatusPage } from './components/CoyMedicalClaimStatusPage';
@@ -95,6 +101,7 @@ import {
 } from './components/WriterDashboardPage';
 import { getBrowserSupabaseClient } from './lib/supabaseClient';
 import {
+  AdminRecoveryResetOutcomes,
   AppPage,
   ApprovalHistoryRecord,
   AuditLogEntry,
@@ -110,7 +117,7 @@ import {
   UserStatus,
   WriterClaimSubmission,
 } from './types/cghs';
-import { extractSafeApiError, safeParseJsonResponse } from './utils/safeJson';
+import { extractSafeApiError, isProxyWarmupHtml, safeParseJsonResponse } from './utils/safeJson';
 import { getDeviceId, hashPassword, verifyPassword } from './utils/crypto';
 import {
   clearRememberedSession,
@@ -338,6 +345,7 @@ function isClaimStatusRouteActive(): boolean {
 export default function App() {
   const [persisted, setPersisted] = useState<PersistedState>(() => loadPersistedState());
   const [supabaseEnabled, setSupabaseEnabled] = useState(false);
+  const [serverProductionMode, setServerProductionMode] = useState(false);
   const [authChecking, setAuthChecking] = useState(true);
   const [claimPortalOpen, setClaimPortalOpen] = useState<boolean>(() => isClaimStatusRouteActive());
   const [needsInitialAdmin, setNeedsInitialAdmin] = useState(false);
@@ -352,6 +360,7 @@ export default function App() {
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotPortalMode, setForgotPortalMode] = useState<'admin' | 'user' | 'writer'>('user');
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [regChoiceOpen, setRegChoiceOpen] = useState(false);
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -405,6 +414,21 @@ export default function App() {
   }, []);
 
   const sbFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    const clearRevokedSession = (msg?: string) => {
+      sbAccessTokenRef.current = '';
+      sbRefreshTokenRef.current = '';
+      sbExpiresAtRef.current = 0;
+      if (sbClientRef.current) {
+        void sbClientRef.current.auth.signOut().catch(() => {});
+      }
+      clearRememberedSession();
+      setCurrentUser(null);
+      addToast(
+        msg || 'Your session was revoked after a security password reset. Please sign in again.',
+        'warning'
+      );
+    };
+
     if (
       sbRefreshTokenRef.current &&
       sbExpiresAtRef.current > 0 &&
@@ -416,13 +440,18 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ refreshToken: sbRefreshTokenRef.current }),
         });
-        if (refResp.ok) {
-          const { data: refData } = await safeParseJsonResponse<{
-            accessToken?: string;
-            refreshToken?: string;
-            expiresAt?: number;
-          }>(refResp);
-          if (!refData) return fetch(url, { ...init, headers: new Headers(init.headers || {}) });
+        const { data: refData } = await safeParseJsonResponse<{
+          accessToken?: string;
+          refreshToken?: string;
+          expiresAt?: number;
+          code?: string;
+          error?: string;
+        }>(refResp.clone());
+        if (refResp.status === 401 && refData?.code === 'SESSION_REVOKED') {
+          clearRevokedSession(refData.error);
+          return refResp;
+        }
+        if (refResp.ok && refData) {
           if (refData.accessToken) sbAccessTokenRef.current = refData.accessToken;
           if (refData.refreshToken) sbRefreshTokenRef.current = refData.refreshToken;
           if (refData.expiresAt) sbExpiresAtRef.current = refData.expiresAt;
@@ -447,8 +476,21 @@ export default function App() {
     if (init.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    return fetch(url, { ...init, headers });
-  }, []);
+    const resp = await fetch(url, { ...init, headers });
+    if (resp.status === 401 && sbAccessTokenRef.current) {
+      try {
+        const { data: errData } = await safeParseJsonResponse<{ code?: string; error?: string }>(
+          resp.clone()
+        );
+        if (errData?.code === 'SESSION_REVOKED') {
+          clearRevokedSession(errData.error);
+        }
+      } catch {
+        // ignore clone parse failures
+      }
+    }
+    return resp;
+  }, [addToast]);
 
   const loadForwardedClaims = useCallback(
     async (silent = false) => {
@@ -782,6 +824,7 @@ export default function App() {
 
     let active = true;
     let authUnsubscribe: (() => void) | null = null;
+    let serverSaidProd = false;
 
     const initBackendMode = async () => {
       try {
@@ -789,6 +832,7 @@ export default function App() {
         if (resp.ok) {
           const { data: status, isJson } = await safeParseJsonResponse<{
             enabled?: boolean;
+            isProduction?: boolean;
             keysSwapped?: boolean;
             anonIsSecretOnly?: boolean;
             missingEnvVars?: string[];
@@ -796,6 +840,10 @@ export default function App() {
             anonKey?: string;
             needsInitialAdmin?: boolean;
           }>(resp);
+          if (status?.isProduction) {
+            serverSaidProd = true;
+            if (active) setServerProductionMode(true);
+          }
           if (!isJson || !status) {
             if (active) {
               addToast(
@@ -898,6 +946,9 @@ export default function App() {
             if (active) setAuthChecking(false);
             return;
           } else if (active && !status.keysSwapped && !status.anonIsSecretOnly) {
+            if (import.meta.env.PROD || status.isProduction) {
+              purgeLocalAuthArtifacts();
+            }
             const missingList =
               Array.isArray(status.missingEnvVars) && status.missingEnvVars.length > 0
                 ? status.missingEnvVars.join(', ')
@@ -909,6 +960,9 @@ export default function App() {
           }
           }
         } else if (active) {
+          if (import.meta.env.PROD) {
+            purgeLocalAuthArtifacts();
+          }
           addToast(
             `Backend API unreachable (/api/supabase/status returned HTTP ${resp.status}). Ensure serverless API routes are deployed.`,
             'error'
@@ -916,13 +970,24 @@ export default function App() {
         }
       } catch {
         if (active) {
+          if (import.meta.env.PROD) {
+            purgeLocalAuthArtifacts();
+          }
           addToast(
-            'Unable to reach backend API (/api/supabase/status). Running in offline local mode.',
+            import.meta.env.PROD
+              ? 'Unable to reach authentication backend (/api/supabase/status). Local fallback is disabled in production.'
+              : 'Unable to reach backend API (/api/supabase/status). Running in offline local mode.',
             'error'
           );
         }
       }
       if (!active) return;
+      if (import.meta.env.PROD || serverSaidProd) {
+        clearRememberedSession();
+        purgeLocalAuthArtifacts();
+        setAuthChecking(false);
+        return;
+      }
       const remembered = getRememberedUsername();
       if (remembered) {
         const found = persisted.users.find(
@@ -1404,6 +1469,12 @@ export default function App() {
         return { ok: false, error: 'Unable to connect to authentication server.' };
       }
     }
+    if (import.meta.env.PROD || serverProductionMode) {
+      return {
+        ok: false,
+        error: 'Authentication backend is unavailable. Local fallback login is disabled in production.',
+      };
+    }
     const user = persisted.users.find(
       (u) =>
         u.username.toLowerCase() === username.toLowerCase() ||
@@ -1831,42 +1902,6 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleForgotPassword = async (
-    username: string,
-    adminKey: string,
-    newPassword: string
-  ): Promise<{ ok: boolean; error?: string }> => {
-    if (adminKey !== persisted.config.adminSecretKey) {
-      return { ok: false, error: 'Invalid admin secret key.' };
-    }
-    const target = persisted.users.find(
-      (u) => u.username.toLowerCase() === username.toLowerCase()
-    );
-    if (!target) {
-      return { ok: false, error: 'Username not found.' };
-    }
-    const newHash = await hashPassword(newPassword);
-    setPersisted((prev) => {
-      const nextUsers = prev.users.map((u) =>
-        u.username === target.username
-          ? {
-              ...u,
-              passwordHash: newHash,
-              mustChangePassword: false,
-              failedAttempts: 0,
-              lockedUntil: null,
-              lastPasswordChange: new Date().toISOString(),
-            }
-          : u
-      );
-      savePersistedState({ users: nextUsers });
-      return { ...prev, users: nextUsers };
-    });
-    appendAudit('PASSWORD_RESET', `Password reset via secret key for ${target.username}`);
-    addToast('Password reset successfully. You can now sign in.', 'success');
-    return { ok: true };
-  };
-
   const handleVerifyForgotMobile = async (
     identifier: string,
     mobile: string
@@ -1977,6 +2012,215 @@ export default function App() {
       return { ok: true };
     } catch {
       return { ok: false, error: 'Network error while resetting password.' };
+    }
+  };
+
+  const fetchAdminRecoveryJson = async <T extends Record<string, unknown>>(
+    url: string,
+    bodyPayload: Record<string, unknown>
+  ) => {
+    const attemptFetch = async () => {
+      const resp = await fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(bodyPayload),
+      });
+      const parsed = await safeParseJsonResponse<
+        T & {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+          code?: string;
+        }
+      >(resp);
+      return { resp, ...parsed };
+    };
+
+    const first = await attemptFetch();
+    if (!first.isJson && isProxyWarmupHtml(first.rawText)) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      return await attemptFetch();
+    }
+    return first;
+  };
+
+  const handleRequestAdminRecoveryOtp = async (
+    email: string
+  ): Promise<AdminRecoveryOtpRequestResult> => {
+    try {
+      const { resp, data: parsedData, rawText, isJson } = await fetchAdminRecoveryJson<{
+        challengeId?: string;
+        maskedEmail?: string;
+        otpExpiresAt?: string;
+        resendAvailableAt?: string;
+        otpTtlSeconds?: number;
+        resendCooldownSeconds?: number;
+        locked?: boolean;
+        lockedUntil?: string | null;
+        retryAfterSec?: number;
+      }>('/api/supabase/auth/forgot/admin/request-otp', { email });
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson) {
+        return {
+          ok: false,
+          code: data.code,
+          locked: Boolean(data.locked || data.code === 'RECOVERY_LOCKED'),
+          lockedUntil: data.lockedUntil ?? null,
+          retryAfterSec: data.retryAfterSec,
+          resendAvailableAt: data.resendAvailableAt,
+          error: extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Could not send Administrator recovery Email OTP.'
+          ),
+        };
+      }
+      addToast(
+        data.message || 'Recovery Email OTP request processed. Check your inbox.',
+        'success'
+      );
+      return {
+        ok: true,
+        challengeId: data.challengeId,
+        maskedEmail: data.maskedEmail,
+        otpExpiresAt: data.otpExpiresAt,
+        resendAvailableAt: data.resendAvailableAt,
+        otpTtlSeconds: data.otpTtlSeconds,
+        resendCooldownSeconds: data.resendCooldownSeconds,
+        message: data.message,
+      };
+    } catch {
+      return { ok: false, error: 'Network error while requesting Administrator Email OTP.' };
+    }
+  };
+
+  const handleCheckAdminRecoveryStatus = async (
+    email: string
+  ): Promise<AdminRecoveryStatusResult> => {
+    try {
+      const { resp, data: parsedData, isJson } = await fetchAdminRecoveryJson<{
+        locked?: boolean;
+        lockedUntil?: string | null;
+        retryAfterSec?: number;
+        unlocked?: boolean;
+        autoUnlocked?: boolean;
+      }>('/api/supabase/auth/forgot/admin/status', { email });
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson) {
+        return { ok: false, locked: false };
+      }
+      return {
+        ok: Boolean(data.ok),
+        locked: Boolean(data.locked),
+        lockedUntil: data.lockedUntil ?? null,
+        retryAfterSec: data.retryAfterSec,
+        unlocked: Boolean(data.unlocked),
+        autoUnlocked: Boolean(data.autoUnlocked),
+      };
+    } catch {
+      return { ok: false, locked: false };
+    }
+  };
+
+  const handleInvalidateAdminRecovery = async (challengeId: string): Promise<void> => {
+    if (!challengeId) return;
+    try {
+      await fetch('/api/supabase/auth/forgot/admin/invalidate', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ challengeId }),
+      });
+    } catch {
+      // ignore network failure when cancelling/closing modal
+    }
+  };
+
+  const handleVerifyAdminRecoveryOtp = async (payload: {
+    email: string;
+    otp: string;
+    challengeId: string;
+  }): Promise<AdminRecoveryVerifyOtpResult> => {
+    try {
+      const { resp, data: parsedData, rawText, isJson } = await fetchAdminRecoveryJson<{
+        challengeId?: string;
+        recoveryAuthToken?: string;
+        authExpiresAt?: string;
+        locked?: boolean;
+        lockedUntil?: string | null;
+        retryAfterSec?: number;
+        remainingAttempts?: number;
+      }>('/api/supabase/auth/forgot/admin/verify-otp', payload);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson || !data.recoveryAuthToken) {
+        return {
+          ok: false,
+          code: data.code,
+          locked: Boolean(data.locked || data.code === 'RECOVERY_LOCKED'),
+          lockedUntil: data.lockedUntil ?? null,
+          retryAfterSec: data.retryAfterSec,
+          remainingAttempts: data.remainingAttempts,
+          error: extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Incorrect OTP or verification session expired.'
+          ),
+        };
+      }
+      return {
+        ok: true,
+        challengeId: data.challengeId,
+        recoveryAuthToken: data.recoveryAuthToken,
+        authExpiresAt: data.authExpiresAt,
+        message: data.message,
+      };
+    } catch {
+      return { ok: false, error: 'Network error while verifying Email OTP.' };
+    }
+  };
+
+  const handleCompleteAdminRecoveryReset = async (payload: {
+    challengeId: string;
+    recoveryAuthToken: string;
+    newPassword: string;
+  }): Promise<AdminRecoveryResetPasswordResult> => {
+    try {
+      const { resp, data: parsedData, rawText, isJson } = await fetchAdminRecoveryJson<{
+        outcomes?: AdminRecoveryResetOutcomes;
+      }>('/api/supabase/auth/forgot/admin/reset-password', payload);
+      const data = parsedData ?? {};
+      if (!resp.ok || !isJson) {
+        return {
+          ok: false,
+          code: data.code,
+          error: extractSafeApiError(
+            resp,
+            data,
+            rawText,
+            'Failed to update Administrator password.'
+          ),
+        };
+      }
+      addToast(
+        data.message || 'Administrator password updated successfully. You can now sign in.',
+        'success'
+      );
+      return {
+        ok: true,
+        message: data.message,
+        outcomes: data.outcomes,
+      };
+    } catch {
+      return { ok: false, error: 'Network error while resetting Administrator password.' };
     }
   };
 
@@ -2904,7 +3148,10 @@ export default function App() {
           needsInitialAdmin={supabaseEnabled && needsInitialAdmin}
           localWritersFallback={localWritersFallback}
           onLogin={handleLogin}
-          onOpenForgot={() => setForgotOpen(true)}
+          onOpenForgot={(mode) => {
+            setForgotPortalMode(mode || 'user');
+            setForgotOpen(true);
+          }}
           onOpenRegister={() => setRegChoiceOpen(true)}
           onOpenAdminSetup={() => setAdminSetupOpen(true)}
           onOpenClaimStatus={openClaimPortal}
@@ -2912,10 +3159,15 @@ export default function App() {
         <ForgotPasswordModal
           open={forgotOpen}
           supabaseEnabled={supabaseEnabled}
+          portalMode={forgotPortalMode}
           onClose={() => setForgotOpen(false)}
           onVerifyMobile={handleVerifyForgotMobile}
           onDirectMobileReset={handleResetForgotPassword}
-          onSubmit={handleForgotPassword}
+          onRequestAdminRecoveryOtp={handleRequestAdminRecoveryOtp}
+          onCheckAdminRecoveryStatus={handleCheckAdminRecoveryStatus}
+          onInvalidateAdminRecovery={handleInvalidateAdminRecovery}
+          onVerifyAdminRecoveryOtp={handleVerifyAdminRecoveryOtp}
+          onCompleteAdminRecoveryReset={handleCompleteAdminRecoveryReset}
         />
         <RecoveryPasswordModal
           open={recoveryOpen}
@@ -3570,13 +3822,13 @@ export default function App() {
               </div>
               <button
                 type="button"
-                title="Nominal Roll Upload"
+                title="Account Nominal Roll"
                 onClick={() => handleNavigate('nominalRollUpload')}
                 className={navItemClass('nominalRollUpload')}
               >
                 <ClipboardCheck className="w-4 h-4 shrink-0" />
                 <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
-                  Nominal Roll Upload
+                  Account Nominal Roll
                 </span>
               </button>
               {currentUser.status === 'active' && (

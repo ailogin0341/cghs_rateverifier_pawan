@@ -21,7 +21,6 @@ export const DEFAULT_CONFIG: SystemConfig = {
   sessionTimeout: 30,
   maxAttempts: 5,
   lockoutDuration: 15,
-  adminSecretKey: 'CISF-ADMIN-2026',
   requireRegistrationApproval: true,
 };
 
@@ -62,7 +61,32 @@ function safeParse<T>(key: string, fallback: T): T {
   }
 }
 
+function isProductionBuildEnv(): boolean {
+  try {
+    return Boolean(
+      typeof import.meta !== 'undefined' &&
+        (import.meta as { env?: { PROD?: boolean } }).env?.PROD
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function loadPersistedState(): PersistedState {
+  const isProd = isProductionBuildEnv();
+  if (isProd) {
+    purgeLocalAuthArtifacts();
+    return {
+      users: [],
+      bills: [],
+      cghsMaster: [],
+      config: { ...DEFAULT_CONFIG },
+      auditLog: [],
+      loginHistory: [],
+      importHistory: [],
+    };
+  }
+
   const rawUsers = safeParse<unknown[]>('cghs_users', []);
   let users: User[] = [];
   let needsSave = false;
@@ -140,14 +164,24 @@ export function loadPersistedState(): PersistedState {
     needsSave = true;
   }
 
+  const parsedConfig = safeParse<Partial<SystemConfig> & { adminSecretKey?: string }>(
+    'cghs_config',
+    {}
+  );
+  if ('adminSecretKey' in parsedConfig) {
+    delete parsedConfig.adminSecretKey;
+    needsSave = true;
+  }
+  const sanitizedConfig: SystemConfig = {
+    ...DEFAULT_CONFIG,
+    ...parsedConfig,
+  };
+
   const state: PersistedState = {
     users,
     bills: safeParse<BillRecord[]>('cghs_bills', []),
     cghsMaster: safeParse<CghsRate[]>('cghs_master', []),
-    config: {
-      ...DEFAULT_CONFIG,
-      ...safeParse<Partial<SystemConfig>>('cghs_config', {}),
-    },
+    config: sanitizedConfig,
     auditLog: safeParse<AuditLogEntry[]>('cghs_auditLog', []),
     loginHistory: safeParse<LoginHistoryEntry[]>('cghs_loginHistory', []),
     importHistory: safeParse<ImportHistoryEntry[]>('cghs_importHistory', []),

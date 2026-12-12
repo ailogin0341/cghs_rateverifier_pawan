@@ -234,8 +234,31 @@ export interface SystemConfig {
   sessionTimeout: number;
   maxAttempts: number;
   lockoutDuration: number;
-  adminSecretKey: string;
   requireRegistrationApproval?: boolean;
+}
+
+export interface AdminRecoveryResetOutcomes {
+  emailVerified: boolean;
+  passwordUpdated: boolean;
+  sessionsRevoked: boolean;
+  securityNotificationSent: boolean;
+  notificationProvider?: string | null;
+  notificationDetail?: string;
+}
+
+export interface AdminRecoverySecurityPolicy {
+  recoveryMethod: string;
+  otpValidityMinutes: number;
+  authTokenValidityMinutes: number;
+  maxAttempts: number;
+  lockoutDurationMinutes: number;
+  automaticUnlockEnabled: boolean;
+  resendIntervalSeconds: number;
+  minPasswordLength: number;
+  sessionRevocationOnReset: boolean;
+  passwordChangeEmailAlertActive: boolean;
+  passwordChangeEmailAlertProvider?: string | null;
+  sqlMigrationApplied?: boolean;
 }
 
 export interface UploadedBillFile {

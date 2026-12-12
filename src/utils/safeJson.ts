@@ -31,6 +31,14 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
   }
 }
 
+export function isProxyWarmupHtml(rawText: string): boolean {
+  const trimmed = String(rawText || '').trim();
+  return (
+    (trimmed.startsWith('<') || /<!doctype\s+html|<html[\s>]/i.test(trimmed)) &&
+    /<title>\s*Starting Server\.\.\.\s*<\/title>/i.test(trimmed)
+  );
+}
+
 export function extractSafeApiError(
   resp: Response,
   data: { error?: string; message?: string } | null | undefined,
@@ -76,6 +84,9 @@ export function extractSafeApiError(
     return `${fallback} (HTTP ${resp.status})`;
   }
   if (looksLikeHtml) {
+    if (isProxyWarmupHtml(trimmed)) {
+      return 'Server is starting up or temporarily unavailable. Please wait a few seconds and try again.';
+    }
     return 'Server returned an HTML page instead of a JSON response. Please refresh or check API routing.';
   }
   return fallback;

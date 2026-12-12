@@ -11,6 +11,17 @@ export const REGISTRATION_PENDING_MESSAGE =
 export const REGISTRATION_REJECTED_MESSAGE =
   'Registration Rejected: Your registration request has been rejected by Admin / Authorized User. Please contact the Unit Medical Claim Section for further assistance.';
 
+export function isValidEmailFormat(raw: string): boolean {
+  const clean = String(raw || '').trim();
+  if (!clean || clean.length > 254) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
+}
+
+export function isValidEmailOtp(raw: string): boolean {
+  const clean = String(raw || '').replace(/\s+/g, '').trim();
+  return /^\d{6,8}$/.test(clean);
+}
+
 export const WRITER_ONLY_PAGES: readonly AppPage[] = [
   'writerDashboard',
   'writerDrafts',

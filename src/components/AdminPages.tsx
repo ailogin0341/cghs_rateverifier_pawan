@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AdminRecoverySecurityPolicy,
   AuditLogEntry,
   BlockedClaimVerificationEntry,
   CghsRate,
@@ -87,10 +88,14 @@ export function AdminSettingsPage({
   const [sessionTimeout, setSessionTimeout] = useState(String(config.sessionTimeout));
   const [maxAttempts, setMaxAttempts] = useState(String(config.maxAttempts));
   const [lockoutDuration, setLockoutDuration] = useState(String(config.lockoutDuration));
-  const [adminSecretKey, setAdminSecretKey] = useState(config.adminSecretKey);
   const [requireApproval, setRequireApproval] = useState(
     Boolean(config.requireRegistrationApproval)
   );
+
+  const [adminRecoveryPolicy, setAdminRecoveryPolicy] =
+    useState<AdminRecoverySecurityPolicy | null>(null);
+  const [adminRecoveryPolicyLoading, setAdminRecoveryPolicyLoading] = useState(false);
+  const [adminRecoveryPolicyError, setAdminRecoveryPolicyError] = useState<string | null>(null);
 
   const [claimSecActive, setClaimSecActive] = useState<PublicClaimSecuritySettings>(
     DEFAULT_CLAIM_SECURITY_SETTINGS
@@ -126,7 +131,6 @@ export function AdminSettingsPage({
     setSessionTimeout(String(config.sessionTimeout));
     setMaxAttempts(String(config.maxAttempts));
     setLockoutDuration(String(config.lockoutDuration));
-    setAdminSecretKey(config.adminSecretKey);
     setRequireApproval(Boolean(config.requireRegistrationApproval));
   }, [config]);
 
@@ -197,6 +201,40 @@ export function AdminSettingsPage({
     };
     void loadClaimSecurity();
     void loadClaimLockouts();
+
+    const loadAdminRecoveryPolicy = async () => {
+      setAdminRecoveryPolicyLoading(true);
+      setAdminRecoveryPolicyError(null);
+      try {
+        const resp = await sbFetch('/api/admin/security/recovery-policy');
+        const { data, rawText, isJson } = await safeParseJsonResponse<{
+          ok?: boolean;
+          error?: string;
+          policy?: AdminRecoverySecurityPolicy;
+        }>(resp);
+        if (cancelled) return;
+        if (!resp.ok || !isJson || !data?.ok || !data.policy) {
+          setAdminRecoveryPolicyError(
+            extractSafeApiError(
+              resp,
+              data,
+              rawText,
+              'Unable to load Administrator Password Recovery Security policy.'
+            )
+          );
+          return;
+        }
+        setAdminRecoveryPolicy(data.policy);
+      } catch {
+        if (!cancelled) {
+          setAdminRecoveryPolicyError('Unable to load Administrator Password Recovery Security policy.');
+        }
+      } finally {
+        if (!cancelled) setAdminRecoveryPolicyLoading(false);
+      }
+    };
+    void loadAdminRecoveryPolicy();
+
     return () => {
       cancelled = true;
     };
@@ -212,7 +250,6 @@ export function AdminSettingsPage({
     sessionTimeout !== String(config.sessionTimeout) ||
     maxAttempts !== String(config.maxAttempts) ||
     lockoutDuration !== String(config.lockoutDuration) ||
-    adminSecretKey !== config.adminSecretKey ||
     requireApproval !== Boolean(config.requireRegistrationApproval) ||
     (!claimSecLoading &&
       (claimSecEnabled !== Boolean(claimSecActive.enabled) ||
@@ -539,17 +576,6 @@ export function AdminSettingsPage({
             />
           </div>
         </div>
-        <div>
-          <label className="text-xs font-medium text-slate-600 mb-1 block">
-            Admin Secret Key (for Password Reset)
-          </label>
-          <input
-            type="text"
-            value={adminSecretKey}
-            onChange={(e) => setAdminSecretKey(e.target.value)}
-            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
-          />
-        </div>
         <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
           <input
             type="checkbox"
@@ -568,7 +594,6 @@ export function AdminSettingsPage({
                 sessionTimeout: Math.max(5, Number(sessionTimeout) || 30),
                 maxAttempts: Math.max(3, Number(maxAttempts) || 5),
                 lockoutDuration: Math.max(5, Number(lockoutDuration) || 15),
-                adminSecretKey: adminSecretKey.trim() || 'CISF-ADMIN-2026',
                 requireRegistrationApproval: requireApproval,
               },
               'Security settings saved.'
@@ -946,6 +971,113 @@ export function AdminSettingsPage({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Read-Only Administrator Password Recovery Security Policy Card */}
+      <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-4 md:col-span-2">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-blue-700" />
+            <h3 className="font-display font-bold text-slate-900 text-base">
+              Administrator Password Recovery Security
+            </h3>
+          </div>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-md">
+            <Lock className="w-3 h-3 text-slate-500" />
+            <span>Read-Only Server Policy</span>
+          </span>
+        </div>
+
+        <p className="text-xs text-slate-500">
+          Administrator password recovery uses strict three-step registered Email OTP verification with persistent server-side lockout enforcement and automatic session revocation.
+        </p>
+
+        {adminRecoveryPolicyLoading ? (
+          <div className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-4">
+            Loading live recovery security policy...
+          </div>
+        ) : adminRecoveryPolicyError ? (
+          <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3.5">
+            {adminRecoveryPolicyError}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">Recovery Method</div>
+                <div className="font-semibold text-slate-900 mt-0.5">
+                  {adminRecoveryPolicy?.recoveryMethod || 'Registered Email OTP'}
+                </div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">OTP Validity</div>
+                <div className="font-semibold text-slate-900 mt-0.5 tabular-nums">
+                  {adminRecoveryPolicy?.otpValidityMinutes ?? 5} Minutes
+                </div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">Max OTP Attempts</div>
+                <div className="font-semibold text-slate-900 mt-0.5 tabular-nums">
+                  {adminRecoveryPolicy?.maxAttempts ?? 3} Attempts
+                </div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">Lockout Duration</div>
+                <div className="font-semibold text-slate-900 mt-0.5 tabular-nums">
+                  {adminRecoveryPolicy?.lockoutDurationMinutes ?? 15} Minutes
+                </div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">Automatic Unlock</div>
+                <div className="font-semibold text-emerald-700 mt-0.5">
+                  {adminRecoveryPolicy?.automaticUnlockEnabled !== false
+                    ? 'Enabled (15-min Auto Unlock)'
+                    : 'Disabled'}
+                </div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">Resend Interval</div>
+                <div className="font-semibold text-slate-900 mt-0.5 tabular-nums">
+                  {adminRecoveryPolicy?.resendIntervalSeconds ?? 60} Seconds
+                </div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">Minimum Password Length</div>
+                <div className="font-semibold text-slate-900 mt-0.5 tabular-nums">
+                  {adminRecoveryPolicy?.minPasswordLength ?? 8} Characters (Upper, Lower, Digit, Special)
+                </div>
+              </div>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="text-slate-500">Session Revocation on Reset</div>
+                <div className="font-semibold text-emerald-700 mt-0.5">
+                  {adminRecoveryPolicy?.sessionRevocationOnReset !== false
+                    ? 'Active Across All Devices'
+                    : 'Inactive'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5 text-xs">
+              <div>
+                <span className="text-slate-600">Password Change Security Alert Emails:</span>{' '}
+                {adminRecoveryPolicy?.passwordChangeEmailAlertActive ? (
+                  <strong className="text-emerald-700">
+                    Active ({adminRecoveryPolicy.passwordChangeEmailAlertProvider || 'Configured'})
+                  </strong>
+                ) : (
+                  <strong className="text-amber-700">
+                    Not Configured (Recovery events logged in Security Audit History; set BREVO_API_KEY or RESEND_API_KEY on server for alert emails)
+                  </strong>
+                )}
+              </div>
+              {adminRecoveryPolicy && adminRecoveryPolicy.sqlMigrationApplied === false && (
+                <span className="text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-md font-medium">
+                  Run supabase_admin_recovery_security.sql for dedicated audit RPC tables
+                </span>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

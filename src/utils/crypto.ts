@@ -144,6 +144,78 @@ export function getPasswordStrength(pwd: string): {
   return { score, ...level };
 }
 
+export type AdminPasswordStrengthLevel = 'Weak' | 'Medium' | 'Strong';
+
+export interface AdminRecoveryPasswordEvaluation {
+  checks: {
+    minLength: boolean;
+    upper: boolean;
+    lower: boolean;
+    digit: boolean;
+    special: boolean;
+  };
+  mandatoryPassed: boolean;
+  strength: AdminPasswordStrengthLevel;
+  barClass: string;
+  textClass: string;
+  widthPct: number;
+  hint: string;
+}
+
+export function evaluateAdminRecoveryPassword(pwd: string): AdminRecoveryPasswordEvaluation {
+  const checks = {
+    minLength: pwd.length >= 8,
+    upper: /[A-Z]/.test(pwd),
+    lower: /[a-z]/.test(pwd),
+    digit: /[0-9]/.test(pwd),
+    special: /[!@#$%^&*(),.?":{}|<>_\-+=[\]\\/~`;]/.test(pwd),
+  };
+
+  const mandatoryPassed =
+    checks.minLength && checks.upper && checks.lower && checks.digit && checks.special;
+
+  const hasPredictablePattern =
+    /(.)\1{2,}/.test(pwd) ||
+    /(?:0123|1234|2345|3456|4567|5678|6789|9876|qwerty|asdf|zxcv|admin|password)/i.test(pwd);
+
+  if (!mandatoryPassed) {
+    return {
+      checks,
+      mandatoryPassed: false,
+      strength: 'Weak',
+      barClass: 'bg-red-600',
+      textClass: 'text-red-700',
+      widthPct: pwd.length === 0 ? 0 : 33,
+      hint: 'Complete all 5 required rules below before resetting.',
+    };
+  }
+
+  if (pwd.length >= 12 && !hasPredictablePattern) {
+    return {
+      checks,
+      mandatoryPassed: true,
+      strength: 'Strong',
+      barClass: 'bg-emerald-600',
+      textClass: 'text-emerald-700',
+      widthPct: 100,
+      hint: 'Strong administrator passphrase with high length and entropy.',
+    };
+  }
+
+  return {
+    checks,
+    mandatoryPassed: true,
+    strength: 'Medium',
+    barClass: 'bg-amber-500',
+    textClass: 'text-amber-700',
+    widthPct: 68,
+    hint:
+      pwd.length < 12
+        ? 'Minimum rules met. Use 12+ characters for Strong security.'
+        : 'Avoid repeated or sequential characters to achieve Strong rating.',
+  };
+}
+
 function secureRandomInt(maxExclusive: number): number {
   if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
     const arr = new Uint32Array(1);

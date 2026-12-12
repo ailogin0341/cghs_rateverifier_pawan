@@ -439,8 +439,10 @@ export function createApp(options: CreateAppOptions = {}) {
     next();
   });
 
-  // Strict CORS origin validation for API endpoints
+  // Strict CORS origin validation and non-cacheable JSON behavior for API endpoints
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     const origin = String(req.headers.origin || '').trim();
     if (origin) {
       if (!isOriginAllowed(origin, req)) {
@@ -682,7 +684,7 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   // Ensure JSON parser errors (400/413) and uncaught /api/* errors always return JSON
-  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;
     const errObj = err as {
       status?: number;
@@ -690,8 +692,12 @@ export function createApp(options: CreateAppOptions = {}) {
       type?: string;
       message?: string;
     } | null;
-    const status = Number(errObj?.status || errObj?.statusCode) || 500;
-    if (errObj?.type === 'entity.too.large' || status === 413) {
+    const rawStatus = Number(errObj?.status || errObj?.statusCode) || 500;
+    const safeStatus =
+      req.path.startsWith('/supabase/') && (rawStatus === 502 || rawStatus === 503 || rawStatus === 504)
+        ? 500
+        : rawStatus;
+    if (errObj?.type === 'entity.too.large' || safeStatus === 413) {
       res.status(413).json({
         error: 'Uploaded payload is too large. Please scan fewer pages or reduce image resolution.',
       });
@@ -702,7 +708,7 @@ export function createApp(options: CreateAppOptions = {}) {
       return;
     }
     console.error('Unhandled /api error:', err);
-    res.status(status >= 400 && status < 600 ? status : 500).json({
+    res.status(safeStatus >= 400 && safeStatus < 600 ? safeStatus : 500).json({
       error: errObj?.message || 'Internal server error.',
     });
   });
