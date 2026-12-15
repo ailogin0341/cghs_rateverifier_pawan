@@ -155,6 +155,21 @@
   animation-play-state: paused;
 }
 
+@keyframes cisf-new-badge-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.96);
+  }
+}
+
+.cisf-new-badge-blink {
+  animation: cisf-new-badge-pulse 1.35s ease-in-out infinite;
+}
+
 @media (forced-colors: active) {
   button,
   [type="button"],

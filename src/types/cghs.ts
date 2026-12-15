@@ -334,7 +334,8 @@ export type AppPage =
   | 'monitoringCoyUtilization'
   | 'monitoringSecurityLogs'
   | 'monitoringMisReports'
-  | 'monitoringVisitorLocations';
+  | 'monitoringVisitorLocations'
+  | 'portalUpdates';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -1059,3 +1060,42 @@ export interface WriterReconciliationSnapshotResponse {
   summary: WriterReconciliationSummaryCounters;
   pendingReviews: WriterReconciliationReviewItem[];
 }
+
+export type PortalUpdateCategory =
+  | 'Portal Feature'
+  | 'Security'
+  | 'Performance'
+  | 'Service'
+  | 'UI Enhancement';
+
+export type PortalUpdateStatus = 'draft' | 'published' | 'hidden';
+
+export interface PublicPortalUpdateItem {
+  id: string;
+  title: string;
+  category: PortalUpdateCategory;
+  publishedAt: string;
+  publishedDateLabel: string;
+  isNew: boolean;
+}
+
+export interface AdminPortalUpdateItem {
+  id: string;
+  title: string;
+  category: PortalUpdateCategory;
+  status: PortalUpdateStatus;
+  priority: number;
+  isAutoDraft: boolean;
+  sourceRef: string;
+  internalNotes: string;
+  publishedAt: string | null;
+  publishedDateLabel: string;
+  expiresAt: string | null;
+  isExpired: boolean;
+  isNew: boolean;
+  createdBy: string;
+  approvedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+

@@ -1,23 +1,29 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  Check,
-  ClipboardList,
+  BookOpen,
+  CheckCircle2,
+  Clock,
   Code2,
   Eye,
   EyeOff,
-  FileSearch,
+  FileCheck2,
+  Headphones,
+  Home,
   Hourglass,
+  Info,
   Lock,
   LogIn,
   MapPin,
   Phone,
   Search,
   Shield,
+  ShieldCheck,
+  Smartphone,
   SquarePen,
   User as UserIcon,
-  UserCog,
+  UserCheck,
   UserPlus,
   UserRound,
   X,
@@ -31,6 +37,8 @@ import {
   WRITER_COY_OPTIONS,
 } from '../types/cghs';
 import { safeParseJsonResponse } from '../utils/safeJson';
+import { AboutPortalSection } from './AboutPortalSection';
+import { LatestPortalUpdatesTicker } from './LatestPortalUpdatesTicker';
 import { MedicalClaimAnalytics } from './MedicalClaimAnalytics';
 
 interface LoginScreenProps {
@@ -55,107 +63,45 @@ interface LoginScreenProps {
 }
 
 type SignInMode = 'admin' | 'user' | 'writer' | null;
+type PublicViewMode = 'home' | 'about';
 
-function CisfEmblemSvg() {
-  return (
-    <svg
-      viewBox="0 0 180 180"
-      className="w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-28 drop-shadow-md shrink-0"
-      role="img"
-      aria-label="CISF Protection and Security Emblem"
-    >
-      <defs>
-        <linearGradient id="cisfGold" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#FDE68A" />
-          <stop offset="50%" stopColor="#F59E0B" />
-          <stop offset="100%" stopColor="#B45309" />
-        </linearGradient>
-        <linearGradient id="cisfRed" x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0%" stopColor="#991B1B" />
-          <stop offset="50%" stopColor="#DC2626" />
-          <stop offset="100%" stopColor="#991B1B" />
-        </linearGradient>
-      </defs>
+function formatHeaderMedicalUpdatedIst(isoStr: string | null): string {
+  if (!isoStr) return 'Awaiting Register Upload';
+  const ms = Date.parse(isoStr);
+  if (!Number.isFinite(ms)) return 'Awaiting Register Upload';
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).formatToParts(new Date(ms));
 
-      {/* Outer circular shield backdrop */}
-      <circle cx="90" cy="86" r="76" fill="#0B2249" stroke="url(#cisfGold)" strokeWidth="2.5" />
-      <circle cx="90" cy="86" r="69" fill="none" stroke="#FCD34D" strokeOpacity="0.35" strokeWidth="1" />
-
-      {/* Left & Right Golden Laurel Leaves */}
-      <g fill="url(#cisfGold)">
-        {/* Left arc leaves */}
-        <ellipse cx="32" cy="88" rx="6" ry="12" transform="rotate(-20 32 88)" />
-        <ellipse cx="35" cy="68" rx="6" ry="11" transform="rotate(-5 35 68)" />
-        <ellipse cx="44" cy="50" rx="5.5" ry="10.5" transform="rotate(18 44 50)" />
-        <ellipse cx="57" cy="36" rx="5" ry="9.5" transform="rotate(40 57 36)" />
-        <ellipse cx="37" cy="107" rx="6" ry="11.5" transform="rotate(-38 37 107)" />
-        <ellipse cx="49" cy="123" rx="6" ry="11" transform="rotate(-55 49 123)" />
-        <ellipse cx="66" cy="133" rx="5.5" ry="10" transform="rotate(-72 66 133)" />
-
-        {/* Right arc leaves */}
-        <ellipse cx="148" cy="88" rx="6" ry="12" transform="rotate(20 148 88)" />
-        <ellipse cx="145" cy="68" rx="6" ry="11" transform="rotate(5 145 68)" />
-        <ellipse cx="136" cy="50" rx="5.5" ry="10.5" transform="rotate(-18 136 50)" />
-        <ellipse cx="123" cy="36" rx="5" ry="9.5" transform="rotate(-40 123 36)" />
-        <ellipse cx="143" cy="107" rx="6" ry="11.5" transform="rotate(38 143 107)" />
-        <ellipse cx="131" cy="123" rx="6" ry="11" transform="rotate(55 131 123)" />
-        <ellipse cx="114" cy="133" rx="5.5" ry="10" transform="rotate(72 114 133)" />
-      </g>
-
-      {/* Stylized Ashoka Crest */}
-      <g fill="url(#cisfGold)" stroke="#78350F" strokeWidth="0.7">
-        <path d="M77 45 C77 35, 83 28, 90 28 C97 28, 103 35, 103 45 L100 57 L80 57 Z" />
-        <circle cx="80" cy="41" r="5.5" />
-        <circle cx="100" cy="41" r="5.5" />
-        <circle cx="90" cy="34" r="6" />
-        <rect x="75" y="57" width="30" height="6" rx="1.5" />
-      </g>
-      <circle cx="90" cy="60" r="2.2" fill="#0B2249" />
-
-      {/* Center Medallion */}
-      <circle cx="90" cy="92" r="28" fill="#FFFFFF" stroke="url(#cisfGold)" strokeWidth="3" />
-      <circle cx="90" cy="92" r="24" fill="none" stroke="#1E3A8A" strokeWidth="1.5" />
-      <text
-        x="90"
-        y="98"
-        textAnchor="middle"
-        fill="#0B2249"
-        fontSize="18"
-        fontWeight="800"
-        fontFamily="Plus Jakarta Sans, Segoe UI, sans-serif"
-        letterSpacing="1"
-      >
-        CISF
-      </text>
-
-      {/* Bottom Protection & Security Ribbon */}
-      <path
-        d="M28 136 Q90 124 152 136 L146 156 Q90 144 34 156 Z"
-        fill="url(#cisfRed)"
-        stroke="url(#cisfGold)"
-        strokeWidth="1.5"
-      />
-      <text
-        x="90"
-        y="148"
-        textAnchor="middle"
-        fill="#FFFFFF"
-        fontSize="9.5"
-        fontWeight="700"
-        fontFamily="Public Sans, Segoe UI, sans-serif"
-        letterSpacing="0.8"
-      >
-        PROTECTION &amp; SECURITY
-      </text>
-    </svg>
-  );
+    const get = (type: Intl.DateTimeFormatPartTypes) =>
+      parts.find((p) => p.type === type)?.value || '';
+    const day = get('day');
+    const month = get('month');
+    const year = get('year');
+    const hour = get('hour');
+    const minute = get('minute');
+    const dayPeriod = get('dayPeriod').toUpperCase();
+    if (day && month && year && hour && minute) {
+      return `${day}.${month}.${year} | ${hour}:${minute}${dayPeriod ? ` ${dayPeriod}` : ''}`;
+    }
+    return new Date(ms).toLocaleString('en-IN');
+  } catch {
+    return new Date(ms).toLocaleString('en-IN');
+  }
 }
 
 function IndianTricolourSvg() {
   return (
     <svg
       viewBox="0 0 48 30"
-      className="w-11 h-7 rounded-[3px] border border-white/30 shadow-sm shrink-0"
+      className="w-10 h-6 rounded-[3px] border border-white/30 shadow-2xs shrink-0"
       role="img"
       aria-label="Indian Tricolour"
     >
@@ -165,25 +111,6 @@ function IndianTricolourSvg() {
       <circle cx="24" cy="15" r="3.6" fill="none" stroke="#000080" strokeWidth="0.9" />
       <circle cx="24" cy="15" r="0.8" fill="#000080" />
     </svg>
-  );
-}
-
-function FeatureChecklistItem({
-  text,
-  circleClass,
-}: {
-  text: string;
-  circleClass: string;
-}) {
-  return (
-    <li className="flex items-start gap-2.5 text-[13.5px] font-medium text-slate-800 leading-snug">
-      <span
-        className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5 text-white ${circleClass}`}
-      >
-        <Check className="w-2.5 h-2.5 stroke-[3]" />
-      </span>
-      <span>{text}</span>
-    </li>
   );
 }
 
@@ -305,7 +232,6 @@ function CoyWriterContactsTicker({
     };
   }, [localWritersFallback]);
 
-  // Repeat inside each half when list is short so both halves always fill desktop width cleanly with zero gaps
   const segmentRepeatCount = writers.length > 0 ? Math.max(1, Math.ceil(6 / writers.length)) : 0;
   const segmentItems: PublicWriterContact[] = [];
   for (let i = 0; i < segmentRepeatCount; i++) {
@@ -320,10 +246,7 @@ function CoyWriterContactsTicker({
         : '';
 
   const renderTickerSegment = (prefix: string, ariaHidden?: boolean) => (
-    <div
-      className="flex items-center shrink-0"
-      aria-hidden={ariaHidden || undefined}
-    >
+    <div className="flex items-center shrink-0" aria-hidden={ariaHidden || undefined}>
       {segmentItems.map((w, idx) => {
         const sanitizedTel = w.mobile.replace(/[^\d+]/g, '');
         return (
@@ -332,15 +255,19 @@ function CoyWriterContactsTicker({
             className="inline-flex items-center whitespace-nowrap shrink-0 text-xs sm:text-[13px]"
           >
             <span className="inline-flex items-center gap-1.5">
-              <span className="font-extrabold text-[#FACC15] tracking-wide">{w.coy}</span>
-              <span className="text-white/45 font-normal" aria-hidden="true">|</span>
+              <span className="font-extrabold text-[#FFD21F] tracking-wide">{w.coy}</span>
+              <span className="text-white/45 font-normal" aria-hidden="true">
+                |
+              </span>
               <span className="font-semibold text-white">{w.fullName}</span>
-              <span className="text-white/45 font-normal" aria-hidden="true">|</span>
+              <span className="text-white/45 font-normal" aria-hidden="true">
+                |
+              </span>
               {sanitizedTel ? (
                 <a
                   href={`tel:${sanitizedTel}`}
                   tabIndex={ariaHidden ? -1 : undefined}
-                  className="font-mono font-bold text-white hover:text-[#FACC15] transition-colors tabular-nums"
+                  className="font-mono font-bold text-white hover:text-[#FFD21F] transition-colors tabular-nums"
                 >
                   {w.mobile}
                 </a>
@@ -348,10 +275,7 @@ function CoyWriterContactsTicker({
                 <span className="font-mono font-bold text-white tabular-nums">{w.mobile}</span>
               )}
             </span>
-            <span
-              className="text-[#FACC15]/75 mx-4 sm:mx-6 select-none font-bold"
-              aria-hidden="true"
-            >
+            <span className="text-[#FFD21F]/75 mx-4 sm:mx-6 select-none font-bold" aria-hidden="true">
               •
             </span>
           </span>
@@ -361,12 +285,16 @@ function CoyWriterContactsTicker({
   );
 
   return (
-    <section aria-label="Company Writer Contact Ticker" className="w-full max-w-full">
-      <div className="h-[42px] sm:h-[44px] w-full max-w-full rounded-xl border border-[#1D3B6E] bg-gradient-to-r from-[#071D3E] via-[#0D2E61] to-[#081F44] shadow-sm overflow-hidden flex items-center">
+    <section
+      id="portal-helpline"
+      aria-label="Company Writer Contact Ticker and Helpline"
+      className="w-full max-w-full scroll-mt-4"
+    >
+      <div className="h-[44px] w-full max-w-full rounded-xl border border-[#1D3B6E] bg-gradient-to-r from-[#082653] via-[#0B3C82] to-[#082653] shadow-xs overflow-hidden flex items-center">
         {/* Fixed Left Label */}
-        <div className="shrink-0 z-10 h-full px-3 sm:px-4 bg-[#071833] border-r-2 border-[#FACC15] flex items-center gap-2">
-          <Phone className="w-3.5 h-3.5 text-[#FACC15] shrink-0" />
-          <span className="font-display text-[11px] sm:text-xs font-extrabold tracking-wider text-[#FACC15] uppercase whitespace-nowrap">
+        <div className="shrink-0 z-10 h-full px-3 sm:px-4 bg-[#061C3E] border-r-2 border-[#FFD21F] flex items-center gap-2">
+          <Phone className="w-3.5 h-3.5 text-[#FFD21F] shrink-0" />
+          <span className="font-display text-[11px] sm:text-xs font-extrabold tracking-wider text-[#FFD21F] uppercase whitespace-nowrap">
             COY WRITERS
           </span>
         </div>
@@ -391,11 +319,11 @@ function CoyWriterContactsTicker({
           ) : (
             <>
               <div
-                className="pointer-events-none absolute inset-y-0 left-0 w-4 sm:w-6 bg-gradient-to-r from-[#092146] to-transparent z-10"
+                className="pointer-events-none absolute inset-y-0 left-0 w-4 sm:w-6 bg-gradient-to-r from-[#082653] to-transparent z-10"
                 aria-hidden="true"
               />
               <div
-                className="pointer-events-none absolute inset-y-0 right-0 w-4 sm:w-6 bg-gradient-to-l from-[#081F44] to-transparent z-10"
+                className="pointer-events-none absolute inset-y-0 right-0 w-4 sm:w-6 bg-gradient-to-l from-[#082653] to-transparent z-10"
                 aria-hidden="true"
               />
               <div
@@ -424,6 +352,8 @@ export function LoginScreen({
   onOpenClaimStatus,
 }: LoginScreenProps) {
   const [signInMode, setSignInMode] = useState<SignInMode>(null);
+  const [publicView, setPublicView] = useState<PublicViewMode>('home');
+  const [guideDialogOpen, setGuideDialogOpen] = useState(false);
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -440,6 +370,10 @@ export function LoginScreen({
 
   const [guardImgError, setGuardImgError] = useState(false);
   const [medImgError, setMedImgError] = useState(false);
+
+  const [medicalDataLastUpdated, setMedicalDataLastUpdated] = useState<string | null>(null);
+  const [analyticsServiceOk, setAnalyticsServiceOk] = useState<boolean | null>(null);
+  const [healthEndpointOk, setHealthEndpointOk] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (homepageVisitTrackSent || typeof window === 'undefined') return;
@@ -459,21 +393,80 @@ export function LoginScreen({
   }, []);
 
   useEffect(() => {
-    if (!signInMode) return;
+    let active = true;
+    const checkHealth = async () => {
+      try {
+        const resp = await fetch('/api/health', { cache: 'no-store' });
+        if (active) setHealthEndpointOk(resp.ok);
+      } catch {
+        if (active) setHealthEndpointOk(false);
+      }
+    };
+    void checkHealth();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!signInMode && !guideDialogOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSignInMode(null);
+        setGuideDialogOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [signInMode]);
+  }, [signInMode, guideDialogOpen]);
+
+  const handleAnalyticsStatusSync = useCallback(
+    (status: { lastUpdated: string | null; serviceAvailable: boolean }) => {
+      setMedicalDataLastUpdated(status.lastUpdated);
+      setAnalyticsServiceOk(status.serviceAvailable);
+    },
+    []
+  );
+
+  const isServiceLive =
+    analyticsServiceOk === true || (analyticsServiceOk === null && healthEndpointOk === true);
 
   const openSignInModal = (mode: 'admin' | 'user' | 'writer') => {
     setErrorMsg(null);
     setLockoutMsg(null);
     setRegistrationNotice(null);
     setSignInMode(mode);
+  };
+
+  const openAboutView = () => {
+    setPublicView('about');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleBackHome = () => {
+    setPublicView('home');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const scrollToTarget = (id: string) => {
+    if (publicView !== 'home') {
+      setPublicView('home');
+      window.setTimeout(() => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 60);
+      return;
+    }
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -524,430 +517,691 @@ export function LoginScreen({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#EEF3F9] text-slate-900 overflow-x-hidden">
-      {/* ==================== SECTION A: HEADER & HERO BANNER ==================== */}
-      <header className="relative bg-white shadow-sm">
-        {/* Top Deep Navy Institutional Masthead */}
-        <div className="relative bg-gradient-to-r from-[#071D3E] via-[#0D2E61] to-[#081F44] text-white">
-          <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 pt-3.5 pb-6 sm:pb-7">
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-              {/* Left Emblem + Title Lockup */}
-              <div className="flex flex-col sm:flex-row items-center gap-3.5 sm:gap-5 text-center sm:text-left">
-                <div className="w-20 h-20 sm:w-24 sm:h-24 md:w-28 md:h-28 p-1.5 rounded-2xl bg-white/95 border-2 border-[#FACC15] shadow-md flex items-center justify-center shrink-0">
-                  <img
-                    src={cisfLogoPng}
-                    alt="CISF Protection and Security Logo"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-contain block"
-                  />
-                </div>
+    <div
+      id="portal-top"
+      className="min-h-[min(100dvh,920px)] flex flex-col bg-[#F0F6FC] text-slate-900 overflow-x-clip"
+    >
+      {/* ==================== 1. HEADER & CISF BRANDING ==================== */}
+      <header className="bg-[#082653] text-white shadow-sm">
+        {/* Subtle top Indian tricolour accent */}
+        <div
+          className="h-1 w-full bg-gradient-to-r from-[#FF9933] via-white to-[#138808]"
+          aria-hidden="true"
+        />
 
-                <div className="hidden sm:block w-px h-16 bg-white/30 shrink-0" />
-
-                <div>
-                  <h1 className="font-display text-2xl sm:text-3xl lg:text-[38px] font-extrabold tracking-tight text-white leading-tight text-balance">
-                    CISF Medical Claim Portal
-                  </h1>
-                  <div className="mt-1.5 flex items-center justify-center sm:justify-start gap-3">
-                    <span className="h-[1.5px] w-8 sm:w-12 bg-[#FACC15]" />
-                    <span className="font-display text-base sm:text-xl font-bold text-[#FACC15] tracking-wide">
-                      CISF Unit ASG Nagpur
-                    </span>
-                    <span className="h-[1.5px] w-8 sm:w-12 bg-[#FACC15]" />
-                  </div>
-                </div>
+        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-3 sm:py-3.5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            {/* Left: Original CISF Logo + Portal Title & Unit */}
+            <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
+              <div className="w-14 h-14 sm:w-16 sm:h-16 p-1 rounded-xl bg-white border-2 border-[#FFD21F] shadow-sm flex items-center justify-center shrink-0">
+                <img
+                  src={cisfLogoPng}
+                  alt="CISF Protection and Security Logo"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-contain block"
+                />
               </div>
 
-              {/* Top-Right Developer Name */}
-              <div className="sm:self-start text-center sm:text-right whitespace-nowrap">
-                <div className="text-[10px] font-bold tracking-wider uppercase text-[#FACC15]">
-                  Developed by
-                </div>
-                <div className="text-xs sm:text-sm font-semibold text-white/95 tracking-wide">
-                  ASI/Min Pawan Kr. Choubey
+              <div className="min-w-0">
+                <h1 className="font-display text-xl sm:text-2xl lg:text-[28px] font-extrabold tracking-tight text-white leading-tight">
+                  CISF Medical Claim Portal
+                </h1>
+                <div className="mt-0.5 flex items-center gap-2">
+                  <span className="h-[2px] w-5 bg-[#FFD21F] shrink-0" />
+                  <span className="font-display text-xs sm:text-sm font-bold text-[#FFD21F] tracking-wide">
+                    CISF Unit ASG Nagpur
+                  </span>
                 </div>
               </div>
             </div>
-          </div>
 
-          {/* Golden-Yellow Curved Swoosh Divider */}
-          <div
-            className="h-2.5 sm:h-3 w-full bg-gradient-to-r from-[#EAB308] via-[#FACC15] to-[#D97706]"
-            aria-hidden="true"
-          />
+            {/* Right: Developer Credit + Live Medical Data Timestamp */}
+            <div className="flex flex-col sm:flex-row md:flex-col sm:items-center md:items-end justify-between gap-1.5 md:text-right border-t border-white/10 pt-2.5 md:border-t-0 md:pt-0">
+              <div className="text-xs leading-snug">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-blue-200 block sm:inline md:block sm:mr-1.5">
+                  Developed by
+                </span>
+                <span className="font-semibold text-white">ASI/Min Pawan Kumar Choubey</span>
+              </div>
+
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0C336E] border border-[#FFD21F]/45 text-[11px] sm:text-xs font-semibold text-white tabular-nums self-start sm:self-auto md:self-end">
+                <span
+                  className={`inline-flex items-center gap-1 font-bold ${
+                    isServiceLive
+                      ? 'text-emerald-300'
+                      : analyticsServiceOk === false
+                        ? 'text-amber-300'
+                        : 'text-slate-300'
+                  }`}
+                  title={isServiceLive ? 'Live portal service active' : 'Checking service status'}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      isServiceLive
+                        ? 'bg-[#22C55E]'
+                        : analyticsServiceOk === false
+                          ? 'bg-amber-400'
+                          : 'bg-slate-400'
+                    }`}
+                  />
+                </span>
+                <Clock className="w-3.5 h-3.5 text-[#FFD21F] shrink-0" />
+                <span>
+                  <span className="text-[#FFD21F] font-bold">Medical Data Updated:</span>{' '}
+                  {formatHeaderMedicalUpdatedIst(medicalDataLastUpdated)}
+                </span>
+              </div>
+            </div>
+          </div>
         </div>
 
-        {/* Hero Visual Strip with CISF Personnel, Clinical Center Copy & Medical Graphic */}
-        <div className="relative overflow-hidden bg-gradient-to-r from-[#CFE4F7] via-[#F3F8FE] to-[#D4EAFD] border-b border-slate-200">
-          <div className="max-w-[1400px] mx-auto relative min-h-[145px] sm:min-h-[168px] grid grid-cols-1 md:grid-cols-12 items-center">
-            {/* Left CISF Officer Photo */}
-            <div className="hidden md:block md:col-span-3 h-full relative overflow-hidden">
+        {/* ==================== 2. NAVIGATION BAR ==================== */}
+        <nav
+          aria-label="Primary portal navigation"
+          className="bg-[#061D42] border-t border-white/10 border-b-[3px] border-b-[#FFD21F]"
+        >
+          <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="flex items-center justify-between gap-2 py-2 overflow-x-auto no-scrollbar">
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  onClick={handleBackHome}
+                  aria-current={publicView === 'home' ? 'page' : undefined}
+                  className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs sm:text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    publicView === 'home'
+                      ? 'bg-[#FFD21F] text-[#082653] font-extrabold shadow-2xs'
+                      : 'text-blue-100 hover:text-white hover:bg-white/10 font-semibold'
+                  }`}
+                >
+                  <Home
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      publicView === 'home' ? 'text-[#082653]' : 'text-[#FFD21F]'
+                    }`}
+                  />
+                  <span>Home</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={openAboutView}
+                  aria-current={publicView === 'about' ? 'page' : undefined}
+                  className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs sm:text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    publicView === 'about'
+                      ? 'bg-[#FFD21F] text-[#082653] font-extrabold shadow-2xs'
+                      : 'text-blue-100 hover:text-white hover:bg-white/10 font-semibold'
+                  }`}
+                >
+                  <Info
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      publicView === 'about' ? 'text-[#082653]' : 'text-[#FFD21F]'
+                    }`}
+                  />
+                  <span>About Portal</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setGuideDialogOpen(true)}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-lg text-blue-100 hover:text-white hover:bg-white/10 font-semibold text-xs sm:text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                >
+                  <BookOpen className="w-3.5 h-3.5 shrink-0 text-[#FFD21F]" />
+                  <span>User Guide</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => scrollToTarget('portal-helpline')}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-lg text-blue-100 hover:text-white hover:bg-white/10 font-semibold text-xs sm:text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                >
+                  <Headphones className="w-3.5 h-3.5 shrink-0 text-[#FFD21F]" />
+                  <span>Helpline</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => scrollToTarget('claim-analytics')}
+                className="hidden sm:inline-flex min-h-[36px] px-3 py-1.5 rounded-lg border border-white/20 bg-white/10 hover:bg-white/20 text-white font-semibold text-xs items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+              >
+                <span>Live Claim Statistics</span>
+                <ArrowRight className="w-3.5 h-3.5 text-[#FFD21F]" />
+              </button>
+            </div>
+          </div>
+        </nav>
+      </header>
+
+      {publicView === 'about' ? (
+        <AboutPortalSection onBackHome={handleBackHome} />
+      ) : (
+        <>
+          {/* ==================== 3. HERO BANNER WITH ORIGINAL CISF & MEDICAL IMAGES ==================== */}
+          <section
+            aria-label="Portal Introduction"
+            className="relative overflow-hidden bg-gradient-to-r from-[#082653] via-[#0B3C82] to-[#0759C7] text-white border-b border-blue-950/40"
+          >
+        {/* Subtle ambient lighting glow */}
+        <div
+          className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(255,210,31,0.10)_0%,transparent_65%)]"
+          aria-hidden="true"
+        />
+
+        <div className="max-w-[1400px] mx-auto relative">
+          {/* Mobile (< md): Both original images always visible side-by-side with smooth navy gradient blend */}
+          <div className="md:hidden grid grid-cols-2 h-28 sm:h-32 relative overflow-hidden border-b border-[#FFD21F]/25">
+            <div className="relative h-full overflow-hidden">
               {!guardImgError ? (
                 <img
                   src={guardApronImg}
-                  alt="CISF security officer on airport duty"
+                  alt="CISF personnel standing at airport duty"
                   referrerPolicy="no-referrer"
                   onError={() => setGuardImgError(true)}
-                  className="w-full h-44 object-cover object-top block"
+                  className="w-full h-full object-cover object-top block"
                 />
               ) : (
-                <div className="w-full h-44 bg-gradient-to-br from-[#0F2F5E] to-[#3B82F6] flex items-center justify-center text-white/90">
-                  <Shield className="w-12 h-12" />
+                <div className="w-full h-full bg-[#082653] flex items-center justify-center">
+                  <Shield className="w-8 h-8 text-[#FFD21F]" />
                 </div>
               )}
               <div
-                className="absolute inset-y-0 right-0 w-24 bg-gradient-to-l from-[#F3F8FE] via-[#F3F8FE]/75 to-transparent pointer-events-none"
+                className="absolute inset-0 bg-gradient-to-t from-[#082653]/85 via-[#082653]/20 to-transparent"
                 aria-hidden="true"
               />
             </div>
 
-            {/* Center Banner Message */}
-            <div className="col-span-1 md:col-span-6 px-4 sm:px-6 py-5 sm:py-6 text-center relative z-10">
-              <h2 className="font-display text-xl sm:text-2xl lg:text-[30px] font-extrabold text-[#0A2756] leading-snug text-balance">
-                Secure and Easy Access to
-                <span className="block">Medical Claim Services</span>
-              </h2>
-              <div className="mt-2.5 flex items-center justify-center gap-3">
-                <span className="h-[2px] w-10 sm:w-16 bg-gradient-to-r from-transparent to-[#EAB308]" />
-                <p className="text-sm sm:text-base font-bold italic text-[#0F2F5E]">
-                  Transparency is our priority
-                </p>
-                <span className="h-[2px] w-10 sm:w-16 bg-gradient-to-l from-transparent to-[#EAB308]" />
-              </div>
-            </div>
-
-            {/* Right Medical Stethoscope & Cross Graphic */}
-            <div className="hidden md:block md:col-span-3 h-full relative overflow-hidden">
+            <div className="relative h-full overflow-hidden border-l border-[#FFD21F]/30">
               {!medImgError ? (
                 <img
                   src={medicalHeroImg}
-                  alt="Medical stethoscope and clinical heart care emblem"
+                  alt="Medical stethoscope and healthcare symbols"
                   referrerPolicy="no-referrer"
                   onError={() => setMedImgError(true)}
-                  className="w-full h-44 object-cover object-center block"
+                  className="w-full h-full object-cover object-center block"
                 />
               ) : (
-                <div className="w-full h-44 bg-gradient-to-bl from-[#BAE6FD] to-[#F3F8FE] flex items-center justify-center text-[#0B4D9B]">
-                  <FileSearch className="w-12 h-12" />
+                <div className="w-full h-full bg-[#0759C7] flex items-center justify-center">
+                  <FileCheck2 className="w-8 h-8 text-white" />
                 </div>
               )}
               <div
-                className="absolute inset-y-0 left-0 w-20 bg-gradient-to-r from-[#F3F8FE] via-[#F3F8FE]/75 to-transparent pointer-events-none"
+                className="absolute inset-0 bg-gradient-to-t from-[#082653]/80 via-[#082653]/15 to-transparent"
+                aria-hidden="true"
+              />
+            </div>
+          </div>
+
+          {/* Desktop & Tablet (md+): Left CISF Image | Center Copy | Right Medical Image */}
+          <div className="grid grid-cols-1 md:grid-cols-[190px_1fr_190px] lg:grid-cols-[210px_1fr_210px] xl:grid-cols-[290px_1fr_290px] md:min-h-[214px] lg:min-h-[224px] items-stretch">
+            {/* Left Side: Original CISF Personnel at Airport Image */}
+            <div className="hidden md:block relative overflow-hidden">
+              {!guardImgError ? (
+                <img
+                  src={guardApronImg}
+                  alt="CISF personnel standing at airport duty"
+                  referrerPolicy="no-referrer"
+                  onError={() => setGuardImgError(true)}
+                  className="absolute inset-0 w-full h-full object-cover object-top block"
+                />
+              ) : (
+                <div className="w-full h-full bg-[#082653] flex items-center justify-center">
+                  <Shield className="w-10 h-10 text-[#FFD21F]" />
+                </div>
+              )}
+              <div
+                className="absolute inset-0 bg-gradient-to-r from-[#082653]/15 via-[#082653]/35 to-[#092F6B]"
+                aria-hidden="true"
+              />
+              <div
+                className="absolute inset-y-0 right-0 w-14 bg-gradient-to-l from-[#092F6B] to-transparent"
+                aria-hidden="true"
+              />
+            </div>
+
+            {/* Center: Portal Heading, Supporting Subtitle & 4 Core Service Pillars */}
+            <div className="min-w-0 px-4 sm:px-6 py-4 sm:py-5 flex flex-col justify-center items-center text-center relative z-10 space-y-2.5">
+              <div className="inline-flex items-center gap-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-[#FFD21F]">
+                <span className="inline-flex h-2 w-4 overflow-hidden rounded-[2px] border border-white/35">
+                  <span className="w-1/3 bg-[#FF9933]" />
+                  <span className="w-1/3 bg-white" />
+                  <span className="w-1/3 bg-[#138808]" />
+                </span>
+              </div>
+
+              <h2 className="font-display text-xl sm:text-2xl lg:text-[28px] font-extrabold text-white leading-tight text-balance max-w-xl">
+                Secure, Transparent &amp; Accessible Medical Claim Services
+              </h2>
+
+              <div className="w-16 h-[2px] bg-gradient-to-r from-[#FF9933] via-[#FFD21F] to-[#138808] rounded-full" />
+
+              {/* Four Non-Overlapping Service Pillar Badges */}
+              <div className="w-full max-w-2xl grid grid-cols-2 lg:flex lg:flex-nowrap lg:items-stretch lg:justify-center gap-2.5 pt-1">
+                <div className="min-h-[38px] rounded-lg bg-white/10 border border-white/25 px-3 py-2 flex items-center justify-center gap-2 backdrop-blur-[1px]">
+                  <Eye className="w-4 h-4 text-[#FFD21F] shrink-0" />
+                  <span className="text-[11px] sm:text-xs font-bold text-white whitespace-nowrap">
+                    Transparency
+                  </span>
+                </div>
+                <div className="min-h-[38px] rounded-lg bg-white/10 border border-white/25 px-3 py-2 flex items-center justify-center gap-2 backdrop-blur-[1px]">
+                  <Smartphone className="w-4 h-4 text-[#FFD21F] shrink-0" />
+                  <span className="text-[11px] sm:text-xs font-bold text-white whitespace-nowrap">
+                    Accessibility
+                  </span>
+                </div>
+                <div className="min-h-[38px] rounded-lg bg-white/10 border border-white/25 px-3 py-2 flex items-center justify-center gap-2 backdrop-blur-[1px]">
+                  <ShieldCheck className="w-4 h-4 text-[#FFD21F] shrink-0" />
+                  <span className="text-[11px] sm:text-xs font-bold text-white whitespace-nowrap">
+                    Accountability
+                  </span>
+                </div>
+                <div className="min-h-[38px] rounded-lg bg-white/10 border border-white/25 px-3 py-2 flex items-center justify-center gap-2 backdrop-blur-[1px]">
+                  <UserCheck className="w-4 h-4 text-[#FFD21F] shrink-0" />
+                  <span className="text-[11px] sm:text-xs font-bold text-white whitespace-nowrap">
+                    User Friendly
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Side: Original Medical Stethoscope & Healthcare Image */}
+            <div className="hidden md:block relative overflow-hidden">
+              {!medImgError ? (
+                <img
+                  src={medicalHeroImg}
+                  alt="Medical stethoscope and healthcare symbols"
+                  referrerPolicy="no-referrer"
+                  onError={() => setMedImgError(true)}
+                  className="absolute inset-0 w-full h-full object-cover object-center block"
+                />
+              ) : (
+                <div className="w-full h-full bg-[#0759C7] flex items-center justify-center">
+                  <FileCheck2 className="w-10 h-10 text-white" />
+                </div>
+              )}
+              <div
+                className="absolute inset-0 bg-gradient-to-l from-[#0759C7]/15 via-[#093A85]/40 to-[#093A85]"
+                aria-hidden="true"
+              />
+              <div
+                className="absolute inset-y-0 left-0 w-14 bg-gradient-to-r from-[#093A85] to-transparent"
                 aria-hidden="true"
               />
             </div>
           </div>
         </div>
-      </header>
+
+        {/* Subtle golden bottom accent */}
+        <div
+          className="h-[2px] w-full bg-gradient-to-r from-[#082653] via-[#FFD21F] to-[#0759C7]"
+          aria-hidden="true"
+        />
+      </section>
 
       {/* ==================== MAIN CONTENT ==================== */}
-      <main className="flex-1 max-w-[1400px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
-        {/* SECTION B: FOUR HORIZONTAL SERVICE & LOGIN CARDS */}
-        <section aria-label="Portal Services and Login Options">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 items-stretch">
-            {/* ---------- CARD 1: ADMIN LOGIN ---------- */}
-            <article className="bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow flex flex-col overflow-hidden">
-              <div className="bg-gradient-to-br from-[#1360B5] to-[#0B3E7D] text-white px-5 py-5 border-b-4 border-[#FACC15] flex items-center gap-3.5 min-h-[116px]">
-                <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                  <UserCog className="w-7 h-7 text-white" />
+      <main className="max-w-[1400px] w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-5 sm:pt-5 sm:pb-6 space-y-5">
+        {/* 4. CONTINUOUS FLOATING LATEST PORTAL UPDATES TICKER */}
+        <LatestPortalUpdatesTicker />
+
+        {/* 5, 6, 7 & 8. LIVE MEDICAL CLAIM ANALYTICS (3D PIE + FINANCIAL SUMMARY + COY WRITER PENDING + DETAILED IPD/OPD) */}
+        <MedicalClaimAnalytics onStatusSync={handleAnalyticsStatusSync} />
+
+        {/* 6. HIGHLIGHTED PUBLIC CLAIM STATUS CTA */}
+        <section aria-label="Check Your Medical Claim Status">
+          <div className="relative rounded-2xl bg-gradient-to-r from-[#082653] via-[#0B3C82] to-[#0759C7] text-white px-5 sm:px-8 py-5 sm:py-6 border border-cyan-400/40 shadow-[0_8px_28px_-10px_rgba(7,89,199,0.45)] overflow-hidden">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 sm:gap-6">
+              <div className="flex items-start sm:items-center gap-4">
+                <div className="w-12 h-12 rounded-xl bg-white/15 border border-cyan-300/35 flex items-center justify-center shrink-0">
+                  <Search className="w-6 h-6 text-[#FFD21F]" />
                 </div>
-                <div className="min-w-0">
-                  <h3 className="font-display text-lg font-extrabold leading-tight">
-                    Admin Login
-                  </h3>
-                  <p className="text-xs text-blue-100 mt-1 leading-snug">
-                    Upload &amp; Manage Medical Claim Data
+                <div>
+                  <h2 className="font-display text-lg sm:text-2xl font-extrabold text-white leading-tight">
+                    Check Your Medical Claim Status
+                  </h2>
+                  <p className="mt-1 text-xs sm:text-sm text-blue-100">
+                    Track your medical claim instantly. No login required.
                   </p>
                 </div>
               </div>
 
-              <div className="p-5 flex-1 flex flex-col justify-between gap-5">
-                <ul className="space-y-2.5">
-                  <FeatureChecklistItem text="Upload Excel File" circleClass="bg-[#0B4D9B]" />
-                  <FeatureChecklistItem text="Preview & Import Data" circleClass="bg-[#0B4D9B]" />
-                  <FeatureChecklistItem text="View Import History" circleClass="bg-[#0B4D9B]" />
-                </ul>
+              <button
+                type="button"
+                onClick={() => onOpenClaimStatus?.()}
+                className="min-h-[48px] px-6 py-3 rounded-xl bg-[#FFD21F] hover:bg-[#FACC15] text-[#082653] font-extrabold text-sm sm:text-base transition-colors inline-flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+              >
+                <Search className="w-4 h-4 shrink-0" />
+                <span>Check Claim Status</span>
+                <ArrowRight className="w-4 h-4 shrink-0" />
+              </button>
+            </div>
+          </div>
+        </section>
 
-                <div className="space-y-2">
+        {/* 7. PORTAL ACCESS SECTION (4 EQUAL CARDS) */}
+        <section aria-label="Portal Access">
+          <div className="flex items-center justify-between gap-2 mb-3.5">
+            <h2 className="font-display text-lg sm:text-xl font-extrabold text-[#082653]">
+              Portal Access
+            </h2>
+            <span className="text-xs font-semibold text-slate-500">
+              Select your role to continue
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-5 items-stretch">
+            {/* Card 1: Admin Login */}
+            <article className="bg-white rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all flex flex-col overflow-hidden">
+              <div className="bg-gradient-to-br from-[#0759C7] to-[#082653] text-white p-3.5 sm:p-5 flex-1 flex flex-col justify-between gap-3">
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
+                  <Shield className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm sm:text-lg font-extrabold leading-tight">
+                    Admin Login
+                  </h3>
+                  <p className="text-[11px] sm:text-xs text-blue-100 mt-1 leading-snug">
+                    Authorised Administrator Access
+                  </p>
+                </div>
+              </div>
+              <div className="p-3 sm:p-4 bg-white space-y-2">
+                <button
+                  type="button"
+                  onClick={() => openSignInModal('admin')}
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[#0759C7] hover:bg-[#0546A0] text-white font-bold text-xs sm:text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                >
+                  <LogIn className="w-4 h-4 shrink-0" />
+                  <span>Admin Login</span>
+                </button>
+                {needsInitialAdmin && onOpenAdminSetup && (
                   <button
                     type="button"
-                    onClick={() => openSignInModal('admin')}
-                    className="w-full py-2.5 px-4 rounded-lg bg-[#0B4D9B] hover:bg-[#083B78] text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B4D9B]"
+                    onClick={onOpenAdminSetup}
+                    className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-colors"
                   >
-                    <Shield className="w-4 h-4 shrink-0" />
-                    <span>Admin Login</span>
+                    First-Time Admin Setup
                   </button>
-                  {needsInitialAdmin && onOpenAdminSetup && (
-                    <button
-                      type="button"
-                      onClick={onOpenAdminSetup}
-                      className="w-full py-1.5 px-3 rounded-md text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-colors"
-                    >
-                      First-Time Admin Setup
-                    </button>
-                  )}
-                </div>
+                )}
               </div>
             </article>
 
-            {/* ---------- CARD 2: USER LOGIN ---------- */}
-            <article className="bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow flex flex-col overflow-hidden">
-              <div className="bg-gradient-to-br from-[#1FA94B] to-[#117A34] text-white px-5 py-5 border-b-4 border-[#FACC15] flex items-center gap-3.5 min-h-[116px]">
-                <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                  <UserRound className="w-7 h-7 text-white" />
+            {/* Card 2: User Login */}
+            <article className="bg-white rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all flex flex-col overflow-hidden">
+              <div className="bg-gradient-to-br from-[#16A34A] to-[#15803D] text-white p-3.5 sm:p-5 flex-1 flex flex-col justify-between gap-3">
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
+                  <UserRound className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
                 </div>
-                <div className="min-w-0">
-                  <h3 className="font-display text-lg font-extrabold leading-tight">
+                <div>
+                  <h3 className="font-display text-sm sm:text-lg font-extrabold leading-tight">
                     User Login
                   </h3>
-                  <p className="text-xs text-emerald-50 mt-1 leading-snug">
-                    Access Your Medical Claim Details
+                  <p className="text-[11px] sm:text-xs text-emerald-50 mt-1 leading-snug">
+                    Registered User Access
                   </p>
                 </div>
               </div>
-
-              <div className="p-5 flex-1 flex flex-col justify-between gap-5">
-                <ul className="space-y-2.5">
-                  <FeatureChecklistItem text="View Your Claims" circleClass="bg-[#169B42]" />
-                  <FeatureChecklistItem text="Check Claim Status" circleClass="bg-[#169B42]" />
-                  <FeatureChecklistItem text="Download Details" circleClass="bg-[#169B42]" />
-                </ul>
-
+              <div className="p-3 sm:p-4 bg-white">
                 <button
                   type="button"
                   onClick={() => openSignInModal('user')}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#169B42] hover:bg-[#117A34] text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#169B42]"
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white font-bold text-xs sm:text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
                   <LogIn className="w-4 h-4 shrink-0" />
-                  <span>Login</span>
+                  <span>User Login</span>
                 </button>
               </div>
             </article>
 
-            {/* ---------- CARD 3: CHECK YOUR MEDICAL CLAIM STATUS ---------- */}
-            <article className="bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow flex flex-col overflow-hidden">
-              <div className="bg-gradient-to-br from-[#7824B2] to-[#4E1478] text-white px-5 py-4 border-b-4 border-[#C4B5FD] flex items-center gap-3.5 min-h-[116px]">
-                <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                  <FileSearch className="w-7 h-7 text-white" />
+            {/* Card 3: Writer Login */}
+            <article className="bg-white rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all flex flex-col overflow-hidden">
+              <div className="bg-gradient-to-br from-[#7C3AED] to-[#5B21B6] text-white p-3.5 sm:p-5 flex-1 flex flex-col justify-between gap-3">
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
+                  <SquarePen className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
                 </div>
-                <div className="min-w-0">
-                  <h3 className="font-display text-[17px] font-extrabold leading-tight">
-                    Check Your Medical Claim Status
-                  </h3>
-                  <p className="text-xs text-purple-100 mt-1 leading-snug">
-                    Verify with CISF No. &amp; Account No.
-                  </p>
-                </div>
-              </div>
-
-              <div className="p-5 flex-1 flex flex-col justify-between gap-5">
-                <ul className="space-y-2.5">
-                  <FeatureChecklistItem text="Enter Your Details" circleClass="bg-[#671E99]" />
-                  <FeatureChecklistItem text="View Claim Summary" circleClass="bg-[#671E99]" />
-                  <FeatureChecklistItem text="Check Individual Claims" circleClass="bg-[#671E99]" />
-                </ul>
-
-                <button
-                  type="button"
-                  onClick={() => onOpenClaimStatus?.()}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#671E99] hover:bg-[#51157A] text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#671E99]"
-                >
-                  <Search className="w-4 h-4 shrink-0" />
-                  <span>Check Status</span>
-                </button>
-              </div>
-            </article>
-
-            {/* ---------- CARD 4: WRITER LOGIN ---------- */}
-            <article className="bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow flex flex-col overflow-hidden">
-              <div className="bg-gradient-to-br from-[#FB920B] to-[#D96802] text-white px-5 py-4 flex items-center gap-3.5 min-h-[92px]">
-                <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                  <SquarePen className="w-7 h-7 text-white" />
-                </div>
-                <div className="min-w-0">
-                  <h3 className="font-display text-lg font-extrabold leading-tight">
+                <div>
+                  <h3 className="font-display text-sm sm:text-lg font-extrabold leading-tight">
                     Writer Login
                   </h3>
-                  <p className="text-xs font-medium text-amber-50 mt-0.5">
-                    Company Writer Access
+                  <p className="text-[11px] sm:text-xs text-purple-100 mt-1 leading-snug">
+                    Company / Unit Writer Access
                   </p>
                 </div>
               </div>
-
-              <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-                <ul className="space-y-2.5">
-                  <FeatureChecklistItem
-                    text="Receive Personnel Medical Bills"
-                    circleClass="bg-[#E07A06]"
-                  />
-                  <FeatureChecklistItem
-                    text="Fill & Manage Claim Details"
-                    circleClass="bg-[#E07A06]"
-                  />
-                  <FeatureChecklistItem
-                    text="Forward to Unit Administration"
-                    circleClass="bg-[#E07A06]"
-                  />
-                </ul>
-
+              <div className="p-3 sm:p-4 bg-white">
                 <button
                   type="button"
                   onClick={() => openSignInModal('writer')}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#D96802] hover:bg-[#B45309] text-white font-bold text-sm transition-colors flex items-center justify-center gap-2 whitespace-nowrap shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D96802]"
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-bold text-xs sm:text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
                   <LogIn className="w-4 h-4 shrink-0" />
                   <span>Writer Login</span>
                 </button>
               </div>
             </article>
-          </div>
-        </section>
 
-        {/* SECTION B1: COY WRITERS HORIZONTAL CONTACT TICKER */}
-        <CoyWriterContactsTicker localWritersFallback={localWritersFallback} />
-
-        {/* SECTION C: NEW USER REGISTRATION BANNER */}
-        <section aria-label="New User Registration">
-          <div className="rounded-2xl bg-gradient-to-r from-[#0A6C86] via-[#1086A3] to-[#129CBE] text-white px-6 py-5 shadow-md">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-              {/* Left Registration Title & Lead */}
-              <div className="flex items-start sm:items-center gap-4">
-                <div className="w-12 h-12 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
-                  <UserCog className="w-7 h-7 text-white" />
+            {/* Card 4: New User Registration */}
+            <article className="bg-white rounded-2xl border border-slate-200/90 shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all flex flex-col overflow-hidden">
+              <div className="bg-gradient-to-br from-[#F59E0B] to-[#D97706] text-white p-3.5 sm:p-5 flex-1 flex flex-col justify-between gap-3">
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl bg-white/20 border border-white/25 flex items-center justify-center shrink-0">
+                  <UserPlus className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
                 </div>
                 <div>
-                  <h3 className="font-display text-xl sm:text-2xl font-extrabold leading-tight">
+                  <h3 className="font-display text-sm sm:text-lg font-extrabold leading-tight">
                     New User Registration
                   </h3>
-                  <p className="text-xs sm:text-sm text-cyan-50 mt-1">
-                    New to the portal? Register here as a User or Company Writer
+                  <p className="text-[11px] sm:text-xs text-amber-50 mt-1 leading-snug">
+                    Register as User or Writer
                   </p>
                 </div>
               </div>
-
-              {/* Center Registration Checklist */}
-              <div className="flex items-center gap-4 lg:border-l lg:border-white/25 lg:pl-6">
-                <ClipboardList className="w-9 h-9 text-cyan-100 shrink-0 hidden sm:block" />
-                <ul className="space-y-1.5 text-xs sm:text-sm font-medium text-white">
-                  <li className="flex items-center gap-2">
-                    <span className="w-4 h-4 rounded-full bg-white text-[#0B748F] flex items-center justify-center shrink-0">
-                      <Check className="w-2.5 h-2.5 stroke-[3]" />
-                    </span>
-                    <span>Create New Account</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <span className="w-4 h-4 rounded-full bg-white text-[#0B748F] flex items-center justify-center shrink-0">
-                      <Check className="w-2.5 h-2.5 stroke-[3]" />
-                    </span>
-                    <span>Register Your Details</span>
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <span className="w-4 h-4 rounded-full bg-white text-[#0B748F] flex items-center justify-center shrink-0">
-                      <Check className="w-2.5 h-2.5 stroke-[3]" />
-                    </span>
-                    <span>Get Access to Claims Portal</span>
-                  </li>
-                </ul>
-              </div>
-
-              {/* Right CTA Button */}
-              <div className="lg:border-l lg:border-white/25 lg:pl-6 shrink-0">
+              <div className="p-3 sm:p-4 bg-white">
                 <button
                   type="button"
                   onClick={onOpenRegister}
-                  className="w-full sm:w-auto px-6 py-3 rounded-xl bg-white hover:bg-slate-50 text-[#0A6C86] font-extrabold text-sm sm:text-base transition-colors flex items-center justify-center gap-2 whitespace-nowrap shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white font-bold text-xs sm:text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
+                  <UserPlus className="w-4 h-4 shrink-0" />
                   <span>Register Now</span>
-                  <ArrowRight className="w-4 h-4 shrink-0" />
                 </button>
               </div>
-            </div>
+            </article>
           </div>
         </section>
 
-        {/* SECTION C2: LIVE MEDICAL CLAIM ANALYTICS (AGGREGATE REGISTER STATS) */}
-        <MedicalClaimAnalytics />
-
-        {/* SECTION D: DEVELOPER INFORMATION & TECHNICAL SUPPORT */}
-        <section aria-label="Developer Information and Technical Support">
-          <div className="rounded-2xl bg-gradient-to-r from-[#0B2347] via-[#102E5C] to-[#0B2347] text-white px-6 py-4 shadow-md">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center">
-              {/* Left Developer Credit */}
-              <div className="flex items-center gap-3.5">
-                <div className="w-10 h-10 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
-                  <Code2 className="w-6 h-6 text-[#FACC15]" />
+        {/* 8. PUBLIC INFORMATION LINKS */}
+        <section aria-label="Public Information">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <button
+              type="button"
+              onClick={openAboutView}
+              className="rounded-xl bg-white border border-slate-200/90 hover:border-[#0759C7]/45 hover:bg-[#F8FBFF] p-4 text-left transition-all flex items-center gap-3.5 group cursor-pointer"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[#F0F6FC] text-[#0759C7] border border-blue-200/80 flex items-center justify-center shrink-0">
+                <Info className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-extrabold text-[#082653] group-hover:text-[#0759C7]">
+                  About Portal
                 </div>
-                <div className="min-w-0">
-                  <div className="text-[11px] font-bold tracking-wider text-[#FACC15] uppercase">
-                    DESIGNED &amp; DEVELOPED BY
-                  </div>
-                  <div className="text-sm sm:text-[15px] font-bold text-white leading-snug">
-                    ASI/Min Pawan Kr. Choubey, CISF Unit ASG Nagpur
-                  </div>
+                <div className="text-xs text-slate-600 truncate">
+                  Unit ASG Nagpur medical reimbursement overview
                 </div>
               </div>
+              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#0759C7] shrink-0" />
+            </button>
 
-              {/* Center Technical Support Contact */}
-              <div className="flex items-center md:justify-center gap-3 md:border-l md:border-white/20 md:pl-4">
-                <div className="w-9 h-9 rounded-full bg-[#FACC15] text-[#0B2347] flex items-center justify-center shrink-0">
-                  <Phone className="w-4 h-4 fill-current" />
+            <button
+              type="button"
+              onClick={() => setGuideDialogOpen(true)}
+              className="rounded-xl bg-white border border-slate-200/90 hover:border-[#0759C7]/45 hover:bg-[#F8FBFF] p-4 text-left transition-all flex items-center gap-3.5 group cursor-pointer"
+            >
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 text-[#16A34A] border border-emerald-200/80 flex items-center justify-center shrink-0">
+                <BookOpen className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-extrabold text-[#082653] group-hover:text-[#16A34A]">
+                  User Guide
                 </div>
-                <div>
-                  <a
-                    href="tel:+917021257563"
-                    className="text-base sm:text-lg font-extrabold text-white hover:text-[#FACC15] transition-colors tabular-nums"
-                  >
-                    +91 7021257563
-                  </a>
-                  <div className="text-xs text-slate-300">
-                    For Technical Support &amp; Assistance
-                  </div>
+                <div className="text-xs text-slate-600 truncate">
+                  Step-by-step claim status &amp; portal guide
                 </div>
               </div>
-
-              {/* Right Motto */}
-              <div className="md:border-l md:border-white/20 md:pl-4 md:text-right">
-                <p className="text-base sm:text-lg font-semibold italic text-white/95">
-                  Together for Better Service
-                </p>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
-
-      {/* ==================== SECTION E: BOTTOM FOOTER ==================== */}
-      <footer className="mt-auto">
-        <div
-          className="h-1.5 w-full bg-gradient-to-r from-[#FF9933] via-[#FACC15] to-[#138808]"
-          aria-hidden="true"
-        />
-        <div className="bg-[#071833] text-white py-3.5 px-4 sm:px-6 lg:px-8">
-          <div className="max-w-[1400px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-xs sm:text-sm font-semibold">
-            <div className="flex items-center gap-2">
-              <MapPin className="w-4 h-4 text-[#FACC15] shrink-0" />
-              <span>CISF Unit ASG Nagpur</span>
-            </div>
-
-            <div className="hidden sm:block h-4 w-px bg-white/25" aria-hidden="true" />
+              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#16A34A] shrink-0" />
+            </button>
 
             <a
               href="tel:+917021257563"
-              className="flex items-center gap-2 hover:text-[#FACC15] transition-colors tabular-nums"
+              className="rounded-xl bg-white border border-slate-200/90 hover:border-[#0759C7]/45 hover:bg-[#F8FBFF] p-4 text-left transition-all flex items-center gap-3.5 group"
             >
-              <Phone className="w-4 h-4 text-[#FACC15] shrink-0" />
-              <span>+91 7021257563</span>
+              <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 border border-amber-200/80 flex items-center justify-center shrink-0">
+                <Phone className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-display text-sm font-extrabold text-[#082653] group-hover:text-[#0759C7]">
+                  Helpline &amp; Support
+                </div>
+                <div className="text-xs font-bold text-[#0759C7] tabular-nums">
+                  +91 7021257563
+                </div>
+              </div>
+              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#0759C7] shrink-0" />
             </a>
+          </div>
+        </section>
 
-            <div className="hidden sm:block h-4 w-px bg-white/25" aria-hidden="true" />
+        {/* 9. COY WRITER CONTACT TICKER */}
+        <CoyWriterContactsTicker localWritersFallback={localWritersFallback} />
+      </main>
+        </>
+      )}
 
-            <div className="flex items-center gap-3">
-              <span className="italic text-white/95">Serving the Nation with Pride</span>
-              <IndianTricolourSvg />
+      {/* ==================== 10. PREMIUM FOOTER ==================== */}
+      <footer className="mt-auto bg-[#082653] text-white">
+        <div
+          className="h-1.5 w-full bg-gradient-to-r from-[#FF9933] via-white to-[#138808]"
+          aria-hidden="true"
+        />
+        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-5">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-center text-xs sm:text-sm">
+            {/* Brand & Motto */}
+            <div className="space-y-1">
+              <div className="font-display text-sm sm:text-base font-extrabold text-white">
+                CISF Medical Claim Portal
+              </div>
+              <div className="text-xs font-semibold text-[#FFD21F]">
+                Safe • Secure • Transparent
+              </div>
+              <div className="text-xs text-blue-200 flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-[#FFD21F] shrink-0" />
+                <span>CISF Unit ASG Nagpur</span>
+              </div>
+            </div>
+
+            {/* Developer Credit */}
+            <div className="md:border-x md:border-white/15 md:px-5 space-y-1">
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#FFD21F]">
+                <Code2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Designed &amp; Developed by</span>
+              </div>
+              <div className="font-bold text-white">ASI/Min Pawan Kumar Choubey</div>
+              <div className="text-xs text-blue-200 italic">Together for Better Service</div>
+            </div>
+
+            {/* Support & Tricolour */}
+            <div className="flex flex-col md:items-end gap-1.5">
+              <a
+                href="tel:+917021257563"
+                className="inline-flex items-center gap-2 font-extrabold text-white hover:text-[#FFD21F] transition-colors tabular-nums"
+              >
+                <Phone className="w-4 h-4 text-[#FFD21F] shrink-0" />
+                <span>+91 7021257563</span>
+              </a>
+              <span className="text-xs text-blue-200">
+                Unit Medical Claim Section Support
+              </span>
+              <div className="pt-0.5 flex items-center gap-2.5">
+                <span className="text-xs italic text-white/90">Serving the Nation with Pride</span>
+                <IndianTricolourSvg />
+              </div>
             </div>
           </div>
         </div>
       </footer>
+
+      {/* ==================== USER GUIDE MODAL ==================== */}
+      {guideDialogOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setGuideDialogOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="public-info-modal-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden"
+          >
+            <div className="bg-gradient-to-r from-[#082653] to-[#0759C7] px-5 py-4 text-white border-b-[3px] border-[#FFD21F] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <BookOpen className="w-5 h-5 text-[#FFD21F]" />
+                <h2 id="public-info-modal-title" className="font-display text-base sm:text-lg font-extrabold">
+                  Portal User Guide
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGuideDialogOpen(false)}
+                aria-label="Close dialog"
+                className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 sm:p-6 space-y-4 text-sm text-slate-700 max-h-[80vh] overflow-y-auto">
+              <div className="space-y-2.5 text-xs sm:text-sm">
+                <div className="rounded-xl border border-slate-200 bg-[#F0F6FC] p-3">
+                  <div className="font-bold text-[#082653]">1. Check Claim Status (No Login Required)</div>
+                  <p className="text-slate-600 mt-0.5">
+                    Click <strong>Check Claim Status</strong> on the homepage and enter your 9-digit
+                    CISF Number along with the last 4 digits of your registered bank account.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-[#F8FBFF] p-3">
+                  <div className="font-bold text-[#082653]">2. Role-Based Portal Access</div>
+                  <p className="text-slate-600 mt-0.5">
+                    Use <strong>Admin Login</strong>, <strong>User Login</strong>, or{' '}
+                    <strong>Writer Login</strong> with approved credentials, or apply via{' '}
+                    <strong>New User Registration</strong>.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Workflow Walkthrough Video
+                </div>
+                <video
+                  controls
+                  preload="metadata"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-950"
+                  src="/user-workflow-guide.mp4"
+                >
+                  Your browser does not support video playback.
+                </video>
+              </div>
+
+              <div className="pt-2 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setGuideDialogOpen(false)}
+                  className="px-4 py-2 rounded-lg bg-[#082653] hover:bg-[#0759C7] text-white text-xs font-bold transition-colors"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ==================== SIGN-IN MODAL (ADMIN, USER & WRITER LOGIN) ==================== */}
       {signInMode && (
@@ -964,18 +1218,18 @@ export function LoginScreen({
           >
             {/* Modal Header */}
             <div
-              className={`px-6 py-4 text-white flex items-center justify-between gap-3 border-b-4 border-[#FACC15] ${
+              className={`px-6 py-4 text-white flex items-center justify-between gap-3 border-b-4 border-[#FFD21F] ${
                 signInMode === 'admin'
-                  ? 'bg-gradient-to-r from-[#1360B5] to-[#0B3E7D]'
+                  ? 'bg-gradient-to-r from-[#0759C7] to-[#082653]'
                   : signInMode === 'writer'
-                    ? 'bg-gradient-to-r from-[#FB920B] to-[#D96802]'
-                    : 'bg-gradient-to-r from-[#1FA94B] to-[#117A34]'
+                    ? 'bg-gradient-to-r from-[#7C3AED] to-[#5B21B6]'
+                    : 'bg-gradient-to-r from-[#16A34A] to-[#15803D]'
               }`}
             >
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
                   {signInMode === 'admin' ? (
-                    <UserCog className="w-5 h-5" />
+                    <Shield className="w-5 h-5" />
                   ) : signInMode === 'writer' ? (
                     <SquarePen className="w-5 h-5" />
                   ) : (
@@ -1029,7 +1283,7 @@ export function LoginScreen({
                     required
                     autoFocus
                     autoComplete="username"
-                    className="w-full pl-10 pr-4 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900"
+                    className="w-full pl-10 pr-4 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0759C7] focus:border-[#0759C7] outline-none text-slate-900"
                   />
                 </div>
               </div>
@@ -1051,7 +1305,7 @@ export function LoginScreen({
                     placeholder="Enter password"
                     required
                     autoComplete="current-password"
-                    className="w-full pl-10 pr-11 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-600 focus:border-blue-600 outline-none text-slate-900"
+                    className="w-full pl-10 pr-11 py-2.5 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0759C7] focus:border-[#0759C7] outline-none text-slate-900"
                   />
                   <button
                     type="button"
@@ -1070,7 +1324,7 @@ export function LoginScreen({
                     type="checkbox"
                     checked={rememberMe}
                     onChange={(e) => setRememberMe(e.target.checked)}
-                    className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    className="rounded border-slate-300 text-[#0759C7] focus:ring-[#0759C7]"
                   />
                   <span>Remember me</span>
                 </label>
@@ -1081,7 +1335,7 @@ export function LoginScreen({
                     setSignInMode(null);
                     onOpenForgot(currentMode);
                   }}
-                  className="text-sm font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
+                  className="text-sm font-medium text-[#0759C7] hover:underline whitespace-nowrap shrink-0"
                 >
                   Forgot password?
                 </button>
@@ -1139,10 +1393,10 @@ export function LoginScreen({
                 disabled={submitting}
                 className={`w-full py-2.5 px-4 rounded-lg text-sm font-semibold text-white transition-colors flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-60 ${
                   signInMode === 'admin'
-                    ? 'bg-[#0B4D9B] hover:bg-[#083B78]'
+                    ? 'bg-[#0759C7] hover:bg-[#0546A0]'
                     : signInMode === 'writer'
-                      ? 'bg-[#D96802] hover:bg-[#B45309]'
-                      : 'bg-[#169B42] hover:bg-[#117A34]'
+                      ? 'bg-[#7C3AED] hover:bg-[#6D28D9]'
+                      : 'bg-[#16A34A] hover:bg-[#15803D]'
                 }`}
               >
                 <LogIn className="w-4 h-4 shrink-0" />
@@ -1158,7 +1412,7 @@ export function LoginScreen({
                   }}
                   className="w-full border border-slate-300 hover:bg-slate-50 text-slate-800 py-2 px-4 rounded-lg text-xs font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
                 >
-                  <UserPlus className="w-4 h-4 text-[#0B748F]" />
+                  <UserPlus className="w-4 h-4 text-[#0759C7]" />
                   <span>New User? Register Account</span>
                 </button>
 

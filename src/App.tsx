@@ -22,6 +22,7 @@ import {
   LogIn,
   LogOut,
   MapPin,
+  Megaphone,
   Menu,
   Plus,
   Search,
@@ -82,6 +83,7 @@ import {
   type MonitoringSubPage,
   PortalMonitoringPage,
 } from './components/PortalMonitoringPage';
+import { PortalUpdatesAdminPage } from './components/PortalUpdatesAdminPage';
 import { RateMasterPage } from './components/RateMasterPage';
 import { ToastContainer } from './components/ToastContainer';
 import { UnitMedicalClaimStatusPage } from './components/UnitMedicalClaimStatusPage';
@@ -265,6 +267,10 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGr
     title: 'Visitor Location Analytics',
     subtitle: 'Privacy-friendly approximate location analytics for public homepage visits (5-day IST retention)',
   },
+  portalUpdates: {
+    title: 'Portal Updates',
+    subtitle: 'Create, review, approve, and publish public homepage update announcements',
+  },
 };
 
 function getUserBreadcrumbGroup(page: AppPage): string | undefined {
@@ -316,6 +322,7 @@ function getAdminBreadcrumbGroup(page: AppPage): string | undefined {
     case 'adminSettings':
     case 'auditLog':
     case 'loginHistory':
+    case 'portalUpdates':
       return 'SYSTEM ADMINISTRATION';
     case 'unitMedicalClaimStatus':
       return 'MONITORING';
@@ -3937,6 +3944,17 @@ export default function App() {
                   Login History
                 </span>
               </button>
+              <button
+                type="button"
+                title="Portal Updates"
+                onClick={() => handleNavigate('portalUpdates')}
+                className={navItemClass('portalUpdates')}
+              >
+                <Megaphone className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Portal Updates
+                </span>
+              </button>
 
               {currentUser.status === 'active' && (
                 <>
@@ -4676,6 +4694,16 @@ export default function App() {
                     supabaseEnabled={supabaseEnabled}
                     sbFetch={sbFetch}
                     onNavigate={handleNavigate}
+                    onToast={addToast}
+                  />
+                )}
+
+              {isAdmin &&
+                activePage === 'portalUpdates' &&
+                isAuthorizedPageForUser('portalUpdates', currentUser) && (
+                  <PortalUpdatesAdminPage
+                    supabaseEnabled={supabaseEnabled}
+                    sbFetch={sbFetch}
                     onToast={addToast}
                   />
                 )}

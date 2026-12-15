@@ -41,6 +41,7 @@ export const ADMIN_ONLY_PAGES_LIST: readonly AppPage[] = [
   'monitoringSecurityLogs',
   'monitoringMisReports',
   'monitoringVisitorLocations',
+  'portalUpdates',
 ];
 
 export const USER_STAFF_PAGES: readonly AppPage[] = [
@@ -165,6 +166,7 @@ const ROUTE_ALIAS_TO_PAGE: Record<string, AppPage> = {
   monitoringmisreports: 'monitoringMisReports',
   monitoringvisitorlocations: 'monitoringVisitorLocations',
   visitorlocations: 'monitoringVisitorLocations',
+  portalupdates: 'portalUpdates',
   myprofile: 'myProfile',
   accountsettings: 'accountSettings',
 };
