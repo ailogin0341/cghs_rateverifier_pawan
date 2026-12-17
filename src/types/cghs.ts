@@ -335,7 +335,8 @@ export type AppPage =
   | 'monitoringSecurityLogs'
   | 'monitoringMisReports'
   | 'monitoringVisitorLocations'
-  | 'portalUpdates';
+  | 'portalUpdates'
+  | 'medicalForms';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -1098,4 +1099,27 @@ export interface AdminPortalUpdateItem {
   createdAt: string;
   updatedAt: string;
 }
+
+export type MedicalClaimFormStatus = 'draft' | 'published';
+
+export interface PublicMedicalClaimFormItem {
+  id: string;
+  title: string;
+  description: string;
+  fileName: string;
+  fileSizeBytes: number;
+  version: number;
+  downloadCount: number;
+  publishedAt: string | null;
+  updatedAt: string;
+}
+
+export interface AdminMedicalClaimFormItem extends PublicMedicalClaimFormItem {
+  status: MedicalClaimFormStatus;
+  displayOrder: number;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string;
+}
+
 

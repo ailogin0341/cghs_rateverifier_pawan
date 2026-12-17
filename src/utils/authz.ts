@@ -42,6 +42,7 @@ export const ADMIN_ONLY_PAGES_LIST: readonly AppPage[] = [
   'monitoringMisReports',
   'monitoringVisitorLocations',
   'portalUpdates',
+  'medicalForms',
 ];
 
 export const USER_STAFF_PAGES: readonly AppPage[] = [
@@ -167,11 +168,13 @@ const ROUTE_ALIAS_TO_PAGE: Record<string, AppPage> = {
   monitoringvisitorlocations: 'monitoringVisitorLocations',
   visitorlocations: 'monitoringVisitorLocations',
   portalupdates: 'portalUpdates',
+  medicalforms: 'medicalForms',
+  medicalformsdownloads: 'medicalForms',
   myprofile: 'myProfile',
   accountsettings: 'accountSettings',
 };
 
-const PUBLIC_PATHS = new Set(['', '/', '/claim-status', '/mobile', '/pair']);
+const PUBLIC_PATHS = new Set(['', '/', '/about', '/user-guide', '/claim-status', '/mobile', '/pair']);
 
 export function extractRequestedAppPageFromLocation(loc: {
   pathname: string;

@@ -144,7 +144,7 @@ export function LatestPortalUpdatesTicker({ previewUpdates }: LatestPortalUpdate
           className="inline-flex items-center whitespace-nowrap shrink-0 text-xs sm:text-[13px]"
         >
           <span className="inline-flex items-center gap-2">
-            {item.isNew && (
+            {item.isNew && !/^new\b/i.test(item.title) && (
               <span className="cisf-new-badge-blink inline-flex items-center px-1.5 py-0.5 rounded bg-[#FFD21F] text-[#082653] text-[9px] sm:text-[10px] font-extrabold tracking-wider uppercase leading-none shrink-0">
                 NEW
               </span>

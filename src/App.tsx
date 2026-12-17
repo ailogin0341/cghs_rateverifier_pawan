@@ -12,6 +12,7 @@ import {
   Clock,
   Cog,
   FileCheck2,
+  FileDown,
   FileSpreadsheet,
   FileText,
   FolderOpen,
@@ -58,6 +59,7 @@ import {
   RegisterWriterPayload,
   SessionWarningModal,
 } from './components/AuthModals';
+import { applyDocumentSeo } from './utils/seo';
 import {
   AdminRecoveryOtpRequestResult,
   AdminRecoveryResetPasswordResult,
@@ -76,6 +78,7 @@ import {
 } from './components/ForwardedApplicationsPage';
 import { LoginScreen } from './components/LoginScreen';
 import { MasterImportPage } from './components/MasterImportPage';
+import { MedicalFormsAdminPage } from './components/MedicalFormsAdminPage';
 import { MobileScannerPage } from './components/MobileScannerPage';
 import { AuditDraft, NewAuditPage } from './components/NewAuditPage';
 import { NominalRollUploadPage } from './components/NominalRollUploadPage';
@@ -271,6 +274,10 @@ const PAGE_META: Record<AppPage, { title: string; subtitle: string; breadcrumbGr
     title: 'Portal Updates',
     subtitle: 'Create, review, approve, and publish public homepage update announcements',
   },
+  medicalForms: {
+    title: 'Medical Forms & Downloads',
+    subtitle: 'Upload, preview, publish, replace, and manage blank PDF medical claim forms',
+  },
 };
 
 function getUserBreadcrumbGroup(page: AppPage): string | undefined {
@@ -323,6 +330,7 @@ function getAdminBreadcrumbGroup(page: AppPage): string | undefined {
     case 'auditLog':
     case 'loginHistory':
     case 'portalUpdates':
+    case 'medicalForms':
       return 'SYSTEM ADMINISTRATION';
     case 'unitMedicalClaimStatus':
       return 'MONITORING';
@@ -3099,6 +3107,29 @@ export default function App() {
     }
   }, []);
 
+  useEffect(() => {
+    if (mobileParams) {
+      applyDocumentSeo({
+        title: 'Mobile Document Scanner — CISF Unit ASG Nagpur',
+        robots: 'noindex, nofollow',
+      });
+      return;
+    }
+    if (claimPortalOpen) {
+      applyDocumentSeo({
+        title: 'Check Claim Status — CISF Unit ASG Nagpur',
+        robots: 'noindex, nofollow',
+      });
+      return;
+    }
+    if (currentUser) {
+      applyDocumentSeo({
+        title: 'Secure Workspace — CISF Medical Claim Portal',
+        robots: 'noindex, nofollow',
+      });
+    }
+  }, [mobileParams, claimPortalOpen, currentUser]);
+
   if (mobileParams) {
     return <MobileScannerPage sessionId={mobileParams.sessionId} token={mobileParams.token} />;
   }
@@ -3153,6 +3184,14 @@ export default function App() {
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
         <LoginScreen
           needsInitialAdmin={supabaseEnabled && needsInitialAdmin}
+          hasPrivateModalOpen={
+            forgotOpen ||
+            recoveryOpen ||
+            regChoiceOpen ||
+            registerOpen ||
+            writerRegisterOpen ||
+            adminSetupOpen
+          }
           localWritersFallback={localWritersFallback}
           onLogin={handleLogin}
           onOpenForgot={(mode) => {
@@ -3955,6 +3994,17 @@ export default function App() {
                   Portal Updates
                 </span>
               </button>
+              <button
+                type="button"
+                title="Medical Forms & Downloads"
+                onClick={() => handleNavigate('medicalForms')}
+                className={navItemClass('medicalForms')}
+              >
+                <FileDown className="w-4 h-4 shrink-0" />
+                <span className={`truncate ${sidebarCollapsed ? 'md:hidden' : ''}`}>
+                  Medical Forms &amp; Downloads
+                </span>
+              </button>
 
               {currentUser.status === 'active' && (
                 <>
@@ -4702,6 +4752,16 @@ export default function App() {
                 activePage === 'portalUpdates' &&
                 isAuthorizedPageForUser('portalUpdates', currentUser) && (
                   <PortalUpdatesAdminPage
+                    supabaseEnabled={supabaseEnabled}
+                    sbFetch={sbFetch}
+                    onToast={addToast}
+                  />
+                )}
+
+              {isAdmin &&
+                activePage === 'medicalForms' &&
+                isAuthorizedPageForUser('medicalForms', currentUser) && (
+                  <MedicalFormsAdminPage
                     supabaseEnabled={supabaseEnabled}
                     sbFetch={sbFetch}
                     onToast={addToast}

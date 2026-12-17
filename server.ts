@@ -376,8 +376,23 @@ export function createApp(options: CreateAppOptions = {}) {
   app.disable('x-powered-by');
   app.set('trust proxy', true);
 
-  // Security headers across all HTML and API responses (iframe-preview compatible)
+  // Security & search-crawler indexing headers across HTML and API responses
   app.use((req: Request, res: Response, next: NextFunction) => {
+    const reqPath = (req.path || '').toLowerCase().replace(/\/+$/, '') || '/';
+    if (
+      reqPath === '/api' ||
+      reqPath.startsWith('/api/') ||
+      reqPath === '/claim-status' ||
+      reqPath === '/mobile' ||
+      reqPath === '/pair' ||
+      req.query?.claimStatus === '1'
+    ) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    } else if (reqPath === '/robots.txt') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    } else if (reqPath === '/sitemap.xml') {
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
@@ -422,6 +437,8 @@ export function createApp(options: CreateAppOptions = {}) {
       p === '/mobilescanserver.ts' ||
       p === '/systemscanserver.ts' ||
       p === '/portalmonitoringserver.ts' ||
+      p === '/portalupdatesserver.ts' ||
+      p === '/medicalformsserver.ts' ||
       p === '/visitorlocationserver.ts' ||
       p === '/supabase_schema.sql' ||
       p === '/walkthrough.md' ||

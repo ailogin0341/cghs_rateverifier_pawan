@@ -7,6 +7,7 @@ import {
   registerPostResetSessionId,
 } from './adminRecoveryServer.ts';
 import { attachClaimPortalServer } from './claimPortalServer.ts';
+import { attachMedicalFormsServer } from './medicalFormsServer.ts';
 import { attachNominalRollServer, lookupNominalRollEntry } from './nominalRollServer.ts';
 import { attachPortalMonitoringServer } from './portalMonitoringServer.ts';
 import { attachPortalUpdatesServer } from './portalUpdatesServer.ts';
@@ -6444,6 +6445,33 @@ export function attachSupabaseServer(app: Express) {
   });
 
   attachPortalUpdatesServer(app, {
+    getSupabaseEnv,
+    createAdminClient,
+    requireSupabaseAuth,
+    requireAdminRole,
+    setNoStore: (_req: Request, res: Response, next: NextFunction) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      next();
+    },
+    logAdminAudit: async ({ actorUsername, action, details }) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) return;
+      try {
+        await admin.from('audit_logs').insert({
+          username: actorUsername,
+          action,
+          details,
+          device: 'Web Browser',
+        });
+      } catch {
+        // Ignore audit insert failure
+      }
+    },
+  });
+
+  attachMedicalFormsServer(app, {
     getSupabaseEnv,
     createAdminClient,
     requireSupabaseAuth,

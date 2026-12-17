@@ -10,6 +10,7 @@ import {
   Code2,
   Compass,
   Eye,
+  FileDown,
   Handshake,
   IndianRupee,
   Info,
@@ -195,6 +196,16 @@ const KEY_FEATURES: FeatureItem[] = [
     accentText: 'text-[#0759C7]',
     accentBorder: 'border-blue-200/80',
   },
+  {
+    num: '15',
+    title: 'Online Medical Claim Form Download',
+    description:
+      'Enables CISF personnel to download medical claim forms directly from the portal without repeatedly visiting the Accounts Section or Company Office.',
+    icon: FileDown,
+    accentBg: 'bg-emerald-50',
+    accentText: 'text-[#16A34A]',
+    accentBorder: 'border-emerald-200/80',
+  },
 ];
 
 const PERSONNEL_BENEFITS: string[] = [
@@ -253,8 +264,8 @@ const CORE_VALUES: Array<{
 ];
 
 const IMPORTANT_NOTES: string[] = [
-  'This portal is intended for medical claim status tracking, information sharing and administrative monitoring.',
-  'The information displayed is based on the latest available medical claim records.',
+  'This portal (CGHS Rate Verifier Pawan / CISF Medical Reimbursement Portal) is specifically designed as a unit-level digital initiative for CISF Unit ASG Nagpur and is not the official nationwide CISF or CGHS website.',
+  'The information displayed is based on the latest available unit medical claim records and helps personnel check CISF Nagpur medical claim status and perform CISF medical claim form download.',
   'The portal does not replace the prescribed procedure for submission, verification, sanction or settlement of medical reimbursement claims.',
   'All medical reimbursement claims shall remain subject to applicable Government rules, departmental instructions and approval by the competent authority.',
 ];
@@ -310,17 +321,22 @@ export function AboutPortalSection({ onBackHome }: AboutPortalSectionProps) {
 
             <div className="space-y-3 text-sm sm:text-[15px] text-blue-50 leading-relaxed max-w-4xl">
               <p>
-                The <strong className="text-white">CISF Medical Claim Portal</strong> has been
-                designed and developed with the primary objective of enhancing transparency,
-                accountability and accessibility in medical reimbursement services.
+                The <strong className="text-white">CISF Medical Claim Portal</strong>{' '}
+                (also known as the <strong className="text-white">CISF Medical Reimbursement Portal</strong>{' '}
+                for <strong className="text-white">CISF ASG Nagpur</strong>) has been designed and
+                developed with the primary objective of enhancing transparency, accountability and
+                accessibility in medical reimbursement services.
               </p>
               <p>
-                This initiative provides CISF personnel with convenient access to information
-                regarding their medical claims, enabling them to stay informed about the current
-                status of their claims without repeatedly approaching the Accounts Section.
+                This unit-level initiative provides CISF ASG Nagpur personnel with convenient access
+                to check <strong className="text-white">CISF Nagpur medical claim status</strong>{' '}
+                online and complete <strong className="text-white">CISF medical claim form download</strong>{' '}
+                without repeatedly approaching the Accounts Section.
               </p>
               <p>
-                The portal serves as an information-sharing and monitoring platform, strengthening
+                Developed under the initiative <strong className="text-white">CGHS Rate Verifier Pawan</strong>{' '}
+                (<span className="text-[#FFD21F] font-semibold">cghs-rateverifier-pawan</span>), the
+                portal serves as an information-sharing and monitoring platform strengthening
                 coordination between personnel, Coy Writers and Unit Administration.
               </p>
             </div>
@@ -344,7 +360,7 @@ export function AboutPortalSection({ onBackHome }: AboutPortalSectionProps) {
               </p>
             </div>
             <span className="text-xs font-semibold text-[#0759C7] tabular-nums">
-              14 Portal Capabilities
+              15 Portal Capabilities
             </span>
           </div>
 

@@ -1,0 +1,14 @@
+User-agent: *
+Allow: /
+Allow: /about
+Allow: /user-guide
+Disallow: /api/
+Disallow: /claim-status
+Disallow: /mobile
+Disallow: /pair
+Disallow: /dashboard
+Disallow: /admin
+Disallow: /user
+Disallow: /writer
+
+Sitemap: https://cghs-rateverifier-pawan.vercel.app/sitemap.xml

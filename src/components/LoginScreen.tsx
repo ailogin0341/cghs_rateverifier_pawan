@@ -6,9 +6,12 @@ import {
   CheckCircle2,
   Clock,
   Code2,
+  Download,
   Eye,
   EyeOff,
   FileCheck2,
+  FileDown,
+  FileText,
   Headphones,
   Home,
   Hourglass,
@@ -32,17 +35,20 @@ import guardApronImg from '../assets/images/cisf_guard_apron_1795940332419.jpg';
 import medicalHeroImg from '../assets/images/cisf_medical_healthcare_1795940332405.jpg';
 import cisfLogoPng from '../../image/logo-cisf.png';
 import {
+  PublicMedicalClaimFormItem,
   PublicWriterContact,
   PublicWriterContactsGroup,
   WRITER_COY_OPTIONS,
 } from '../types/cghs';
 import { safeParseJsonResponse } from '../utils/safeJson';
+import { ABOUT_SEO, HOME_SEO, USER_GUIDE_SEO, applyDocumentSeo } from '../utils/seo';
 import { AboutPortalSection } from './AboutPortalSection';
 import { LatestPortalUpdatesTicker } from './LatestPortalUpdatesTicker';
 import { MedicalClaimAnalytics } from './MedicalClaimAnalytics';
 
 interface LoginScreenProps {
   needsInitialAdmin?: boolean;
+  hasPrivateModalOpen?: boolean;
   localWritersFallback?: PublicWriterContact[];
   onLogin: (
     username: string,
@@ -344,6 +350,7 @@ let homepageVisitTrackSent = false;
 
 export function LoginScreen({
   needsInitialAdmin = false,
+  hasPrivateModalOpen = false,
   localWritersFallback,
   onLogin,
   onOpenForgot,
@@ -352,8 +359,14 @@ export function LoginScreen({
   onOpenClaimStatus,
 }: LoginScreenProps) {
   const [signInMode, setSignInMode] = useState<SignInMode>(null);
-  const [publicView, setPublicView] = useState<PublicViewMode>('home');
-  const [guideDialogOpen, setGuideDialogOpen] = useState(false);
+  const [publicView, setPublicView] = useState<PublicViewMode>(() => {
+    if (typeof window === 'undefined') return 'home';
+    return window.location.pathname.replace(/\/+$/, '') === '/about' ? 'about' : 'home';
+  });
+  const [guideDialogOpen, setGuideDialogOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.location.pathname.replace(/\/+$/, '') === '/user-guide';
+  });
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -374,6 +387,54 @@ export function LoginScreen({
   const [medicalDataLastUpdated, setMedicalDataLastUpdated] = useState<string | null>(null);
   const [analyticsServiceOk, setAnalyticsServiceOk] = useState<boolean | null>(null);
   const [healthEndpointOk, setHealthEndpointOk] = useState<boolean | null>(null);
+
+  const [publishedForms, setPublishedForms] = useState<PublicMedicalClaimFormItem[]>([]);
+  const [formsModalOpen, setFormsModalOpen] = useState(false);
+  const [formsLoading, setFormsLoading] = useState(false);
+  const [formDownloadNotice, setFormDownloadNotice] = useState<string | null>(null);
+  const [previewForm, setPreviewForm] = useState<PublicMedicalClaimFormItem | null>(null);
+
+  const fetchPublishedMedicalForms = useCallback(async (): Promise<PublicMedicalClaimFormItem[]> => {
+    try {
+      const resp = await fetch('/api/public/medical-forms', { cache: 'no-store' });
+      const { data, isJson } = await safeParseJsonResponse<{
+        ok?: boolean;
+        forms?: PublicMedicalClaimFormItem[];
+      }>(resp);
+      if (resp.ok && isJson && data?.ok && Array.isArray(data.forms)) {
+        setPublishedForms(data.forms);
+        return data.forms;
+      }
+    } catch {
+      // keep existing forms state on transient network failure
+    }
+    return [];
+  }, []);
+
+  useEffect(() => {
+    void fetchPublishedMedicalForms();
+    const onRefresh = () => {
+      void fetchPublishedMedicalForms();
+    };
+    window.addEventListener('focus', onRefresh);
+    window.addEventListener('cisf:medical-forms-changed', onRefresh);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('cisf-medical-forms');
+        channel.onmessage = onRefresh;
+      } catch {
+        channel = null;
+      }
+    }
+
+    return () => {
+      window.removeEventListener('focus', onRefresh);
+      window.removeEventListener('cisf:medical-forms-changed', onRefresh);
+      if (channel) channel.close();
+    };
+  }, [fetchPublishedMedicalForms]);
 
   useEffect(() => {
     if (homepageVisitTrackSent || typeof window === 'undefined') return;
@@ -409,16 +470,100 @@ export function LoginScreen({
   }, []);
 
   useEffect(() => {
-    if (!signInMode && !guideDialogOpen) return;
+    if (typeof window === 'undefined') return;
+    const syncPublicPath = () => {
+      const p = window.location.pathname.replace(/\/+$/, '') || '/';
+      setPublicView(p === '/about' ? 'about' : 'home');
+      setGuideDialogOpen(p === '/user-guide');
+    };
+    window.addEventListener('popstate', syncPublicPath);
+    return () => window.removeEventListener('popstate', syncPublicPath);
+  }, []);
+
+  useEffect(() => {
+    if (hasPrivateModalOpen || signInMode) {
+      applyDocumentSeo({
+        title:
+          signInMode === 'admin'
+            ? 'Admin Login — CISF Medical Claim Portal'
+            : signInMode === 'writer'
+              ? 'Writer Login — CISF Medical Claim Portal'
+              : signInMode === 'user'
+                ? 'User Login — CISF Medical Claim Portal'
+                : 'Account Access — CISF Medical Claim Portal',
+        robots: 'noindex, nofollow',
+      });
+      return;
+    }
+    if (guideDialogOpen) {
+      applyDocumentSeo(USER_GUIDE_SEO);
+      return;
+    }
+    if (publicView === 'about') {
+      applyDocumentSeo(ABOUT_SEO);
+      return;
+    }
+    applyDocumentSeo(HOME_SEO);
+  }, [hasPrivateModalOpen, signInMode, guideDialogOpen, publicView]);
+
+  useEffect(() => {
+    if (!signInMode && !guideDialogOpen && !formsModalOpen && !previewForm) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (previewForm) {
+          setPreviewForm(null);
+          return;
+        }
+        setFormsModalOpen(false);
         setSignInMode(null);
         setGuideDialogOpen(false);
+        if (typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') === '/user-guide') {
+          window.history.pushState({}, '', '/');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [signInMode, guideDialogOpen]);
+  }, [signInMode, guideDialogOpen, formsModalOpen, previewForm]);
+
+  const formatPdfFileSize = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return 'PDF';
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const triggerFormPdfDownload = (form: PublicMedicalClaimFormItem) => {
+    const fileUrl = `/api/public/medical-forms/${encodeURIComponent(form.id)}/file?disposition=attachment&v=${encodeURIComponent(String(form.version || 1))}`;
+    const anchor = document.createElement('a');
+    anchor.href = fileUrl;
+    anchor.download = form.fileName || 'CISF_Medical_Claim_Form.pdf';
+    anchor.rel = 'noopener';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  };
+
+  const handleMedicalFormDownloadClick = async () => {
+    setFormDownloadNotice(null);
+    setFormsLoading(true);
+    try {
+      const latestForms = await fetchPublishedMedicalForms();
+      const formsToUse = latestForms.length > 0 ? latestForms : publishedForms;
+      if (formsToUse.length === 0) {
+        setFormDownloadNotice(
+          'No medical claim form is currently published. Please check back shortly or contact the Unit Accounts Section.'
+        );
+        return;
+      }
+      if (formsToUse.length === 1) {
+        triggerFormPdfDownload(formsToUse[0]);
+        return;
+      }
+      setFormsModalOpen(true);
+    } finally {
+      setFormsLoading(false);
+    }
+  };
 
   const handleAnalyticsStatusSync = useCallback(
     (status: { lastUpdated: string | null; serviceAvailable: boolean }) => {
@@ -439,16 +584,40 @@ export function LoginScreen({
   };
 
   const openAboutView = () => {
+    setGuideDialogOpen(false);
     setPublicView('about');
     if (typeof window !== 'undefined') {
+      if (window.location.pathname.replace(/\/+$/, '') !== '/about') {
+        window.history.pushState({}, '', '/about');
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   };
 
   const handleBackHome = () => {
+    setGuideDialogOpen(false);
     setPublicView('home');
     if (typeof window !== 'undefined') {
+      const p = window.location.pathname.replace(/\/+$/, '') || '/';
+      if (p === '/about' || p === '/user-guide') {
+        window.history.pushState({}, '', '/');
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const openUserGuide = () => {
+    setPublicView('home');
+    setGuideDialogOpen(true);
+    if (typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') !== '/user-guide') {
+      window.history.pushState({}, '', '/user-guide');
+    }
+  };
+
+  const closeUserGuide = () => {
+    setGuideDialogOpen(false);
+    if (typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') === '/user-guide') {
+      window.history.pushState({}, '', '/');
     }
   };
 
@@ -844,15 +1013,16 @@ export function LoginScreen({
         {/* 5, 6, 7 & 8. LIVE MEDICAL CLAIM ANALYTICS (3D PIE + FINANCIAL SUMMARY + COY WRITER PENDING + DETAILED IPD/OPD) */}
         <MedicalClaimAnalytics onStatusSync={handleAnalyticsStatusSync} />
 
-        {/* 6. HIGHLIGHTED PUBLIC CLAIM STATUS CTA */}
+        {/* 6. HIGHLIGHTED PUBLIC CLAIM STATUS & MEDICAL CLAIM FORM DOWNLOAD CTA */}
         <section aria-label="Check Your Medical Claim Status">
           <div className="relative rounded-2xl bg-gradient-to-r from-[#082653] via-[#0B3C82] to-[#0759C7] text-white px-5 sm:px-8 py-5 sm:py-6 border border-cyan-400/40 shadow-[0_8px_28px_-10px_rgba(7,89,199,0.45)] overflow-hidden">
+            {/* Row 1: Check Your Medical Claim Status */}
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 sm:gap-6">
-              <div className="flex items-start sm:items-center gap-4">
+              <div className="flex items-start sm:items-center gap-4 min-w-0">
                 <div className="w-12 h-12 rounded-xl bg-white/15 border border-cyan-300/35 flex items-center justify-center shrink-0">
                   <Search className="w-6 h-6 text-[#FFD21F]" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h2 className="font-display text-lg sm:text-2xl font-extrabold text-white leading-tight">
                     Check Your Medical Claim Status
                   </h2>
@@ -865,13 +1035,63 @@ export function LoginScreen({
               <button
                 type="button"
                 onClick={() => onOpenClaimStatus?.()}
-                className="min-h-[48px] px-6 py-3 rounded-xl bg-[#FFD21F] hover:bg-[#FACC15] text-[#082653] font-extrabold text-sm sm:text-base transition-colors inline-flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                className="min-h-[46px] md:min-w-[272px] px-6 py-2.5 rounded-xl bg-[#FFD21F] hover:bg-[#FACC15] text-[#082653] font-extrabold text-sm sm:text-base transition-colors inline-flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white cursor-pointer"
               >
                 <Search className="w-4 h-4 shrink-0" />
                 <span>Check Claim Status</span>
                 <ArrowRight className="w-4 h-4 shrink-0" />
               </button>
             </div>
+
+            {/* Subtle Horizontal Divider */}
+            <div className="my-4 h-px w-full bg-white/15" aria-hidden="true" />
+
+            {/* Row 2: Download Medical Claim Form */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 sm:gap-6">
+              <div className="flex items-start sm:items-center gap-4 min-w-0">
+                <div className="w-12 h-12 rounded-xl bg-white/15 border border-cyan-300/35 flex items-center justify-center shrink-0">
+                  <FileDown className="w-6 h-6 text-[#FFD21F]" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-display text-base sm:text-xl font-extrabold text-white leading-tight">
+                    Medical Claim Form
+                  </h3>
+                  <p className="mt-0.5 text-xs sm:text-sm text-blue-100">
+                    Download the latest medical claim format in PDF.
+                  </p>
+                  <p className="mt-1 text-[11px] sm:text-xs font-semibold text-blue-100/90">
+                    Free Download &bull; PDF Format &bull; No Login Required
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={formsLoading}
+                onClick={() => void handleMedicalFormDownloadClick()}
+                className="min-h-[46px] md:min-w-[272px] px-5 sm:px-6 py-2.5 rounded-xl bg-white hover:bg-emerald-50 text-[#15803D] font-extrabold text-sm sm:text-base transition-colors inline-flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:opacity-75 cursor-pointer"
+              >
+                <Download className="w-4 h-4 shrink-0 text-[#16A34A]" />
+                <span>{formsLoading ? 'Preparing PDF...' : 'Download Medical Claim Form'}</span>
+              </button>
+            </div>
+
+            {formDownloadNotice && (
+              <div
+                role="status"
+                className="mt-3 rounded-xl bg-[#061D42]/80 border border-amber-300/40 px-3.5 py-2 text-xs text-amber-100 flex items-center justify-between gap-3"
+              >
+                <span>{formDownloadNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setFormDownloadNotice(null)}
+                  aria-label="Dismiss notice"
+                  className="text-amber-200 hover:text-white shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
           </div>
         </section>
 
@@ -1030,7 +1250,7 @@ export function LoginScreen({
 
             <button
               type="button"
-              onClick={() => setGuideDialogOpen(true)}
+              onClick={openUserGuide}
               className="rounded-xl bg-white border border-slate-200/90 hover:border-[#0759C7]/45 hover:bg-[#F8FBFF] p-4 text-left transition-all flex items-center gap-3.5 group cursor-pointer"
             >
               <div className="w-10 h-10 rounded-xl bg-emerald-50 text-[#16A34A] border border-emerald-200/80 flex items-center justify-center shrink-0">
@@ -1091,7 +1311,10 @@ export function LoginScreen({
               </div>
               <div className="text-xs text-blue-200 flex items-center gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-[#FFD21F] shrink-0" />
-                <span>CISF Unit ASG Nagpur</span>
+                <span>CISF Unit ASG Nagpur &bull; Medical Reimbursement Portal</span>
+              </div>
+              <div className="text-[11px] text-blue-200/85">
+                CGHS Rate Verifier Pawan (Unit Information Initiative)
               </div>
             </div>
 
@@ -1130,7 +1353,7 @@ export function LoginScreen({
       {guideDialogOpen && (
         <div
           className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-4"
-          onClick={() => setGuideDialogOpen(false)}
+          onClick={closeUserGuide}
         >
           <div
             role="dialog"
@@ -1143,12 +1366,12 @@ export function LoginScreen({
               <div className="flex items-center gap-2.5">
                 <BookOpen className="w-5 h-5 text-[#FFD21F]" />
                 <h2 id="public-info-modal-title" className="font-display text-base sm:text-lg font-extrabold">
-                  Portal User Guide
+                  Portal User Guide — CISF ASG Nagpur
                 </h2>
               </div>
               <button
                 type="button"
-                onClick={() => setGuideDialogOpen(false)}
+                onClick={closeUserGuide}
                 aria-label="Close dialog"
                 className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15 transition-colors"
               >
@@ -1159,14 +1382,23 @@ export function LoginScreen({
             <div className="p-5 sm:p-6 space-y-4 text-sm text-slate-700 max-h-[80vh] overflow-y-auto">
               <div className="space-y-2.5 text-xs sm:text-sm">
                 <div className="rounded-xl border border-slate-200 bg-[#F0F6FC] p-3">
-                  <div className="font-bold text-[#082653]">1. Check Claim Status (No Login Required)</div>
+                  <div className="font-bold text-[#082653]">1. Check CISF Nagpur Medical Claim Status (No Login Required)</div>
                   <p className="text-slate-600 mt-0.5">
-                    Click <strong>Check Claim Status</strong> on the homepage and enter your 9-digit
-                    CISF Number along with the last 4 digits of your registered bank account.
+                    Click <strong>Check Claim Status</strong> on the CISF Medical Claim Portal
+                    homepage and enter your 9-digit CISF Number along with the last 4 digits of
+                    your registered bank account.
                   </p>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-[#F8FBFF] p-3">
-                  <div className="font-bold text-[#082653]">2. Role-Based Portal Access</div>
+                  <div className="font-bold text-[#082653]">2. CISF Medical Claim Form Download (No Login Required)</div>
+                  <p className="text-slate-600 mt-0.5">
+                    Click <strong>Download Medical Claim Form</strong> in the blue homepage banner to
+                    download the latest official blank PDF format directly. When multiple formats are
+                    available, use <strong>Preview</strong> or <strong>Download</strong> from the list.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-[#F8FBFF] p-3">
+                  <div className="font-bold text-[#082653]">3. Role-Based Portal Access</div>
                   <p className="text-slate-600 mt-0.5">
                     Use <strong>Admin Login</strong>, <strong>User Login</strong>, or{' '}
                     <strong>Writer Login</strong> with approved credentials, or apply via{' '}
@@ -1192,12 +1424,162 @@ export function LoginScreen({
               <div className="pt-2 flex justify-end">
                 <button
                   type="button"
-                  onClick={() => setGuideDialogOpen(false)}
+                  onClick={closeUserGuide}
                   className="px-4 py-2 rounded-lg bg-[#082653] hover:bg-[#0759C7] text-white text-xs font-bold transition-colors"
                 >
                   Close
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MULTIPLE PUBLISHED MEDICAL FORMS MODAL ==================== */}
+      {formsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setFormsModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="public-forms-modal-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-2xl w-full overflow-hidden"
+          >
+            <div className="bg-gradient-to-r from-[#082653] to-[#0759C7] px-5 py-4 text-white border-b-[3px] border-[#FFD21F] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FileDown className="w-5 h-5 text-[#FFD21F] shrink-0" />
+                <div className="min-w-0">
+                  <h2 id="public-forms-modal-title" className="font-display text-base sm:text-lg font-extrabold truncate">
+                    Medical Claim Forms (PDF)
+                  </h2>
+                  <p className="text-[11px] text-blue-100">
+                    Free Download &bull; Latest Official Formats &bull; No Login Required
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFormsModalOpen(false)}
+                aria-label="Close forms dialog"
+                className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 max-h-[72vh] overflow-y-auto divide-y divide-slate-200">
+              {publishedForms.map((form) => (
+                <div
+                  key={form.id}
+                  className="py-3.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <FileText className="w-4 h-4 text-[#0759C7] shrink-0" />
+                      <h3 className="font-display text-sm font-extrabold text-[#082653] break-words">
+                        {form.title}
+                      </h3>
+                      <span className="px-1.5 py-0.5 rounded bg-blue-50 text-[#0759C7] border border-blue-200 text-[10px] font-bold tabular-nums">
+                        v{form.version}
+                      </span>
+                    </div>
+                    {form.description && (
+                      <p className="text-xs text-slate-600 leading-relaxed">{form.description}</p>
+                    )}
+                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-medium text-slate-700 break-all">{form.fileName}</span>
+                      <span>&bull;</span>
+                      <span className="tabular-nums">{formatPdfFileSize(form.fileSizeBytes)}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewForm(form)}
+                      className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#082653] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Eye className="w-3.5 h-3.5 text-[#0759C7]" />
+                      <span>Preview</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => triggerFormPdfDownload(form)}
+                      className="px-3.5 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== PUBLIC PDF PREVIEW MODAL ==================== */}
+      {previewForm && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-900/75 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-6"
+          onClick={() => setPreviewForm(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="public-pdf-preview-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-4xl w-full h-[85vh] flex flex-col overflow-hidden"
+          >
+            <div className="bg-gradient-to-r from-[#082653] to-[#0759C7] px-4 sm:px-5 py-3.5 text-white border-b-[3px] border-[#FFD21F] flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <h3 id="public-pdf-preview-title" className="font-display text-sm sm:text-base font-extrabold truncate">
+                  {previewForm.title}
+                </h3>
+                <div className="text-[11px] text-blue-100 truncate">
+                  {previewForm.fileName} &bull; {formatPdfFileSize(previewForm.fileSizeBytes)}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => triggerFormPdfDownload(previewForm)}
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-emerald-50 text-[#15803D] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#16A34A]" />
+                  <span>Download PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewForm(null)}
+                  aria-label="Close PDF preview"
+                  className="p-1.5 rounded-lg text-white/80 hover:text-white hover:bg-white/15"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 bg-slate-100 relative overflow-hidden">
+              <iframe
+                title={`Preview ${previewForm.title}`}
+                src={`/api/public/medical-forms/${encodeURIComponent(previewForm.id)}/file?disposition=inline&v=${encodeURIComponent(String(previewForm.version || 1))}`}
+                className="w-full h-full border-0"
+              />
+            </div>
+
+            <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 shrink-0">
+              <span>If inline preview does not appear on your mobile browser, tap Download PDF above.</span>
+              <button
+                type="button"
+                onClick={() => setPreviewForm(null)}
+                className="px-3 py-1 rounded border border-slate-300 bg-white text-slate-700 font-semibold"
+              >
+                Close Preview
+              </button>
             </div>
           </div>
         </div>
