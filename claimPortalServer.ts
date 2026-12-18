@@ -10,19 +10,33 @@ import {
   type BillPendingEvaluation,
   type DerivedClaimStatus,
 } from './src/utils/claimStatus.ts';
+import { paiseToRupees, toPaise } from './src/utils/currency.ts';
+import {
+  buildClaimIntegrityReport,
+  buildExcelToDbReconciliation,
+  matchExcelClaimsToDb,
+  type ReconcileCanonicalClaimRecord,
+} from './claimReconciliationEngine.ts';
 import type {
+  AdminReconciliationStateSnapshot,
+  AdminReconciliationStatusResponse,
   BlockedClaimVerificationEntry,
   ClaimAnalyticsBreakdownItem,
   ClaimAnalyticsReconciliation,
   ClaimAnalyticsStatusKey,
+  ClaimIntegrityCheckReport,
   ClaimLockoutUnit,
   ClaimPersonnelInfo,
+  ClaimPortalStats,
   ClaimUnlockAuditEntry,
   CoyMedicalClaimDetailItem,
   CoyMedicalClaimStatusResponse,
   CoyName,
   CoyPersonnelClaimStatus,
   CoyPersonnelClaimSummaryRow,
+  ExcelReconciliationApplyRequest,
+  ExcelReconciliationApplyResponse,
+  ExcelReconciliationPreviewResponse,
   ManagementPendingClaimDetailRow,
   ManagementPendingDetailsResponse,
   ManagementPendingSubBreakdownItem,
@@ -165,6 +179,8 @@ const DEFAULT_PUBLIC_CLAIM_SECURITY_SETTINGS: PublicClaimSecuritySettings = {
 
 const WORK_SECURITY_SETTINGS_ID = '__claim_portal__::security_settings';
 const WORK_LOCKOUT_PREFIX = '__claim_portal__::lockout::';
+const WORK_RECONCILE_STATE_ID = '__claim_portal__::reconcile_state';
+const WORK_RECONCILE_BACKUP_PREFIX = '__claim_portal__::reconcile_backup::';
 
 function cleanEnvValue(raw: unknown): string {
   let val = String(raw || '').trim();
@@ -338,7 +354,7 @@ function constantTimeHexEqual(a: string, b: string): boolean {
 }
 
 function roundCurrency(val: number): number {
-  return Math.round((Number(val) || 0) * 100) / 100;
+  return paiseToRupees(toPaise(val));
 }
 
 // Claim status & remaining amount evaluation is shared via ./src/utils/claimStatus.ts
@@ -1346,11 +1362,12 @@ function readWorksheetCellAmount(
     if (!Number.isFinite(cell.v)) {
       return { ok: false, empty: false, value: NaN, rawDisplay: String(cell.w ?? cell.v) };
     }
+    const exactVal = paiseToRupees(toPaise(cell.v));
     return {
       ok: true,
       empty: false,
-      value: roundCurrency(cell.v),
-      rawDisplay: String(roundCurrency(cell.v)),
+      value: exactVal,
+      rawDisplay: String(exactVal),
     };
   }
 
@@ -1380,7 +1397,7 @@ function readWorksheetCellAmount(
   return {
     ok: true,
     empty: false,
-    value: roundCurrency(parsed),
+    value: paiseToRupees(toPaise(cleaned)),
     rawDisplay: rawText,
   };
 }
@@ -1611,11 +1628,14 @@ export function parseMedicalClaimsExcel(
       continue;
     }
 
-    // Skip footer total/summary rows cleanly
+    // Skip footer total/summary/brought-forward rows cleanly (including variants with colons/hyphens/suffixes)
+    const footerSummaryPattern =
+      /^(?:grand\s*total|sub[\s-]*total|page\s*total|total(?:\s*claims|\s*amount|\s*rs\.?)?|summary|brought\s*forward|carried\s*forward|b\/f|c\/f)\s*[:.-]*$/i;
     if (
-      /^(total|grand\s*total|sub\s*total|summary)$/i.test(rawCisf) ||
-      /^(total|grand\s*total|sub\s*total|summary)$/i.test(rawSubBillNo) ||
-      /^(total|grand\s*total|sub\s*total|summary)$/i.test(rawName) ||
+      footerSummaryPattern.test(rawCisf) ||
+      footerSummaryPattern.test(rawSubBillNo) ||
+      footerSummaryPattern.test(rawName) ||
+      footerSummaryPattern.test(rawRank) ||
       (!rawCisf && !rawName && !rawAccount && (!claimedCell.empty || !passedCell.empty))
     ) {
       continue;
@@ -2245,7 +2265,7 @@ function buildCanonicalClaimBaseSignature(input: {
   const patientRelNorm = normalizeIdentityPart(input.patientRelation || '');
   const rankNorm = normalizeIdentityPart(input.rank || '-');
   const nameNorm = normalizeIdentityPart(input.personnelName);
-  const claimedPaise = Math.round(roundCurrency(input.amountClaimed) * 100);
+  const claimedPaise = toPaise(input.amountClaimed);
   const sigHex = crypto
     .createHash('sha256')
     .update(
@@ -2808,80 +2828,291 @@ async function clearAllFallbackClaimStores(admin: SupabaseClient): Promise<void>
   }
 }
 
-async function fetchLiveClaimPortalStats(admin: SupabaseClient): Promise<{
-  totalClaims: number;
-  uniquePersonnel: number;
-  totalClaimed: number;
-  totalPassed: number;
-  totalPending: number;
-}> {
-  const primaryAgg = await fetchAllPrimaryMedicalClaims(
-    admin,
-    'cisf_no_norm, amount_claimed, amount_passed'
-  ).catch((err) => ({
-    rows: [] as Array<Record<string, unknown>>,
-    tableMissing: isMissingClaimColumnOrTableError(err),
-  }));
+function dbRowToCanonicalRecord(
+  r: Record<string, unknown>,
+  fallbackTs = ''
+): ReconcileCanonicalClaimRecord {
+  const cisfNorm = normalizeCisfNo(String(r.cisf_no_norm || r.cisf_no || ''));
+  return {
+    id: r.id ? String(r.id) : undefined,
+    claimKey: String(r.claim_key || r.id || ''),
+    subBillNo: String(r.sub_bill_no || ''),
+    cisfNo: String(r.cisf_no || cisfNorm),
+    cisfNoNorm: cisfNorm,
+    rank: String(r.rank || '-'),
+    personnelName: String(r.personnel_name || ''),
+    patientRelation: String(r.patient_relation || ''),
+    amountClaimed: paiseToRupees(Math.max(0, toPaise(r.amount_claimed))),
+    amountPassed: paiseToRupees(Math.max(0, toPaise(r.amount_passed))),
+    accountHash: String(r.account_hash || ''),
+    accountLast4Hash: String(r.account_last4_hash || ''),
+    maskedAccount: String(r.masked_account || ''),
+    claimRef: String(r.claim_ref || ''),
+    claimStatusOverride: String(r.claim_status_override || ''),
+    remarks: String(r.remarks || ''),
+    hospitalName: String(r.hospital_name || ''),
+    sourceRow: Number(r.source_row) || 0,
+    createdAt: String(r.created_at || fallbackTs || ''),
+    updatedAt: String(r.updated_at || r.created_at || fallbackTs || ''),
+    amountMismatchApproved: Boolean(r.amount_mismatch_approved),
+    exceptionApprovedBy: String(r.exception_approved_by || ''),
+    exceptionApprovedAt: r.exception_approved_at ? String(r.exception_approved_at) : null,
+    exceptionReason: String(r.exception_reason || ''),
+  };
+}
 
-  if (!primaryAgg.tableMissing) {
-    const uniquePersonnelSet = new Set<string>();
-    let totalClaimed = 0;
-    let totalPassed = 0;
-    let totalPending = 0;
-    for (const r of primaryAgg.rows) {
-      const norm = normalizeCisfNo(String(r.cisf_no_norm || ''));
-      if (norm) uniquePersonnelSet.add(norm);
-      const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
-      const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
-      totalClaimed = roundCurrency(totalClaimed + claimed);
-      totalPassed = roundCurrency(totalPassed + passed);
-      totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
-    }
-    return {
-      totalClaims: primaryAgg.rows.length,
-      uniquePersonnel: uniquePersonnelSet.size,
-      totalClaimed,
-      totalPassed,
-      totalPending,
-    };
+function getAnalyticsClassifierDeps() {
+  return {
+    classifyStatus: classifyClaimAnalyticsStatus,
+    classifyManagementType: classifyManagementPendingClaimType,
+    extractDateYearMonth: extractAnalyticsRemarksDateYearMonth,
+    normalizeCisfNo,
+  };
+}
+
+async function loadAllCanonicalDbClaimRecords(admin: SupabaseClient): Promise<{
+  mode: 'primary' | 'fallback';
+  records: ReconcileCanonicalClaimRecord[];
+  rawRowsByKey: Map<string, Record<string, unknown>>;
+  latestHistoryTs: string;
+}> {
+  const [primaryRes, latestHistRes] = await Promise.all([
+    fetchAllPrimaryMedicalClaims(admin, '*').catch((err) => ({
+      rows: [] as Array<Record<string, unknown>>,
+      tableMissing: isMissingClaimColumnOrTableError(err),
+    })),
+    (async () => {
+      try {
+        const r = await admin
+          .from('claim_import_history')
+          .select('created_at')
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        return (r.data as { created_at?: string } | null)?.created_at || null;
+      } catch {
+        return null;
+      }
+    })(),
+  ]);
+
+  let latestHistoryTs = latestHistRes ? String(latestHistRes) : '';
+  const rawRowsByKey = new Map<string, Record<string, unknown>>();
+
+  if (!primaryRes.tableMissing) {
+    const records = primaryRes.rows.map((r) => {
+      if (r.claim_key) rawRowsByKey.set(String(r.claim_key), r);
+      return dbRowToCanonicalRecord(r);
+    });
+    return { mode: 'primary', records, rawRowsByKey, latestHistoryTs };
   }
 
-  const [adminBuckets, userBuckets] = await Promise.all([
+  const [adminBuckets, userBuckets, histWork] = await Promise.all([
     fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
     fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
+    Promise.all([
+      admin
+        .from('user_work')
+        .select('created_at, content')
+        .like('id', `${WORK_HISTORY_PREFIX}%`)
+        .order('created_at', { ascending: false })
+        .limit(1),
+      admin
+        .from('user_work')
+        .select('created_at, content')
+        .like('id', `${WORK_USER_ROOT_PREFIX}%::history::%`)
+        .order('created_at', { ascending: false })
+        .limit(1),
+    ]),
   ]);
-  const uniquePersonnelSet = new Set<string>();
-  const seenClaimKeys = new Set<string>();
-  let totalClaims = 0;
-  let totalClaimed = 0;
-  let totalPassed = 0;
-  let totalPending = 0;
+
+  const histCandidates = [...(histWork[0].data || []), ...(histWork[1].data || [])]
+    .map((row: Record<string, unknown>) =>
+      String((row.content as { created_at?: string } | null)?.created_at || row.created_at || '')
+    )
+    .filter(Boolean)
+    .sort((a, b) => Date.parse(b) - Date.parse(a));
+  if (histCandidates[0]) {
+    latestHistoryTs = histCandidates[0];
+  }
+
+  const records: ReconcileCanonicalClaimRecord[] = [];
   for (const bucket of [...adminBuckets, ...userBuckets]) {
     const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
-    if (claims.length > 0) {
-      const norm = normalizeCisfNo(
-        String(bucket.content?.cisfNoNorm || bucket.id.split('::cisf::').pop() || '')
-      );
-      if (norm) uniquePersonnelSet.add(norm);
-    }
-    for (const r of claims) {
-      const k = String(r.claim_key || r.id || '');
-      if (k && seenClaimKeys.has(k)) continue;
-      if (k) seenClaimKeys.add(k);
-      totalClaims += 1;
-      const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
-      const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
-      totalClaimed = roundCurrency(totalClaimed + claimed);
-      totalPassed = roundCurrency(totalPassed + passed);
-      totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
+    for (const c of claims) {
+      if (c.claim_key) rawRowsByKey.set(String(c.claim_key), c);
+      records.push(dbRowToCanonicalRecord(c, bucket.updated_at || bucket.created_at || ''));
     }
   }
+
+  return { mode: 'fallback', records, rawRowsByKey, latestHistoryTs };
+}
+
+async function loadReconciliationStateSnapshot(
+  admin: SupabaseClient
+): Promise<AdminReconciliationStateSnapshot | null> {
+  try {
+    const { data, error } = await admin
+      .from('claim_reconciliation_state')
+      .select('state_payload')
+      .eq('id', 'singleton')
+      .maybeSingle();
+    if (!error && data && (data as { state_payload?: unknown }).state_payload) {
+      return (data as { state_payload: AdminReconciliationStateSnapshot }).state_payload;
+    }
+  } catch {
+    // Table may not exist yet -> fall back to user_work
+  }
+
+  try {
+    const { data, error } = await admin
+      .from('user_work')
+      .select('content')
+      .eq('id', WORK_RECONCILE_STATE_ID)
+      .maybeSingle();
+    if (!error && data && (data as { content?: unknown }).content) {
+      return (data as { content: AdminReconciliationStateSnapshot }).content;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function saveReconciliationStateSnapshot(
+  admin: SupabaseClient,
+  uid: string,
+  snapshot: AdminReconciliationStateSnapshot
+): Promise<void> {
+  try {
+    const { error } = await admin.from('claim_reconciliation_state').upsert(
+      {
+        id: 'singleton',
+        status: snapshot.status,
+        requires_reconciliation: snapshot.requiresReconciliation,
+        last_reconciled_at: snapshot.lastReconciledAt,
+        last_reconciled_by: snapshot.lastReconciledBy,
+        state_payload: snapshot,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+    if (!error) return;
+  } catch {
+    // Fall back to user_work if schema migration hasn't been applied
+  }
+
+  await admin.from('user_work').upsert(
+    {
+      id: WORK_RECONCILE_STATE_ID,
+      user_id: uid,
+      title: '__CLAIM_PORTAL_RECONCILE_STATE__',
+      content: snapshot,
+    },
+    { onConflict: 'id' }
+  );
+}
+
+async function saveReconciliationBackupSnapshot(
+  admin: SupabaseClient,
+  uid: string,
+  backupPayload: {
+    backupId: string;
+    createdBy: string;
+    createdAt: string;
+    fileName: string;
+    scope: { year: number | 'all'; month: number | 'all' };
+    affectedRecordsCount: number;
+    records: Array<Record<string, unknown>>;
+  }
+): Promise<void> {
+  try {
+    const { error } = await admin.from('claim_reconciliation_backups').insert({
+      id: backupPayload.backupId,
+      created_by: backupPayload.createdBy,
+      created_by_user_id: uid,
+      file_name: backupPayload.fileName,
+      scope_year: String(backupPayload.scope.year),
+      scope_month: String(backupPayload.scope.month),
+      affected_records_count: backupPayload.affectedRecordsCount,
+      backup_payload: backupPayload.records,
+      created_at: backupPayload.createdAt,
+    });
+    if (!error) return;
+  } catch {
+    // Fall back to user_work if backup table hasn't been migrated yet
+  }
+
+  await admin.from('user_work').upsert(
+    {
+      id: `${WORK_RECONCILE_BACKUP_PREFIX}${backupPayload.backupId}`,
+      user_id: uid,
+      title: '__CLAIM_PORTAL_RECONCILE_BACKUP__',
+      content: backupPayload,
+    },
+    { onConflict: 'id' }
+  );
+}
+
+async function fetchLiveClaimPortalStats(admin: SupabaseClient): Promise<ClaimPortalStats> {
+  const [{ records, latestHistoryTs }, lastState] = await Promise.all([
+    loadAllCanonicalDbClaimRecords(admin),
+    loadReconciliationStateSnapshot(admin),
+  ]);
+
+  const analyticsInputs: AnalyticsClaimInputRow[] = records.map((r) => ({
+    claimKey: r.claimKey,
+    cisfNoNorm: r.cisfNoNorm,
+    subBillNo: r.subBillNo,
+    amountClaimed: r.amountClaimed,
+    amountPassed: r.amountPassed,
+    claimStatusOverride: r.claimStatusOverride,
+    remarks: r.remarks,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  }));
+
+  const analytics = computeClaimRegisterAnalytics(
+    analyticsInputs,
+    { year: 'all', month: 'all' },
+    latestHistoryTs || null,
+    lastState
+  );
+
+  const uniquePersonnelSet = new Set<string>();
+  const { allUniqueRows } = dedupeAndFilterAnalyticsRows(records, 'all', 'all');
+  for (const r of allUniqueRows) {
+    const norm = normalizeCisfNo(r.cisfNoNorm || r.cisfNo || '');
+    if (norm) uniquePersonnelSet.add(norm);
+  }
+
+  const unitPendingCount =
+    analytics.breakdown.find((b) => b.key === 'unit_pending')?.count || 0;
+  const managementPendingCount =
+    analytics.breakdown.find((b) => b.key === 'management_pending')?.count || 0;
+  const passedCount = analytics.breakdown.find((b) => b.key === 'passed')?.count || 0;
+  const returnedBucket = analytics.breakdown.find((b) => b.key === 'returned');
+  const ipdCount =
+    analytics.managementPendingBreakdown?.find((m) => m.key === 'ipd')?.count || 0;
+  const opdCount =
+    analytics.managementPendingBreakdown?.find((m) => m.key === 'opd')?.count || 0;
+
   return {
-    totalClaims,
+    totalClaims: analytics.summary.totalClaims,
     uniquePersonnel: uniquePersonnelSet.size,
-    totalClaimed,
-    totalPassed,
-    totalPending,
+    totalClaimed: analytics.summary.totalClaimed,
+    totalPassed: analytics.summary.totalPassed,
+    totalPending: analytics.summary.totalPending,
+    grossClaimed: analytics.summary.grossClaimed,
+    returnedCount: returnedBucket?.count || 0,
+    returnedAmount: returnedBucket?.amountClaimed || 0,
+    unitPendingCount,
+    managementPendingCount,
+    ipdCount,
+    opdCount,
+    passedCount,
+    requiresReconciliation: Boolean(analytics.reconciliation?.requiresReconciliation),
+    lastUpdated: analytics.lastUpdated,
   };
 }
 
@@ -3395,6 +3626,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
       // Check existing claims across the ENTIRE shared portal register (both update & replace modes)
       const existingMap = new Map<string, Record<string, unknown>>();
+      const dbCanonicalRecords: ReconcileCanonicalClaimRecord[] = [];
       const admin = createAdminClient(url, serviceRoleKey);
       if (admin) {
         try {
@@ -3402,9 +3634,47 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           const existingStore = await loadAllExistingClaimsMap(admin);
           for (const [k, v] of existingStore.byKey.entries()) {
             existingMap.set(k, v);
+            dbCanonicalRecords.push(dbRowToCanonicalRecord(v));
           }
         } catch {
           // ignore preview lookup failure
+        }
+      }
+
+      // Multi-stage resilient matching: connect modified-field Excel rows to existing DB records
+      const excelCanonicalForMatch: ReconcileCanonicalClaimRecord[] = scopedRows.map((row) => ({
+        claimKey: row.claimKey,
+        subBillNo: row.subBillNo,
+        cisfNo: row.cisfNo,
+        cisfNoNorm: row.cisfNoNorm,
+        rank: row.rank,
+        personnelName: row.personnelName,
+        patientRelation: row.patientRelation,
+        amountClaimed: row.amountClaimed,
+        amountPassed: row.amountPassed,
+        accountHash: row.accountHash,
+        accountLast4Hash: row.accountLast4Hash,
+        maskedAccount: row.maskedAccount,
+        claimRef: row.claimRef,
+        claimStatusOverride: row.claimStatusOverride,
+        remarks: row.remarks,
+        hospitalName: row.hospitalName,
+        sourceRow: row.sourceRow,
+      }));
+      const matchResult =
+        dbCanonicalRecords.length > 0
+          ? matchExcelClaimsToDb(
+              excelCanonicalForMatch,
+              dbCanonicalRecords,
+              getAnalyticsClassifierDeps()
+            )
+          : { matched: [], unmatchedExcel: excelCanonicalForMatch, unmatchedDb: [] };
+      const matchedDbKeyBySourceRow = new Map<number, string>();
+      let matchedByResilientKeyCount = 0;
+      for (const m of matchResult.matched) {
+        matchedDbKeyBySourceRow.set(m.excelRow.sourceRow, m.dbRow.claimKey);
+        if (m.matchStage !== 'exact_key') {
+          matchedByResilientKeyCount += 1;
         }
       }
 
@@ -3415,8 +3685,9 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       const duplicateRejectedPreview: RejectedClaimRow[] = [];
 
       const previewRows = scopedRows.map((row) => {
-        incomingKeys.add(row.claimKey);
-        const existingRow = existingMap.get(row.claimKey);
+        const effectiveTargetKey = matchedDbKeyBySourceRow.get(row.sourceRow) || row.claimKey;
+        incomingKeys.add(effectiveTargetKey);
+        const existingRow = existingMap.get(effectiveTargetKey);
         let action: 'Insert' | 'Update' | 'Duplicate (Skip)' = 'Insert';
         if (existingRow) {
           const changed = haveClaimFieldsChanged(existingRow, {
@@ -3457,7 +3728,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               rejectionCategory: 'duplicate',
               canSafelyImport: false,
               requiresCorrection: false,
-              existingClaimKey: row.claimKey,
+              existingClaimKey: effectiveTargetKey,
             });
           }
         } else {
@@ -3483,14 +3754,24 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         };
       });
 
-      let willRemoveCount = 0;
-      if (importMode === 'replace' && existingMap.size > 0) {
-        for (const existingKey of existingMap.keys()) {
-          if (!incomingKeys.has(existingKey)) willRemoveCount += 1;
-        }
-      }
+      const excessInDbCount =
+        existingMap.size > 0
+          ? Array.from(existingMap.keys()).filter((existingKey) => !incomingKeys.has(existingKey))
+              .length
+          : 0;
+      const willRemoveCount = importMode === 'replace' ? excessInDbCount : 0;
 
       const warnings = [...parsed.warnings];
+      if (matchedByResilientKeyCount > 0) {
+        warnings.push(
+          `${matchedByResilientKeyCount} modified record(s) matched existing database entries via CISF/Claim ID/identity signals and will update cleanly instead of creating duplicate rows.`
+        );
+      }
+      if (importMode === 'update' && excessInDbCount > 0) {
+        warnings.push(
+          `${excessInDbCount} record(s) currently in the portal database do not appear in this Excel file. Use Replace All mode or Admin Data Reconciliation if those records were removed from the master register.`
+        );
+      }
       if (willSkipDuplicateCount > 0) {
         warnings.push(
           `${willSkipDuplicateCount} record(s) already exist unchanged in the shared Claim Register and will be skipped without duplicating totals.`
@@ -3567,6 +3848,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         willUpdateCount,
         willSkipDuplicateCount,
         willRemoveCount,
+        matchedByResilientKeyCount,
+        excessInDbCount,
         warnings,
         previewTruncated: scopedRows.length > 150,
         rejectedTruncated: combinedRejected.length > 5000,
@@ -3866,13 +4149,66 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         await ensureSharedRegisterDeduplicated(admin);
 
         const existingStore = await loadAllExistingClaimsMap(admin);
-        const rowsToInsert: typeof allNormalizedRows = [];
-        const rowsToUpdate: typeof allNormalizedRows = [];
+        // Resilient 1-to-1 matching in update mode so field edits update existing DB keys instead of creating excess duplicates
+        const dbCanonicalForMatch: ReconcileCanonicalClaimRecord[] = Array.from(
+          existingStore.byKey.values()
+        ).map((row) => dbRowToCanonicalRecord(row));
+        const excelCanonicalForMatch: ReconcileCanonicalClaimRecord[] = allNormalizedRows.map((r) => ({
+          claimKey: r.claim_key,
+          subBillNo: r.sub_bill_no,
+          cisfNo: r.cisf_no,
+          cisfNoNorm: r.cisf_no_norm,
+          rank: r.rank,
+          personnelName: r.personnel_name,
+          patientRelation: r.patient_relation,
+          amountClaimed: r.amount_claimed,
+          amountPassed: r.amount_passed,
+          accountHash: r.account_hash,
+          accountLast4Hash: r.account_last4_hash,
+          maskedAccount: r.masked_account,
+          claimRef: r.claim_ref,
+          claimStatusOverride: r.claim_status_override,
+          remarks: r.remarks,
+          hospitalName: r.hospital_name,
+          sourceRow: r.source_row,
+        }));
+        const importMatchResult =
+          dbCanonicalForMatch.length > 0
+            ? matchExcelClaimsToDb(
+                excelCanonicalForMatch,
+                dbCanonicalForMatch,
+                getAnalyticsClassifierDeps()
+              )
+            : { matched: [], unmatchedExcel: excelCanonicalForMatch, unmatchedDb: [] };
+        const matchedTargetKeyBySourceRow = new Map<number, string>();
+        let resilientUpdatedCount = 0;
+        for (const m of importMatchResult.matched) {
+          matchedTargetKeyBySourceRow.set(m.excelRow.sourceRow, m.dbRow.claimKey);
+          if (m.matchStage !== 'exact_key') {
+            resilientUpdatedCount += 1;
+          }
+        }
+        const resolvedNormalizedRows = allNormalizedRows.map((r) => {
+          const matchedKey = matchedTargetKeyBySourceRow.get(r.source_row);
+          if (matchedKey && matchedKey !== r.claim_key) {
+            return { ...r, claim_key: matchedKey };
+          }
+          return r;
+        });
+
+        const incomingKeySetAll = new Set(resolvedNormalizedRows.map((r) => r.claim_key));
+        const excessInDbCount =
+          importMode === 'update'
+            ? Array.from(existingStore.byKey.keys()).filter((k) => !incomingKeySetAll.has(k)).length
+            : 0;
+
+        const rowsToInsert: typeof resolvedNormalizedRows = [];
+        const rowsToUpdate: typeof resolvedNormalizedRows = [];
         const skippedDuplicates: RejectedClaimRow[] = [];
         const dbConstraintConflicts: RejectedClaimRow[] = [];
         let rejectedImportedCount = 0;
 
-        for (const r of allNormalizedRows) {
+        for (const r of resolvedNormalizedRows) {
           const prev = existingStore.byKey.get(r.claim_key);
           const isRescuedRow = approvedSafeRowNums.has(r.source_row);
           if (!prev) {
@@ -3918,7 +4254,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         let finalDuplicateCount = totalDuplicateCount;
 
         const rpcInputRows =
-          importMode === 'replace' ? allNormalizedRows : [...rowsToInsert, ...rowsToUpdate];
+          importMode === 'replace' ? resolvedNormalizedRows : [...rowsToInsert, ...rowsToUpdate];
         const rpcBaseRejected =
           importMode === 'replace' ? remainingParserRejected.length : totalRejectedCount;
         const rpcBaseDuplicate =
@@ -4006,7 +4342,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
             if (importMode === 'replace') {
               const groupedNext = new Map<string, Array<Record<string, unknown>>>();
-              for (const r of allNormalizedRows) {
+              for (const r of resolvedNormalizedRows) {
                 const prev = existingStore.byKey.get(r.claim_key);
                 const record =
                   prev && !haveClaimFieldsChanged(prev, r)
@@ -4261,7 +4597,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             };
 
             if (importMode === 'replace') {
-              const incomingKeySet = new Set(allNormalizedRows.map((r) => r.claim_key));
+              const incomingKeySet = new Set(resolvedNormalizedRows.map((r) => r.claim_key));
               const staleIdsToDelete: string[] = [];
               const survivingUnchangedKeys: string[] = [];
               const deltaKeySet = new Set(deltaRows.map((d) => d.claim_key));
@@ -4450,6 +4786,9 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         return {
           importedCount,
           updatedCount,
+          skippedUnchangedCount: skippedDuplicates.length,
+          resilientUpdatedCount,
+          excessInDbCount,
           rejectedCount: finalRejectedCount,
           duplicateCount: finalDuplicateCount,
           rejectedNotImportedCount,
@@ -4463,9 +4802,19 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       });
 
       const warnings = [...parsed.warnings];
+      if (importResult.resilientUpdatedCount > 0) {
+        warnings.push(
+          `${importResult.resilientUpdatedCount} modified claim(s) updated their existing database record cleanly without creating duplicate rows.`
+        );
+      }
+      if (importResult.excessInDbCount > 0) {
+        warnings.push(
+          `${importResult.excessInDbCount} record(s) in the portal database were absent from this Excel file. Review them in Admin Data Reconciliation if needed.`
+        );
+      }
       if (importResult.duplicateCount > 0) {
         warnings.push(
-          `${importResult.duplicateCount} duplicate record(s) already existed in the shared Claim Register and were skipped.`
+          `${importResult.duplicateCount} unchanged duplicate record(s) already existed in the shared Claim Register and were skipped.`
         );
       }
 
@@ -4550,6 +4899,92 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         // Non-fatal if unified reconciliation SQL migration has not been applied yet
       }
 
+      // Run automatic post-upload Excel-to-DB verification and persist reconciliation state
+      const postDbLoad = await loadAllCanonicalDbClaimRecords(admin);
+      const postRecon = buildExcelToDbReconciliation({
+        excelRows: combinedRowsToProcess.map((r) => ({
+          claimKey: scopeClaimKeyForOwner(r.claimKey, scope),
+          subBillNo: r.subBillNo,
+          cisfNo: r.cisfNo,
+          cisfNoNorm: r.cisfNoNorm,
+          rank: r.rank,
+          personnelName: r.personnelName,
+          patientRelation: r.patientRelation,
+          amountClaimed: r.amountClaimed,
+          amountPassed: r.amountPassed,
+          accountHash: r.accountHash,
+          accountLast4Hash: r.accountLast4Hash,
+          maskedAccount: r.maskedAccount,
+          claimRef: r.claimRef,
+          claimStatusOverride: r.claimStatusOverride,
+          remarks: r.remarks,
+          hospitalName: r.hospitalName,
+          sourceRow: r.sourceRow,
+        })),
+        excelDuplicateRowsCount: parsed.duplicateCount,
+        dbRowsRaw: postDbLoad.records,
+        scopeYear: 'all',
+        scopeMonth: 'all',
+        deps: getAnalyticsClassifierDeps(),
+      });
+
+      const nowIsoPost = new Date().toISOString();
+      const postStateSnapshot: AdminReconciliationStateSnapshot = {
+        status: postRecon.isExactMatch ? 'matched' : 'reconciliation_required',
+        requiresReconciliation: !postRecon.isExactMatch,
+        reconciliationMessage: postRecon.reconciliationMessage,
+        fileName: cleanName,
+        scopeYear: 'all',
+        scopeMonth: 'all',
+        lastReconciledAt: postRecon.isExactMatch ? nowIsoPost : null,
+        lastReconciledBy: postRecon.isExactMatch ? scope.username : null,
+        lastCheckedAt: nowIsoPost,
+        excelClaimCount: postRecon.summary.excelClaimCount,
+        dbClaimCount: postRecon.summary.dbClaimCount,
+        excelGrossAmount: postRecon.summary.excelGrossAmount,
+        dbGrossAmount: postRecon.summary.dbGrossAmount,
+        duplicateCount: postRecon.summary.duplicateRecordsCount,
+        missingCount: postRecon.summary.missingInDbCount,
+        excessCount: postRecon.summary.excessInDbCount,
+        statusMismatchCount: postRecon.summary.statusMismatchCount,
+        amountMismatchCount: postRecon.summary.amountMismatchCount,
+      };
+      try {
+        await saveReconciliationStateSnapshot(admin, scope.uid, postStateSnapshot);
+      } catch {
+        // non-fatal
+      }
+
+      const postAnalytics = computeClaimRegisterAnalytics(
+        postDbLoad.records.map((r) => ({
+          claimKey: r.claimKey,
+          cisfNoNorm: r.cisfNoNorm,
+          subBillNo: r.subBillNo,
+          amountClaimed: r.amountClaimed,
+          amountPassed: r.amountPassed,
+          claimStatusOverride: r.claimStatusOverride,
+          remarks: r.remarks,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+        })),
+        { year: 'all', month: 'all' },
+        postDbLoad.latestHistoryTs || nowIsoPost,
+        postStateSnapshot
+      );
+
+      const postIntegrityCheck: ClaimIntegrityCheckReport = {
+        allPassed:
+          Boolean(postAnalytics.reconciliation?.isComplete) &&
+          !postAnalytics.reconciliation?.requiresReconciliation,
+        requiresReconciliation: Boolean(postAnalytics.reconciliation?.requiresReconciliation),
+        reconciliationMessage:
+          postAnalytics.reconciliation?.reconciliationMessage || postRecon.reconciliationMessage,
+        duplicateKeyCount: postAnalytics.reconciliation?.duplicateKeysDetected || 0,
+        potentialDuplicateCount: postAnalytics.reconciliation?.potentialDuplicatesDetected || 0,
+        checks: postAnalytics.reconciliation?.integrityChecks || [],
+        checkedAt: nowIsoPost,
+      };
+
       const liveStats = await fetchLiveClaimPortalStats(admin);
       const approvableExceptionCount = importResult.combinedRejectedRows.filter(
         (r) => r.canApproveException
@@ -4563,6 +4998,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         totalRows: parsed.totalDataRows,
         importedCount: importResult.importedCount,
         updatedCount: importResult.updatedCount,
+        skippedUnchangedCount: importResult.skippedUnchangedCount,
+        excessInDbCount: importResult.excessInDbCount,
         rejectedCount: importResult.rejectedCount,
         duplicateCount: importResult.duplicateCount,
         rejectedNotImportedCount: importResult.rejectedNotImportedCount,
@@ -4574,6 +5011,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         storageSaved: Boolean(storagePath),
         warnings,
         reconciliation: reconciliationSummary,
+        integrityCheck: postIntegrityCheck,
         rejectedRows: importResult.combinedRejectedRows.slice(0, 5000),
         stats: liveStats,
         historyEntry: {
@@ -4588,7 +5026,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           duplicateCount: importResult.duplicateCount,
           importedBy: scope.username,
           status: importResult.rejectedCount > 0 ? 'Partial' : 'Success',
-          createdAt: new Date().toISOString(),
+          createdAt: nowIsoPost,
         },
       });
     } catch (err) {
@@ -5295,75 +5733,39 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     try {
       await ensureSharedRegisterDeduplicated(admin);
 
-      // All authenticated users & admins view complete shared upload history & deduplicated portal claim totals
-      const [{ data: histRows, error: histErr }, primaryAgg] = await Promise.all([
+      // Single source of truth: always compute Portal Claim Totals via unified fetchLiveClaimPortalStats
+      const [{ data: histRows, error: histErr }, unifiedStats] = await Promise.all([
         admin
           .from('claim_import_history')
           .select('*')
           .order('created_at', { ascending: false })
           .limit(100),
-        fetchAllPrimaryMedicalClaims(admin, 'cisf_no_norm, amount_claimed, amount_passed').catch(
-          (err) => ({ rows: [], tableMissing: isMissingClaimColumnOrTableError(err) })
-        ),
+        fetchLiveClaimPortalStats(admin),
       ]);
 
-      if (isMissingClaimColumnOrTableError(histErr) || primaryAgg.tableMissing) {
-        const [histWork, claimBuckets] = await Promise.all([
-          Promise.all([
-            admin
-              .from('user_work')
-              .select('content, created_at')
-              .like('id', `${WORK_HISTORY_PREFIX}%`)
-              .order('created_at', { ascending: false })
-              .limit(100),
-            admin
-              .from('user_work')
-              .select('content, created_at')
-              .like('id', `${WORK_USER_ROOT_PREFIX}%::history::%`)
-              .order('created_at', { ascending: false })
-              .limit(100),
-          ]).then(([a, b]) =>
-            [...(a.data || []), ...(b.data || [])]
-              .sort((x, y) => {
-                const cx = String((x.content as { created_at?: string })?.created_at || x.created_at || '');
-                const cy = String((y.content as { created_at?: string })?.created_at || y.created_at || '');
-                return cy.localeCompare(cx);
-              })
-              .slice(0, 100)
-          ),
-          Promise.all([
-            fallbackLoadClaimBuckets(admin, WORK_CLAIM_PREFIX),
-            fallbackLoadClaimBuckets(admin, `${WORK_USER_ROOT_PREFIX}%::cisf::`),
-          ]).then(([adminBuckets, userBuckets]) => [...adminBuckets, ...userBuckets]),
-        ]);
-
-        const uniquePersonnelSet = new Set<string>();
-        const seenClaimKeys = new Set<string>();
-        let totalClaims = 0;
-        let totalClaimed = 0;
-        let totalPassed = 0;
-        let totalPending = 0;
-        for (const bucket of claimBuckets) {
-          const claims = Array.isArray(bucket.content?.claims) ? bucket.content.claims : [];
-          if (claims.length > 0) {
-            uniquePersonnelSet.add(
-              normalizeCisfNo(
-                String(bucket.content?.cisfNoNorm || bucket.id.split('::cisf::').pop() || '')
-              )
-            );
-          }
-          for (const r of claims) {
-            const k = String(r.claim_key || r.id || '');
-            if (k && seenClaimKeys.has(k)) continue;
-            if (k) seenClaimKeys.add(k);
-            totalClaims += 1;
-            const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
-            const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
-            totalClaimed = roundCurrency(totalClaimed + claimed);
-            totalPassed = roundCurrency(totalPassed + passed);
-            totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
-          }
-        }
+      if (isMissingClaimColumnOrTableError(histErr)) {
+        const histWork = await Promise.all([
+          admin
+            .from('user_work')
+            .select('content, created_at')
+            .like('id', `${WORK_HISTORY_PREFIX}%`)
+            .order('created_at', { ascending: false })
+            .limit(100),
+          admin
+            .from('user_work')
+            .select('content, created_at')
+            .like('id', `${WORK_USER_ROOT_PREFIX}%::history::%`)
+            .order('created_at', { ascending: false })
+            .limit(100),
+        ]).then(([a, b]) =>
+          [...(a.data || []), ...(b.data || [])]
+            .sort((x, y) => {
+              const cx = String((x.content as { created_at?: string })?.created_at || x.created_at || '');
+              const cy = String((y.content as { created_at?: string })?.created_at || y.created_at || '');
+              return cy.localeCompare(cx);
+            })
+            .slice(0, 100)
+        );
 
         res.json({
           ok: true,
@@ -5386,31 +5788,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
               createdAt: String(h.created_at || row.created_at || ''),
             };
           }),
-          stats: {
-            totalClaims,
-            uniquePersonnel: uniquePersonnelSet.size,
-            totalClaimed,
-            totalPassed,
-            totalPending,
-          },
+          stats: unifiedStats,
         });
         return;
       }
 
       if (histErr) throw histErr;
-
-      const uniquePersonnelSet = new Set<string>();
-      let totalClaimed = 0;
-      let totalPassed = 0;
-      let totalPending = 0;
-      for (const r of primaryAgg.rows) {
-        uniquePersonnelSet.add(normalizeCisfNo(String(r.cisf_no_norm || '')));
-        const claimed = roundCurrency(Math.max(0, Number(r.amount_claimed) || 0));
-        const passed = roundCurrency(Math.max(0, Number(r.amount_passed) || 0));
-        totalClaimed = roundCurrency(totalClaimed + claimed);
-        totalPassed = roundCurrency(totalPassed + passed);
-        totalPending = roundCurrency(totalPending + Math.max(0, claimed - passed));
-      }
 
       res.json({
         ok: true,
@@ -5430,13 +5813,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
           errorSummary: Array.isArray(h.error_summary) ? h.error_summary : [],
           createdAt: String(h.created_at || ''),
         })),
-        stats: {
-          totalClaims: primaryAgg.rows.length,
-          uniquePersonnel: uniquePersonnelSet.size,
-          totalClaimed,
-          totalPassed,
-          totalPending,
-        },
+        stats: unifiedStats,
       });
     } catch (err) {
       console.error('Claim import history error:', err);
@@ -5484,6 +5861,727 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     requireAdminRole,
     async (req: ClaimPortalAuthedRequest, res: Response) => {
       await handleHistoryRequest(req, res, false);
+    }
+  );
+
+  // Admin: Excel-to-Database Reconciliation Status & Live Integrity Audit
+  app.get(
+    '/api/admin/claims/reconciliation/status',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (_req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({
+          error: 'SUPABASE_SERVICE_ROLE_KEY is required to run data reconciliation.',
+        });
+        return;
+      }
+
+      try {
+        const [{ records, latestHistoryTs }, lastStateSaved] = await Promise.all([
+          loadAllCanonicalDbClaimRecords(admin),
+          loadReconciliationStateSnapshot(admin),
+        ]);
+        const analytics = computeClaimRegisterAnalytics(
+          records.map((r) => ({
+            claimKey: r.claimKey,
+            cisfNoNorm: r.cisfNoNorm,
+            subBillNo: r.subBillNo,
+            amountClaimed: r.amountClaimed,
+            amountPassed: r.amountPassed,
+            claimStatusOverride: r.claimStatusOverride,
+            remarks: r.remarks,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+          })),
+          { year: 'all', month: 'all' },
+          latestHistoryTs || null,
+          lastStateSaved
+        );
+        const liveStats = await fetchLiveClaimPortalStats(admin);
+        const checks = analytics.reconciliation?.integrityChecks || [];
+        const allPassed =
+          Boolean(analytics.reconciliation?.isComplete) &&
+          !analytics.reconciliation?.requiresReconciliation;
+
+        const integrityCheck: ClaimIntegrityCheckReport = {
+          allPassed,
+          requiresReconciliation: !allPassed,
+          reconciliationMessage:
+            analytics.reconciliation?.reconciliationMessage ||
+            (allPassed
+              ? 'Data Reconciled Successfully — Excel and Portal Records Matched.'
+              : 'Data Reconciliation Required — Medical Register and Portal figures do not match.'),
+          duplicateKeyCount: analytics.reconciliation?.duplicateKeysDetected || 0,
+          potentialDuplicateCount: analytics.reconciliation?.potentialDuplicatesDetected || 0,
+          checks,
+          checkedAt: new Date().toISOString(),
+        };
+
+        const defaultState: AdminReconciliationStateSnapshot = lastStateSaved || {
+          status: allPassed ? 'matched' : 'reconciliation_required',
+          requiresReconciliation: !allPassed,
+          reconciliationMessage: integrityCheck.reconciliationMessage,
+          lastReconciledAt: null,
+          lastReconciledBy: null,
+          lastCheckedAt: integrityCheck.checkedAt,
+          excelClaimCount: null,
+          dbClaimCount: liveStats.totalClaims,
+          excelGrossAmount: null,
+          dbGrossAmount: liveStats.grossClaimed ?? liveStats.totalClaimed,
+          duplicateCount: integrityCheck.duplicateKeyCount,
+          missingCount: 0,
+          excessCount: 0,
+          statusMismatchCount: 0,
+          amountMismatchCount: 0,
+        };
+
+        res.json({
+          ok: true,
+          liveStats,
+          integrityCheck,
+          lastState: {
+            ...defaultState,
+            dbClaimCount: liveStats.totalClaims,
+            dbGrossAmount: liveStats.grossClaimed ?? liveStats.totalClaimed,
+            requiresReconciliation:
+              defaultState.requiresReconciliation || integrityCheck.requiresReconciliation,
+          },
+          availableYears: analytics.availableYears,
+          availableMonths: analytics.availableMonths || [],
+        } satisfies AdminReconciliationStatusResponse);
+      } catch (err) {
+        console.error('Admin reconciliation status error:', err);
+        res.status(500).json({ error: 'Unable to load admin reconciliation status.' });
+      }
+    }
+  );
+
+  // Admin: Preview Full Excel-to-Database Reconciliation (Read-Only Diff)
+  app.post(
+    '/api/admin/claims/reconcile/preview',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({
+          error: 'SUPABASE_SERVICE_ROLE_KEY is required for Excel-to-Database reconciliation.',
+        });
+        return;
+      }
+
+      try {
+        const { fileName, fileBase64, scopeYear, scopeMonth } = req.body as {
+          fileName?: string;
+          fileBase64?: string;
+          scopeYear?: number | 'all';
+          scopeMonth?: number | 'all';
+        };
+        const cleanName = String(fileName || '').trim();
+        const b64 = String(fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+        if (!cleanName || !b64) {
+          res.status(400).json({ error: 'Verified Excel file name and payload are required.' });
+          return;
+        }
+        const buffer = Buffer.from(b64, 'base64');
+        if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+          res.status(400).json({ error: 'Excel file size must be between 1 byte and 20 MB.' });
+          return;
+        }
+
+        const yearFilter: number | 'all' =
+          typeof scopeYear === 'number' && Number.isInteger(scopeYear) ? scopeYear : 'all';
+        const monthFilter: number | 'all' =
+          typeof scopeMonth === 'number' &&
+          Number.isInteger(scopeMonth) &&
+          scopeMonth >= 1 &&
+          scopeMonth <= 12
+            ? scopeMonth
+            : 'all';
+
+        const parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
+        const excelRows: ReconcileCanonicalClaimRecord[] = parsed.validRows.map((r) => ({
+          claimKey: r.claimKey,
+          subBillNo: r.subBillNo,
+          cisfNo: r.cisfNo,
+          cisfNoNorm: r.cisfNoNorm,
+          rank: r.rank,
+          personnelName: r.personnelName,
+          patientRelation: r.patientRelation,
+          amountClaimed: r.amountClaimed,
+          amountPassed: r.amountPassed,
+          accountHash: r.accountHash,
+          accountLast4Hash: r.accountLast4Hash,
+          maskedAccount: r.maskedAccount,
+          claimRef: r.claimRef,
+          claimStatusOverride: r.claimStatusOverride,
+          remarks: r.remarks,
+          hospitalName: r.hospitalName,
+          sourceRow: r.sourceRow,
+        }));
+
+        const dbLoad = await loadAllCanonicalDbClaimRecords(admin);
+        const recon = buildExcelToDbReconciliation({
+          excelRows,
+          excelDuplicateRowsCount: parsed.duplicateCount,
+          dbRowsRaw: dbLoad.records,
+          scopeYear: yearFilter,
+          scopeMonth: monthFilter,
+          deps: getAnalyticsClassifierDeps(),
+        });
+
+        const nowIso = new Date().toISOString();
+        const previewStateSnapshot: AdminReconciliationStateSnapshot = {
+          status: recon.isExactMatch ? 'matched' : 'reconciliation_required',
+          requiresReconciliation: !recon.isExactMatch,
+          reconciliationMessage: recon.reconciliationMessage,
+          fileName: cleanName,
+          scopeYear: yearFilter,
+          scopeMonth: monthFilter,
+          lastReconciledAt: recon.isExactMatch ? nowIso : null,
+          lastReconciledBy: recon.isExactMatch ? req.sbAuth!.profile.username : null,
+          lastCheckedAt: nowIso,
+          excelClaimCount: recon.summary.excelClaimCount,
+          dbClaimCount: recon.summary.dbClaimCount,
+          excelGrossAmount: recon.summary.excelGrossAmount,
+          dbGrossAmount: recon.summary.dbGrossAmount,
+          duplicateCount: recon.summary.duplicateRecordsCount,
+          missingCount: recon.summary.missingInDbCount,
+          excessCount: recon.summary.excessInDbCount,
+          statusMismatchCount: recon.summary.statusMismatchCount,
+          amountMismatchCount: recon.summary.amountMismatchCount,
+        };
+        try {
+          await saveReconciliationStateSnapshot(admin, req.sbAuth!.uid, previewStateSnapshot);
+        } catch {
+          // non-fatal
+        }
+
+        const analytics = computeClaimRegisterAnalytics(
+          dbLoad.records.map((r) => ({
+            claimKey: r.claimKey,
+            cisfNoNorm: r.cisfNoNorm,
+            subBillNo: r.subBillNo,
+            amountClaimed: r.amountClaimed,
+            amountPassed: r.amountPassed,
+            claimStatusOverride: r.claimStatusOverride,
+            remarks: r.remarks,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+          })),
+          { year: yearFilter, month: monthFilter },
+          dbLoad.latestHistoryTs || null,
+          previewStateSnapshot
+        );
+
+        const integrityCheck: ClaimIntegrityCheckReport = {
+          allPassed:
+            Boolean(analytics.reconciliation?.isComplete) &&
+            !analytics.reconciliation?.requiresReconciliation &&
+            recon.isExactMatch,
+          requiresReconciliation: !recon.isExactMatch || Boolean(analytics.reconciliation?.requiresReconciliation),
+          reconciliationMessage: recon.reconciliationMessage,
+          duplicateKeyCount: recon.summary.duplicateRecordsCount,
+          potentialDuplicateCount: analytics.reconciliation?.potentialDuplicatesDetected || 0,
+          checks: analytics.reconciliation?.integrityChecks || [],
+          checkedAt: nowIso,
+        };
+
+        res.json({
+          ok: true,
+          fileName: cleanName,
+          scope: { year: yearFilter, month: monthFilter },
+          isExactMatch: recon.isExactMatch,
+          reconciliationMessage: recon.reconciliationMessage,
+          parsedValidExcelRows: excelRows.length,
+          excelParserRejectedCount: parsed.rejectedRows.length,
+          summary: recon.summary,
+          categoryComparison: recon.categoryComparison,
+          differences: recon.differences.slice(0, 5000),
+          differencesTruncated: recon.differences.length > 5000,
+          totalDifferencesCount: recon.differences.length,
+          integrityCheck,
+          warnings: parsed.warnings,
+        } satisfies ExcelReconciliationPreviewResponse);
+      } catch (err) {
+        console.error('Admin reconcile preview error:', err);
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Unable to run Excel-to-Database reconciliation preview.',
+        });
+      }
+    }
+  );
+
+  // Admin: Apply Confirmed Reconciliation Changes with Mandatory Pre-Change Database Backup
+  app.post(
+    '/api/admin/claims/reconcile/apply',
+    setNoStore,
+    requireSupabaseAuth,
+    requireAdminRole,
+    async (req: ClaimPortalAuthedRequest, res: Response) => {
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const admin = createAdminClient(url, serviceRoleKey);
+      if (!admin) {
+        res.status(503).json({
+          error: 'SUPABASE_SERVICE_ROLE_KEY is required to apply data reconciliation.',
+        });
+        return;
+      }
+
+      try {
+        const body = req.body as ExcelReconciliationApplyRequest;
+        if (body.confirmReconciliation !== true) {
+          res.status(400).json({
+            error:
+              'Explicit administrator confirmation (confirmReconciliation: true) is required before applying reconciliation changes.',
+          });
+          return;
+        }
+
+        const cleanName = String(body.fileName || '').trim();
+        const b64 = String(body.fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+        if (!cleanName || !b64) {
+          res.status(400).json({ error: 'Verified Excel file name and payload are required.' });
+          return;
+        }
+        const buffer = Buffer.from(b64, 'base64');
+        if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) {
+          res.status(400).json({ error: 'Excel file size must be between 1 byte and 20 MB.' });
+          return;
+        }
+
+        const yearFilter: number | 'all' =
+          typeof body.scopeYear === 'number' && Number.isInteger(body.scopeYear)
+            ? body.scopeYear
+            : 'all';
+        const monthFilter: number | 'all' =
+          typeof body.scopeMonth === 'number' &&
+          Number.isInteger(body.scopeMonth) &&
+          body.scopeMonth >= 1 &&
+          body.scopeMonth <= 12
+            ? body.scopeMonth
+            : 'all';
+
+        const parsed = parseMedicalClaimsExcel(buffer, cleanName, serviceRoleKey);
+        const excelRows: ReconcileCanonicalClaimRecord[] = parsed.validRows.map((r) => ({
+          claimKey: r.claimKey,
+          subBillNo: r.subBillNo,
+          cisfNo: r.cisfNo,
+          cisfNoNorm: r.cisfNoNorm,
+          rank: r.rank,
+          personnelName: r.personnelName,
+          patientRelation: r.patientRelation,
+          amountClaimed: r.amountClaimed,
+          amountPassed: r.amountPassed,
+          accountHash: r.accountHash,
+          accountLast4Hash: r.accountLast4Hash,
+          maskedAccount: r.maskedAccount,
+          claimRef: r.claimRef,
+          claimStatusOverride: r.claimStatusOverride,
+          remarks: r.remarks,
+          hospitalName: r.hospitalName,
+          sourceRow: r.sourceRow,
+        }));
+
+        const applyResult = await withClaimWriteLock(async () => {
+          const dbLoad = await loadAllCanonicalDbClaimRecords(admin);
+          const recon = buildExcelToDbReconciliation({
+            excelRows,
+            excelDuplicateRowsCount: parsed.duplicateCount,
+            dbRowsRaw: dbLoad.records,
+            scopeYear: yearFilter,
+            scopeMonth: monthFilter,
+            deps: getAnalyticsClassifierDeps(),
+          });
+
+          const selectedSet =
+            Array.isArray(body.selectedDiffIds) && body.selectedDiffIds.length > 0
+              ? new Set(body.selectedDiffIds)
+              : null;
+          const cats = body.applyCategories || {
+            insertMissing: true,
+            updateMismatched: true,
+            deduplicateDb: true,
+            removeExcessDb: true,
+          };
+
+          const diffsToApply = recon.differences.filter((d) => {
+            if (selectedSet && !selectedSet.has(d.diffId)) return false;
+            if (d.proposedAction === 'insert') return cats.insertMissing !== false;
+            if (d.proposedAction === 'update') return cats.updateMismatched !== false;
+            if (d.proposedAction === 'deduplicate') return cats.deduplicateDb !== false;
+            if (d.proposedAction === 'remove_excess') return cats.removeExcessDb !== false;
+            return true;
+          });
+
+          const nowIso = new Date().toISOString();
+          const backupId = `recon_bkp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+          // Collect FULL JSON backup of ALL affected DB records BEFORE any change
+          const affectedRecordsBackup: Array<Record<string, unknown>> = [];
+          const backedUpIds = new Set<string>();
+          for (const d of diffsToApply) {
+            if (d.databaseRecord?.claimKey) {
+              const rawRec = dbLoad.rawRowsByKey.get(d.databaseRecord.claimKey);
+              if (rawRec) {
+                const uidKey = String(rawRec.id || rawRec.claim_key || '');
+                if (!backedUpIds.has(uidKey)) {
+                  backedUpIds.add(uidKey);
+                  affectedRecordsBackup.push({ ...rawRec });
+                }
+              }
+            }
+          }
+
+          await saveReconciliationBackupSnapshot(admin, req.sbAuth!.uid, {
+            backupId,
+            createdBy: req.sbAuth!.profile.username,
+            createdAt: nowIso,
+            fileName: cleanName,
+            scope: { year: yearFilter, month: monthFilter },
+            affectedRecordsCount: affectedRecordsBackup.length,
+            records: affectedRecordsBackup,
+          });
+
+          const batchIdForNew = `recon_batch_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          const matchedPairByTargetKey = new Map<string, ReconcileCanonicalClaimRecord>();
+          for (const pair of recon.matchedPairs) {
+            matchedPairByTargetKey.set(pair.dbRow.claimKey, pair.excelRow);
+          }
+          const missingByKey = new Map<string, ReconcileCanonicalClaimRecord>();
+          for (const ex of excelRows) {
+            missingByKey.set(ex.claimKey, ex);
+          }
+          const dupByClaimKeyAndId = new Map<string, ReconcileCanonicalClaimRecord>();
+          for (const dup of recon.duplicateDbRows) {
+            dupByClaimKeyAndId.set(`${dup.claimKey}::${dup.id || ''}`, dup);
+          }
+
+          let insertedCount = 0;
+          let updatedCount = 0;
+          let deduplicatedCount = 0;
+          let removedExcessCount = 0;
+
+          if (dbLoad.mode === 'primary') {
+            // 1. Delete exact duplicate IDs (never deleting all records)
+            const dupIds: string[] = [];
+            for (const d of diffsToApply) {
+              if (d.proposedAction === 'deduplicate') {
+                for (const [, dupRec] of dupByClaimKeyAndId.entries()) {
+                  if (dupRec.claimKey === d.targetClaimKey && dupRec.id) {
+                    dupIds.push(dupRec.id);
+                  }
+                }
+              }
+            }
+            for (let i = 0; i < dupIds.length; i += 200) {
+              const slice = dupIds.slice(i, i + 200);
+              const { error: delErr } = await admin
+                .from('medical_claims')
+                .delete()
+                .in('id', slice);
+              if (delErr) throw delErr;
+              deduplicatedCount += slice.length;
+            }
+
+            // 2. Delete specifically confirmed excess DB records
+            const excessKeys = diffsToApply
+              .filter((d) => d.proposedAction === 'remove_excess')
+              .map((d) => d.targetClaimKey)
+              .filter(Boolean);
+            for (let i = 0; i < excessKeys.length; i += 200) {
+              const slice = excessKeys.slice(i, i + 200);
+              const { error: excDelErr } = await admin
+                .from('medical_claims')
+                .delete()
+                .in('claim_key', slice);
+              if (excDelErr) throw excDelErr;
+              removedExcessCount += slice.length;
+            }
+
+            // 3. Upsert missing & updated records cleanly
+            const upsertPayloads: Array<Record<string, unknown>> = [];
+            for (const d of diffsToApply) {
+              if (d.proposedAction === 'insert') {
+                const ex = missingByKey.get(d.targetClaimKey);
+                if (!ex) continue;
+                upsertPayloads.push({
+                  claim_key: ex.claimKey,
+                  batch_id: batchIdForNew,
+                  sub_bill_no: ex.subBillNo,
+                  cisf_no: ex.cisfNo,
+                  cisf_no_norm: ex.cisfNoNorm,
+                  rank: ex.rank,
+                  personnel_name: ex.personnelName,
+                  patient_relation: ex.patientRelation,
+                  amount_claimed: ex.amountClaimed,
+                  amount_passed: ex.amountPassed,
+                  account_hash: ex.accountHash,
+                  account_last4_hash: ex.accountLast4Hash,
+                  masked_account: ex.maskedAccount,
+                  claim_ref: ex.claimRef,
+                  claim_status_override: ex.claimStatusOverride,
+                  remarks: ex.remarks,
+                  hospital_name: ex.hospitalName,
+                  source_row: ex.sourceRow,
+                  owner_scope: 'admin',
+                  uploaded_by_user_id: req.sbAuth!.uid,
+                  updated_at: nowIso,
+                });
+                insertedCount += 1;
+              } else if (d.proposedAction === 'update') {
+                const ex = matchedPairByTargetKey.get(d.targetClaimKey);
+                if (!ex) continue;
+                upsertPayloads.push({
+                  claim_key: d.targetClaimKey,
+                  sub_bill_no: ex.subBillNo,
+                  cisf_no: ex.cisfNo,
+                  cisf_no_norm: ex.cisfNoNorm,
+                  rank: ex.rank,
+                  personnel_name: ex.personnelName,
+                  patient_relation: ex.patientRelation,
+                  amount_claimed: ex.amountClaimed,
+                  amount_passed: ex.amountPassed,
+                  account_hash: ex.accountHash,
+                  account_last4_hash: ex.accountLast4Hash,
+                  masked_account: ex.maskedAccount,
+                  claim_ref: ex.claimRef,
+                  claim_status_override: ex.claimStatusOverride,
+                  remarks: ex.remarks,
+                  hospital_name: ex.hospitalName,
+                  source_row: ex.sourceRow,
+                  updated_at: nowIso,
+                });
+                updatedCount += 1;
+              }
+            }
+
+            for (let i = 0; i < upsertPayloads.length; i += 200) {
+              const slice = upsertPayloads.slice(i, i + 200);
+              const { error: upErr } = await admin
+                .from('medical_claims')
+                .upsert(slice, { onConflict: 'claim_key' });
+              if (upErr) throw upErr;
+            }
+          } else {
+            // Fallback user_work bucket mutation
+            const excessSet = new Set(
+              diffsToApply
+                .filter((d) => d.proposedAction === 'remove_excess')
+                .map((d) => d.targetClaimKey)
+            );
+            const dedupSet = new Set(
+              diffsToApply
+                .filter((d) => d.proposedAction === 'deduplicate')
+                .map((d) => d.targetClaimKey)
+            );
+            const nextByCisf = new Map<string, Array<Record<string, unknown>>>();
+            const seenFallbackDedup = new Set<string>();
+
+            for (const rec of dbLoad.records) {
+              const rawRec = dbLoad.rawRowsByKey.get(rec.claimKey) || {};
+              if (excessSet.has(rec.claimKey)) {
+                removedExcessCount += 1;
+                continue;
+              }
+              if (dedupSet.has(rec.claimKey)) {
+                if (seenFallbackDedup.has(rec.claimKey)) {
+                  deduplicatedCount += 1;
+                  continue;
+                }
+                seenFallbackDedup.add(rec.claimKey);
+              }
+              const updEx = diffsToApply.some(
+                (d) => d.proposedAction === 'update' && d.targetClaimKey === rec.claimKey
+              )
+                ? matchedPairByTargetKey.get(rec.claimKey)
+                : null;
+              const nextRec = updEx
+                ? {
+                    ...rawRec,
+                    sub_bill_no: updEx.subBillNo,
+                    cisf_no: updEx.cisfNo,
+                    cisf_no_norm: updEx.cisfNoNorm,
+                    rank: updEx.rank,
+                    personnel_name: updEx.personnelName,
+                    patient_relation: updEx.patientRelation,
+                    amount_claimed: updEx.amountClaimed,
+                    amount_passed: updEx.amountPassed,
+                    account_hash: updEx.accountHash,
+                    account_last4_hash: updEx.accountLast4Hash,
+                    masked_account: updEx.maskedAccount,
+                    claim_ref: updEx.claimRef,
+                    claim_status_override: updEx.claimStatusOverride,
+                    remarks: updEx.remarks,
+                    hospital_name: updEx.hospitalName,
+                    source_row: updEx.sourceRow,
+                    updated_at: nowIso,
+                  }
+                : rawRec;
+              if (updEx) updatedCount += 1;
+              const arr = nextByCisf.get(rec.cisfNoNorm) || [];
+              arr.push(nextRec);
+              nextByCisf.set(rec.cisfNoNorm, arr);
+            }
+
+            for (const d of diffsToApply) {
+              if (d.proposedAction !== 'insert') continue;
+              const ex = missingByKey.get(d.targetClaimKey);
+              if (!ex) continue;
+              const arr = nextByCisf.get(ex.cisfNoNorm) || [];
+              arr.push({
+                id: deterministicFallbackUuid(ex.claimKey),
+                claim_key: ex.claimKey,
+                batch_id: batchIdForNew,
+                sub_bill_no: ex.subBillNo,
+                cisf_no: ex.cisfNo,
+                cisf_no_norm: ex.cisfNoNorm,
+                rank: ex.rank,
+                personnel_name: ex.personnelName,
+                patient_relation: ex.patientRelation,
+                amount_claimed: ex.amountClaimed,
+                amount_passed: ex.amountPassed,
+                account_hash: ex.accountHash,
+                account_last4_hash: ex.accountLast4Hash,
+                masked_account: ex.maskedAccount,
+                claim_ref: ex.claimRef,
+                claim_status_override: ex.claimStatusOverride,
+                remarks: ex.remarks,
+                hospital_name: ex.hospitalName,
+                source_row: ex.sourceRow,
+                owner_scope: 'admin',
+                created_at: nowIso,
+                updated_at: nowIso,
+              });
+              nextByCisf.set(ex.cisfNoNorm, arr);
+              insertedCount += 1;
+            }
+
+            for (const [cisfNorm, claims] of nextByCisf.entries()) {
+              await admin.from('user_work').upsert(
+                {
+                  id: `${WORK_CLAIM_PREFIX}${cisfNorm}`,
+                  user_id: req.sbAuth!.uid,
+                  title: '__CLAIM_PORTAL_CLAIMS__',
+                  content: { cisfNoNorm: cisfNorm, ownerScope: 'admin', claims },
+                },
+                { onConflict: 'id' }
+              );
+            }
+          }
+
+          // Re-verify live DB against verified Excel immediately after reconciliation
+          const dbAfter = await loadAllCanonicalDbClaimRecords(admin);
+          const reconAfter = buildExcelToDbReconciliation({
+            excelRows,
+            excelDuplicateRowsCount: parsed.duplicateCount,
+            dbRowsRaw: dbAfter.records,
+            scopeYear: yearFilter,
+            scopeMonth: monthFilter,
+            deps: getAnalyticsClassifierDeps(),
+          });
+
+          const appliedCount =
+            insertedCount + updatedCount + deduplicatedCount + removedExcessCount;
+          const nextState: AdminReconciliationStateSnapshot = {
+            status: reconAfter.isExactMatch ? 'matched' : 'reconciliation_required',
+            requiresReconciliation: !reconAfter.isExactMatch,
+            reconciliationMessage: reconAfter.reconciliationMessage,
+            fileName: cleanName,
+            scopeYear: yearFilter,
+            scopeMonth: monthFilter,
+            lastReconciledAt: reconAfter.isExactMatch ? nowIso : null,
+            lastReconciledBy: reconAfter.isExactMatch ? req.sbAuth!.profile.username : null,
+            lastCheckedAt: nowIso,
+            excelClaimCount: reconAfter.summary.excelClaimCount,
+            dbClaimCount: reconAfter.summary.dbClaimCount,
+            excelGrossAmount: reconAfter.summary.excelGrossAmount,
+            dbGrossAmount: reconAfter.summary.dbGrossAmount,
+            duplicateCount: reconAfter.summary.duplicateRecordsCount,
+            missingCount: reconAfter.summary.missingInDbCount,
+            excessCount: reconAfter.summary.excessInDbCount,
+            statusMismatchCount: reconAfter.summary.statusMismatchCount,
+            amountMismatchCount: reconAfter.summary.amountMismatchCount,
+            lastBackupId: backupId,
+          };
+          await saveReconciliationStateSnapshot(admin, req.sbAuth!.uid, nextState);
+
+          await admin.from('audit_logs').insert({
+            user_id: req.sbAuth!.uid,
+            username: req.sbAuth!.profile.username,
+            action: 'CLAIM_DATA_RECONCILED',
+            details: `Admin reconciled Claim Register with ${cleanName} (backup=${backupId}): inserted=${insertedCount}, updated=${updatedCount}, deduplicated=${deduplicatedCount}, excessRemoved=${removedExcessCount}, matchedAfter=${reconAfter.isExactMatch}`,
+            device: 'Web Browser',
+          });
+
+          const analyticsAfter = computeClaimRegisterAnalytics(
+            dbAfter.records.map((r) => ({
+              claimKey: r.claimKey,
+              cisfNoNorm: r.cisfNoNorm,
+              subBillNo: r.subBillNo,
+              amountClaimed: r.amountClaimed,
+              amountPassed: r.amountPassed,
+              claimStatusOverride: r.claimStatusOverride,
+              remarks: r.remarks,
+              createdAt: r.createdAt,
+              updatedAt: r.updatedAt,
+            })),
+            { year: yearFilter, month: monthFilter },
+            dbAfter.latestHistoryTs || nowIso,
+            nextState
+          );
+          const liveStatsAfter = await fetchLiveClaimPortalStats(admin);
+
+          return {
+            ok: true,
+            backupId,
+            backupRecordCount: affectedRecordsBackup.length,
+            appliedCount,
+            insertedCount,
+            updatedCount,
+            deduplicatedCount,
+            removedExcessCount,
+            message: reconAfter.isExactMatch
+              ? 'Data Reconciled Successfully — Excel and Portal Records Matched.'
+              : 'Selected corrections applied with backup preserved. Remaining differences still require review.',
+            isExactMatchAfter: reconAfter.isExactMatch,
+            summaryAfter: reconAfter.summary,
+            categoryComparisonAfter: reconAfter.categoryComparison,
+            integrityCheckAfter: {
+              allPassed:
+                Boolean(analyticsAfter.reconciliation?.isComplete) && reconAfter.isExactMatch,
+              requiresReconciliation: !reconAfter.isExactMatch,
+              reconciliationMessage: reconAfter.reconciliationMessage,
+              duplicateKeyCount: reconAfter.summary.duplicateRecordsCount,
+              potentialDuplicateCount:
+                analyticsAfter.reconciliation?.potentialDuplicatesDetected || 0,
+              checks: analyticsAfter.reconciliation?.integrityChecks || [],
+              checkedAt: nowIso,
+            },
+            liveStatsAfter,
+            lastState: nextState,
+          } satisfies ExcelReconciliationApplyResponse;
+        });
+
+        res.json(applyResult);
+      } catch (err) {
+        console.error('Admin reconcile apply error:', err);
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to apply reconciliation corrections. Existing records remain unchanged.',
+        });
+      }
     }
   );
 
@@ -7510,7 +8608,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     const [primaryRes, latestHistRes] = await Promise.all([
       fetchAllPrimaryMedicalClaims(
         admin,
-        'claim_key, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at'
+        'claim_key, cisf_no_norm, sub_bill_no, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at'
       ).catch((err) => ({
         rows: [] as Array<Record<string, unknown>>,
         tableMissing: isMissingClaimColumnOrTableError(err),
@@ -7536,8 +8634,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     if (!primaryRes.tableMissing) {
       sanitizedRows = primaryRes.rows.map((r) => ({
         claimKey: String(r.claim_key || ''),
-        amountClaimed: Number(r.amount_claimed) || 0,
-        amountPassed: Number(r.amount_passed) || 0,
+        cisfNoNorm: normalizeCisfNo(String(r.cisf_no_norm || '')),
+        subBillNo: String(r.sub_bill_no || ''),
+        amountClaimed: paiseToRupees(Math.max(0, toPaise(r.amount_claimed))),
+        amountPassed: paiseToRupees(Math.max(0, toPaise(r.amount_passed))),
         claimStatusOverride: String(r.claim_status_override || ''),
         remarks: String(r.remarks || ''),
         createdAt: String(r.created_at || ''),
@@ -7579,8 +8679,12 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         for (const c of claims) {
           sanitizedRows.push({
             claimKey: String(c.claim_key || c.id || ''),
-            amountClaimed: Number(c.amount_claimed) || 0,
-            amountPassed: Number(c.amount_passed) || 0,
+            cisfNoNorm: normalizeCisfNo(
+              String(c.cisf_no_norm || bucket.content?.cisfNoNorm || '')
+            ),
+            subBillNo: String(c.sub_bill_no || ''),
+            amountClaimed: paiseToRupees(Math.max(0, toPaise(c.amount_claimed))),
+            amountPassed: paiseToRupees(Math.max(0, toPaise(c.amount_passed))),
             claimStatusOverride: String(c.claim_status_override || ''),
             remarks: String(c.remarks || ''),
             createdAt: String(c.created_at || bucket.created_at || ''),
@@ -7623,7 +8727,10 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
             grandTotalClaimedAmount: 0,
             pendingCategoriesAmount: 0,
             partialPassedPendingAmount: 0,
+            overPassedExcessAmount: 0,
             pendingAmountReconciled: true,
+            requiresReconciliation: false,
+            reconciliationMessage: 'Data Reconciled Successfully — Excel and Portal Records Matched.',
           },
           lastUpdated: null,
         });
@@ -7631,11 +8738,15 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
       }
 
       try {
-        const { sanitizedRows, latestHistoryTs } = await loadAnalyticsClaimRowsFromStore(admin);
+        const [{ sanitizedRows, latestHistoryTs }, lastStateSaved] = await Promise.all([
+          loadAnalyticsClaimRowsFromStore(admin),
+          loadReconciliationStateSnapshot(admin),
+        ]);
         const analytics = computeClaimRegisterAnalytics(
           sanitizedRows,
           { year: 'all', month: 'all' },
-          latestHistoryTs || null
+          latestHistoryTs || null,
+          lastStateSaved
         );
         res.json({
           ok: true,
@@ -8233,6 +9344,8 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
 export interface AnalyticsClaimInputRow {
   claimKey?: string;
+  cisfNoNorm?: string;
+  subBillNo?: string;
   amountClaimed: number;
   amountPassed: number;
   claimStatusOverride?: string;
@@ -8539,12 +9652,15 @@ export function computeManagementPendingDetailRows(
 
   const { filteredRows } = dedupeAndFilterAnalyticsRows(inputRows, yearFilter, monthFilter);
   const claims: ManagementPendingClaimDetailRow[] = [];
-  let totalAmount = 0;
+  let totalAmountPaise = 0;
 
   for (const row of filteredRows) {
-    const claimed = roundCurrency(Math.max(0, Number(row.amountClaimed) || 0));
-    const passed = roundCurrency(Math.max(0, Number(row.amountPassed) || 0));
-    const pending = roundCurrency(Math.max(0, claimed - passed));
+    const claimedP = Math.max(0, toPaise(row.amountClaimed));
+    const passedP = Math.max(0, toPaise(row.amountPassed));
+    const pendingP = Math.max(0, claimedP - passedP);
+    const claimed = paiseToRupees(claimedP);
+    const passed = paiseToRupees(passedP);
+    const pending = paiseToRupees(pendingP);
     const classified = classifyClaimAnalyticsStatus({
       amountClaimed: claimed,
       amountPassed: passed,
@@ -8554,7 +9670,7 @@ export function computeManagementPendingDetailRows(
     if (classified.key !== 'management_pending') continue;
     if (classifyManagementPendingClaimType(row.remarks) !== claimType) continue;
 
-    totalAmount = roundCurrency(totalAmount + pending);
+    totalAmountPaise += pendingP;
     claims.push({
       claimKey: String(row.claimKey || ''),
       subBillNo: String(row.subBillNo || '').trim() || '-',
@@ -8572,7 +9688,7 @@ export function computeManagementPendingDetailRows(
 
   return {
     totalCount: claims.length,
-    totalAmount,
+    totalAmount: paiseToRupees(totalAmountPaise),
     claims,
   };
 }
@@ -8580,7 +9696,8 @@ export function computeManagementPendingDetailRows(
 export function computeClaimRegisterAnalytics(
   inputRows: AnalyticsClaimInputRow[],
   filters: { year?: number | 'all'; month?: number | 'all' } = {},
-  latestImportCreatedAt: string | null = null
+  latestImportCreatedAt: string | null = null,
+  lastReconcileState: AdminReconciliationStateSnapshot | null = null
 ): PublicClaimAnalyticsResponse {
   const yearFilter: number | 'all' =
     typeof filters.year === 'number' && Number.isFinite(filters.year) ? filters.year : 'all';
@@ -8618,15 +9735,15 @@ export function computeClaimRegisterAnalytics(
     }
   }
 
-  const bucketMap = new Map<
+  const bucketPaiseMap = new Map<
     ClaimAnalyticsStatusKey,
     {
       key: ClaimAnalyticsStatusKey;
       status: string;
       count: number;
-      amountClaimed: number;
-      amountPassed: number;
-      amountPending: number;
+      claimedP: number;
+      passedP: number;
+      pendingP: number;
     }
   >();
 
@@ -8637,175 +9754,246 @@ export function computeClaimRegisterAnalytics(
     'returned',
   ];
   for (const k of STATUS_ORDER) {
-    bucketMap.set(k, {
+    bucketPaiseMap.set(k, {
       key: k,
       status: CLAIM_ANALYTICS_LABELS[k],
       count: 0,
-      amountClaimed: 0,
-      amountPassed: 0,
-      amountPending: 0,
+      claimedP: 0,
+      passedP: 0,
+      pendingP: 0,
     });
   }
 
-  let totalClaimed = 0;
-  let allClaimedTotal = 0;
-  let totalPassed = 0;
-  let totalPending = 0;
+  let eligibleClaimedPaise = 0;
+  let returnedClaimedPaise = 0;
+  let grossClaimedPaise = 0;
+  let eligiblePassedPaise = 0;
+  let eligiblePendingPaise = 0;
+  let overPassedExcessPaise = 0;
 
   let classifiedClaims = 0;
   let unclassifiedCount = 0;
-  let unclassifiedAmountClaimed = 0;
-  let unclassifiedAmountPending = 0;
+  let unclassifiedClaimedPaise = 0;
+  let unclassifiedPendingPaise = 0;
 
-  const mgmtSubBuckets: Record<
+  const mgmtSubPaiseBuckets: Record<
     ManagementPendingSubType,
-    { count: number; amountClaimed: number; amountPassed: number; amountPending: number }
+    { count: number; claimedP: number; passedP: number; pendingP: number }
   > = {
-    ipd: { count: 0, amountClaimed: 0, amountPassed: 0, amountPending: 0 },
-    opd: { count: 0, amountClaimed: 0, amountPassed: 0, amountPending: 0 },
+    ipd: { count: 0, claimedP: 0, passedP: 0, pendingP: 0 },
+    opd: { count: 0, claimedP: 0, passedP: 0, pendingP: 0 },
   };
 
   for (const row of filteredRows) {
-    const claimed = roundCurrency(Math.max(0, Number(row.amountClaimed) || 0));
-    const passed = roundCurrency(Math.max(0, Number(row.amountPassed) || 0));
-    const pending = roundCurrency(Math.max(0, claimed - passed));
+    const claimedP = Math.max(0, toPaise(row.amountClaimed));
+    const passedP = Math.max(0, toPaise(row.amountPassed));
+    const pendingP = Math.max(0, claimedP - passedP);
+    const overPassedP = Math.max(0, passedP - claimedP);
     const classified = classifyClaimAnalyticsStatus({
-      amountClaimed: claimed,
-      amountPassed: passed,
+      amountClaimed: paiseToRupees(claimedP),
+      amountPassed: paiseToRupees(passedP),
       claimStatusOverride: row.claimStatusOverride,
       remarks: row.remarks,
     });
 
-    allClaimedTotal = roundCurrency(allClaimedTotal + claimed);
+    grossClaimedPaise += claimedP;
     if (classified.key !== 'returned') {
-      totalClaimed = roundCurrency(totalClaimed + claimed);
-      totalPending = roundCurrency(totalPending + pending);
+      eligibleClaimedPaise += claimedP;
+      eligiblePendingPaise += pendingP;
+      overPassedExcessPaise += overPassedP;
+    } else {
+      returnedClaimedPaise += claimedP;
     }
-    totalPassed = roundCurrency(totalPassed + passed);
+    eligiblePassedPaise += passedP;
 
-    const bucket = bucketMap.get(classified.key);
+    const bucket = bucketPaiseMap.get(classified.key);
     if (!bucket) {
       unclassifiedCount += 1;
-      unclassifiedAmountClaimed = roundCurrency(unclassifiedAmountClaimed + claimed);
-      unclassifiedAmountPending = roundCurrency(unclassifiedAmountPending + pending);
+      unclassifiedClaimedPaise += claimedP;
+      unclassifiedPendingPaise += pendingP;
       continue;
     }
 
     classifiedClaims += 1;
     bucket.count += 1;
-    bucket.amountClaimed = roundCurrency(bucket.amountClaimed + claimed);
-    bucket.amountPassed = roundCurrency(bucket.amountPassed + passed);
-    bucket.amountPending = roundCurrency(bucket.amountPending + pending);
+    bucket.claimedP += claimedP;
+    bucket.passedP += passedP;
+    bucket.pendingP += pendingP;
 
     if (classified.key === 'management_pending') {
       const subType = classifyManagementPendingClaimType(row.remarks);
-      const subBucket = mgmtSubBuckets[subType];
+      const subBucket = mgmtSubPaiseBuckets[subType];
       subBucket.count += 1;
-      subBucket.amountClaimed = roundCurrency(subBucket.amountClaimed + claimed);
-      subBucket.amountPassed = roundCurrency(subBucket.amountPassed + passed);
-      subBucket.amountPending = roundCurrency(subBucket.amountPending + pending);
+      subBucket.claimedP += claimedP;
+      subBucket.passedP += passedP;
+      subBucket.pendingP += pendingP;
     }
   }
 
   const totalClaims = filteredRows.length;
+  const totalClaimed = paiseToRupees(eligibleClaimedPaise);
+  const grossClaimed = paiseToRupees(grossClaimedPaise);
+  const returnedAmount = paiseToRupees(returnedClaimedPaise);
+  const totalPassed = paiseToRupees(eligiblePassedPaise);
+  const totalPending = paiseToRupees(eligiblePendingPaise);
 
   const breakdown: ClaimAnalyticsBreakdownItem[] =
     totalClaims === 0
       ? []
       : STATUS_ORDER.map((key) => {
-          const bucket = bucketMap.get(key)!;
+          const b = bucketPaiseMap.get(key)!;
           return {
-            ...bucket,
+            key: b.key,
+            status: b.status,
+            count: b.count,
+            amountClaimed: paiseToRupees(b.claimedP),
+            amountPassed: paiseToRupees(b.passedP),
+            amountPending: paiseToRupees(b.pendingP),
             claimSharePct:
-              totalClaims > 0 ? Number(((bucket.count / totalClaims) * 100).toFixed(1)) : 0,
+              totalClaims > 0 ? Number(((b.count / totalClaims) * 100).toFixed(1)) : 0,
             amountSharePct:
-              allClaimedTotal > 0
-                ? Number(((bucket.amountClaimed / allClaimedTotal) * 100).toFixed(1))
+              grossClaimedPaise > 0
+                ? Number(((b.claimedP / grossClaimedPaise) * 100).toFixed(1))
                 : 0,
           };
         });
 
-  const unitPendingBucket = bucketMap.get('unit_pending')!;
-  const mgmtPendingBucket = bucketMap.get('management_pending')!;
-  const passedBucket = bucketMap.get('passed')!;
+  const unitPendingBucket = bucketPaiseMap.get('unit_pending')!;
+  const mgmtPendingBucket = bucketPaiseMap.get('management_pending')!;
+  const passedBucket = bucketPaiseMap.get('passed')!;
+  const returnedBucket = bucketPaiseMap.get('returned')!;
 
   const mgmtSubtotalCount = mgmtPendingBucket.count;
-  const mgmtSubtotalAmount = mgmtPendingBucket.amountClaimed;
+  const mgmtSubtotalClaimedP = mgmtPendingBucket.claimedP;
   const managementPendingBreakdown: ManagementPendingSubBreakdownItem[] = [
     {
       key: 'ipd',
       label: 'IPD Claims',
-      ...mgmtSubBuckets.ipd,
+      count: mgmtSubPaiseBuckets.ipd.count,
+      amountClaimed: paiseToRupees(mgmtSubPaiseBuckets.ipd.claimedP),
+      amountPassed: paiseToRupees(mgmtSubPaiseBuckets.ipd.passedP),
+      amountPending: paiseToRupees(mgmtSubPaiseBuckets.ipd.pendingP),
       claimSharePct:
         mgmtSubtotalCount > 0
-          ? Number(((mgmtSubBuckets.ipd.count / mgmtSubtotalCount) * 100).toFixed(1))
+          ? Number(((mgmtSubPaiseBuckets.ipd.count / mgmtSubtotalCount) * 100).toFixed(1))
           : 0,
       amountSharePct:
-        mgmtSubtotalAmount > 0
-          ? Number(((mgmtSubBuckets.ipd.amountClaimed / mgmtSubtotalAmount) * 100).toFixed(1))
+        mgmtSubtotalClaimedP > 0
+          ? Number(
+              ((mgmtSubPaiseBuckets.ipd.claimedP / mgmtSubtotalClaimedP) * 100).toFixed(1)
+            )
           : 0,
     },
     {
       key: 'opd',
       label: 'OPD Claims',
-      ...mgmtSubBuckets.opd,
+      count: mgmtSubPaiseBuckets.opd.count,
+      amountClaimed: paiseToRupees(mgmtSubPaiseBuckets.opd.claimedP),
+      amountPassed: paiseToRupees(mgmtSubPaiseBuckets.opd.passedP),
+      amountPending: paiseToRupees(mgmtSubPaiseBuckets.opd.pendingP),
       claimSharePct:
         mgmtSubtotalCount > 0
-          ? Number(((mgmtSubBuckets.opd.count / mgmtSubtotalCount) * 100).toFixed(1))
+          ? Number(((mgmtSubPaiseBuckets.opd.count / mgmtSubtotalCount) * 100).toFixed(1))
           : 0,
       amountSharePct:
-        mgmtSubtotalAmount > 0
-          ? Number(((mgmtSubBuckets.opd.amountClaimed / mgmtSubtotalAmount) * 100).toFixed(1))
+        mgmtSubtotalClaimedP > 0
+          ? Number(
+              ((mgmtSubPaiseBuckets.opd.claimedP / mgmtSubtotalClaimedP) * 100).toFixed(1)
+            )
           : 0,
     },
   ];
 
-  const bucketCountSum = STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.count, 0);
-  const bucketClaimedSum = roundCurrency(
-    STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.amountClaimed, 0)
+  const bucketCountSum = STATUS_ORDER.reduce((sum, key) => sum + bucketPaiseMap.get(key)!.count, 0);
+  const bucketClaimedPaiseSum = STATUS_ORDER.reduce(
+    (sum, key) => sum + bucketPaiseMap.get(key)!.claimedP,
+    0
   );
-  const bucketPassedSum = roundCurrency(
-    STATUS_ORDER.reduce((sum, key) => sum + bucketMap.get(key)!.amountPassed, 0)
+  const bucketPassedPaiseSum = STATUS_ORDER.reduce(
+    (sum, key) => sum + bucketPaiseMap.get(key)!.passedP,
+    0
   );
 
-  const pendingCategoriesAmount = roundCurrency(
-    unitPendingBucket.amountPending + mgmtPendingBucket.amountPending
-  );
-  const partialPassedPendingAmount = roundCurrency(passedBucket.amountPending);
-  const expectedTotalPending = roundCurrency(
-    pendingCategoriesAmount + partialPassedPendingAmount + unclassifiedAmountPending
-  );
-  const pendingAmountReconciled = Math.abs(totalPending - expectedTotalPending) < 0.01;
-  const claimedAmountReconciled = Math.abs(allClaimedTotal - bucketClaimedSum) < 0.01;
-  const passedAmountReconciled = Math.abs(totalPassed - bucketPassedSum) < 0.01;
+  const pendingCategoriesPaise = unitPendingBucket.pendingP + mgmtPendingBucket.pendingP;
+  const partialPassedPendingPaise = passedBucket.pendingP;
+  const expectedTotalPendingPaise =
+    pendingCategoriesPaise + partialPassedPendingPaise + unclassifiedPendingPaise;
+
+  const pendingAmountReconciled = eligiblePendingPaise === expectedTotalPendingPaise;
+  const claimedAmountReconciled = grossClaimedPaise === bucketClaimedPaiseSum;
+  const passedAmountReconciled = eligiblePassedPaise === bucketPassedPaiseSum;
+  const eligibleEquationReconciled =
+    eligibleClaimedPaise - eligiblePassedPaise + overPassedExcessPaise === eligiblePendingPaise;
   const mgmtSubCountReconciled =
-    mgmtSubBuckets.ipd.count + mgmtSubBuckets.opd.count === mgmtPendingBucket.count;
+    mgmtSubPaiseBuckets.ipd.count + mgmtSubPaiseBuckets.opd.count === mgmtPendingBucket.count;
   const mgmtSubAmountReconciled =
-    Math.abs(
-      mgmtSubBuckets.ipd.amountClaimed +
-        mgmtSubBuckets.opd.amountClaimed -
-        mgmtPendingBucket.amountClaimed
-    ) < 0.01;
+    mgmtSubPaiseBuckets.ipd.claimedP + mgmtSubPaiseBuckets.opd.claimedP ===
+    mgmtPendingBucket.claimedP;
+  const totalSharePct = breakdown.reduce((acc, b) => acc + b.claimSharePct, 0);
+  const sharePctReconciled = totalClaims === 0 || Math.abs(totalSharePct - 100) <= 0.3;
+
+  const persistedReconcileMismatch = Boolean(
+    lastReconcileState &&
+      lastReconcileState.requiresReconciliation &&
+      yearFilter === 'all' &&
+      monthFilter === 'all'
+  );
+
+  const integrityReport = buildClaimIntegrityReport({
+    rawRowCount: yearFilter === 'all' && monthFilter === 'all' ? inputRows.length : filteredRows.length,
+    uniqueRows: yearFilter === 'all' && monthFilter === 'all' ? allUniqueRows : filteredRows,
+    breakdown,
+    ipdCount: mgmtSubPaiseBuckets.ipd.count,
+    opdCount: mgmtSubPaiseBuckets.opd.count,
+    grossClaimedPaise,
+    eligibleClaimedPaise,
+    returnedClaimedPaise,
+    eligiblePassedPaise,
+    eligiblePendingPaise,
+    overPassedExcessPaise,
+    persistedReconcileMismatch,
+    persistedReconcileReason: lastReconcileState?.reconciliationMessage,
+    deps: getAnalyticsClassifierDeps(),
+  });
+
+  const isComplete =
+    unclassifiedCount === 0 &&
+    classifiedClaims === totalClaims &&
+    bucketCountSum === totalClaims &&
+    claimedAmountReconciled &&
+    passedAmountReconciled &&
+    pendingAmountReconciled &&
+    eligibleEquationReconciled &&
+    mgmtSubCountReconciled &&
+    mgmtSubAmountReconciled;
 
   const reconciliation: ClaimAnalyticsReconciliation = {
-    isComplete:
-      unclassifiedCount === 0 &&
-      classifiedClaims === totalClaims &&
-      bucketCountSum === totalClaims &&
-      claimedAmountReconciled &&
-      passedAmountReconciled &&
-      pendingAmountReconciled &&
-      mgmtSubCountReconciled &&
-      mgmtSubAmountReconciled,
+    isComplete,
     classifiedClaims,
     totalClaims,
     unclassifiedCount,
-    unclassifiedAmountClaimed,
-    unclassifiedAmountPending,
-    grandTotalClaimedAmount: allClaimedTotal,
-    pendingCategoriesAmount,
-    partialPassedPendingAmount,
+    unclassifiedAmountClaimed: paiseToRupees(unclassifiedClaimedPaise),
+    unclassifiedAmountPending: paiseToRupees(unclassifiedPendingPaise),
+    grandTotalClaimedAmount: grossClaimed,
+    eligibleClaimedAmount: totalClaimed,
+    returnedClaimedAmount: returnedAmount,
+    pendingCategoriesAmount: paiseToRupees(pendingCategoriesPaise),
+    partialPassedPendingAmount: paiseToRupees(partialPassedPendingPaise),
+    overPassedExcessAmount: paiseToRupees(overPassedExcessPaise),
     pendingAmountReconciled,
+    eligibleEquationReconciled,
+    ipdOpdReconciled: mgmtSubCountReconciled && mgmtSubAmountReconciled,
+    sharePctReconciled,
+    duplicateKeysDetected: integrityReport.duplicateKeyCount,
+    potentialDuplicatesDetected: integrityReport.potentialDuplicateCount,
+    requiresReconciliation: !isComplete || integrityReport.requiresReconciliation,
+    reconciliationMessage:
+      isComplete && !integrityReport.requiresReconciliation
+        ? 'Data Reconciled Successfully — Excel and Portal Records Matched.'
+        : 'Data Reconciliation Required — Medical Register and Portal figures do not match.',
+    integrityChecks: integrityReport.checks,
+    lastSuccessfulReconciliationAt: lastReconcileState?.lastReconciledAt || null,
+    lastSuccessfulReconciliationBy: lastReconcileState?.lastReconciledBy || null,
   };
 
   return {
@@ -8821,6 +10009,9 @@ export function computeClaimRegisterAnalytics(
       totalClaimed,
       totalPassed,
       totalPending,
+      grossClaimed,
+      returnedCount: returnedBucket.count,
+      returnedAmount,
     },
     breakdown,
     managementPendingBreakdown,
@@ -9295,9 +10486,9 @@ export function buildCoyMedicalClaimStatusResponse(
   let personnelWithClaims = 0;
   let totalMedicalClaims = 0;
   let activeMedicalClaims = 0;
-  let totalClaimedAmount = 0;
-  let totalPassedAmount = 0;
-  let totalPendingAmount = 0;
+  let totalClaimedPaise = 0;
+  let totalPassedPaise = 0;
+  let totalPendingPaise = 0;
   let totalReturnedClaims = 0;
 
   const personnelRows: CoyPersonnelClaimSummaryRow[] = [];
@@ -9310,26 +10501,23 @@ export function buildCoyMedicalClaimStatusResponse(
     const returnedClaims = claims.filter((c) => c.status === 'Returned');
     const activeClaims = claims.filter((c) => c.status !== 'Returned');
 
-    const claimedAmount = roundCurrency(
-      activeClaims.reduce((sum, c) => sum + c.amountClaimed, 0)
-    );
-    const passedAmount = roundCurrency(
-      activeClaims.reduce((sum, c) => sum + c.amountPassed, 0)
-    );
-    const pendingAmount = roundCurrency(
-      activeClaims.reduce((sum, c) => sum + c.remainingAmount, 0)
-    );
+    const claimedPaise = activeClaims.reduce((sum, c) => sum + toPaise(c.amountClaimed), 0);
+    const passedPaise = activeClaims.reduce((sum, c) => sum + toPaise(c.amountPassed), 0);
+    const pendingPaise = activeClaims.reduce((sum, c) => sum + toPaise(c.remainingAmount), 0);
+    const claimedAmount = paiseToRupees(claimedPaise);
+    const passedAmount = paiseToRupees(passedPaise);
+    const pendingAmount = paiseToRupees(pendingPaise);
 
     let status: CoyPersonnelClaimStatus;
     if (claims.length === 0) {
       status = 'No Claims';
     } else if (activeClaims.length === 0 && returnedClaims.length > 0) {
       status = 'Returned';
-    } else if (pendingAmount > 0) {
+    } else if (pendingPaise > 0) {
       const allUnderReview =
-        passedAmount <= 0 && activeClaims.every((c) => c.status === 'Under Review');
+        passedPaise <= 0 && activeClaims.every((c) => c.status === 'Under Review');
       status = allUnderReview ? 'Under Review' : 'Pending';
-    } else if (passedAmount > 0 || activeClaims.every((c) => c.status === 'Passed')) {
+    } else if (passedPaise > 0 || activeClaims.every((c) => c.status === 'Passed')) {
       status = 'Passed';
     } else {
       status = 'Pending';
@@ -9339,9 +10527,9 @@ export function buildCoyMedicalClaimStatusResponse(
     totalMedicalClaims += claims.length;
     activeMedicalClaims += activeClaims.length;
     totalReturnedClaims += returnedClaims.length;
-    totalClaimedAmount = roundCurrency(totalClaimedAmount + claimedAmount);
-    totalPassedAmount = roundCurrency(totalPassedAmount + passedAmount);
-    totalPendingAmount = roundCurrency(totalPendingAmount + pendingAmount);
+    totalClaimedPaise += claimedPaise;
+    totalPassedPaise += passedPaise;
+    totalPendingPaise += pendingPaise;
 
     personnelRows.push({
       cisfNo: p.cisfNo,
@@ -9370,9 +10558,9 @@ export function buildCoyMedicalClaimStatusResponse(
       personnelWithClaims,
       totalMedicalClaims,
       activeMedicalClaims,
-      totalClaimedAmount,
-      totalPassedAmount,
-      totalPendingAmount,
+      totalClaimedAmount: paiseToRupees(totalClaimedPaise),
+      totalPassedAmount: paiseToRupees(totalPassedPaise),
+      totalPendingAmount: paiseToRupees(totalPendingPaise),
       totalReturnedClaims,
     },
     personnel: personnelRows,
@@ -9513,9 +10701,9 @@ export function buildUnitMedicalClaimStatusResponse(
   let personnelWithClaims = 0;
   let totalMedicalClaims = 0;
   let activeMedicalClaims = 0;
-  let totalClaimedAmount = 0;
-  let totalPassedAmount = 0;
-  let totalPendingAmount = 0;
+  let totalClaimedPaise = 0;
+  let totalPassedPaise = 0;
+  let totalPendingPaise = 0;
   let totalReturnedClaims = 0;
 
   const coyPresence = new Set<string>();
@@ -9529,26 +10717,23 @@ export function buildUnitMedicalClaimStatusResponse(
     const returnedClaims = claims.filter((c) => c.status === 'Returned');
     const activeClaims = claims.filter((c) => c.status !== 'Returned');
 
-    const claimedAmount = roundCurrency(
-      activeClaims.reduce((sum, c) => sum + c.amountClaimed, 0)
-    );
-    const passedAmount = roundCurrency(
-      activeClaims.reduce((sum, c) => sum + c.amountPassed, 0)
-    );
-    const pendingAmount = roundCurrency(
-      activeClaims.reduce((sum, c) => sum + c.remainingAmount, 0)
-    );
+    const claimedPaise = activeClaims.reduce((sum, c) => sum + toPaise(c.amountClaimed), 0);
+    const passedPaise = activeClaims.reduce((sum, c) => sum + toPaise(c.amountPassed), 0);
+    const pendingPaise = activeClaims.reduce((sum, c) => sum + toPaise(c.remainingAmount), 0);
+    const claimedAmount = paiseToRupees(claimedPaise);
+    const passedAmount = paiseToRupees(passedPaise);
+    const pendingAmount = paiseToRupees(pendingPaise);
 
     let status: CoyPersonnelClaimStatus;
     if (claims.length === 0) {
       status = 'No Claims';
     } else if (activeClaims.length === 0 && returnedClaims.length > 0) {
       status = 'Returned';
-    } else if (pendingAmount > 0) {
+    } else if (pendingPaise > 0) {
       const allUnderReview =
-        passedAmount <= 0 && activeClaims.every((c) => c.status === 'Under Review');
+        passedPaise <= 0 && activeClaims.every((c) => c.status === 'Under Review');
       status = allUnderReview ? 'Under Review' : 'Pending';
-    } else if (passedAmount > 0 || activeClaims.every((c) => c.status === 'Passed')) {
+    } else if (passedPaise > 0 || activeClaims.every((c) => c.status === 'Passed')) {
       status = 'Passed';
     } else {
       status = 'Pending';
@@ -9558,9 +10743,9 @@ export function buildUnitMedicalClaimStatusResponse(
     totalMedicalClaims += claims.length;
     activeMedicalClaims += activeClaims.length;
     totalReturnedClaims += returnedClaims.length;
-    totalClaimedAmount = roundCurrency(totalClaimedAmount + claimedAmount);
-    totalPassedAmount = roundCurrency(totalPassedAmount + passedAmount);
-    totalPendingAmount = roundCurrency(totalPendingAmount + pendingAmount);
+    totalClaimedPaise += claimedPaise;
+    totalPassedPaise += passedPaise;
+    totalPendingPaise += pendingPaise;
 
     coyPresence.add(p.coy);
 
@@ -9603,9 +10788,9 @@ export function buildUnitMedicalClaimStatusResponse(
       personnelWithClaims,
       totalMedicalClaims,
       activeMedicalClaims,
-      totalClaimedAmount,
-      totalPassedAmount,
-      totalPendingAmount,
+      totalClaimedAmount: paiseToRupees(totalClaimedPaise),
+      totalPassedAmount: paiseToRupees(totalPassedPaise),
+      totalPendingAmount: paiseToRupees(totalPendingPaise),
       totalReturnedClaims,
     },
     personnel: personnelRows,

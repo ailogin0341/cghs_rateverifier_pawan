@@ -5,6 +5,8 @@ import type {
   PendingBillStatus,
 } from '../types/cghs';
 
+import { paiseToRupees, toPaise } from './currency';
+
 export type DerivedClaimStatus = MedicalClaimStatus;
 
 export interface BillPendingEvaluation {
@@ -16,7 +18,7 @@ export interface BillPendingEvaluation {
 }
 
 export function roundClaimCurrency(val: number): number {
-  return Math.round((Number(val) || 0) * 100) / 100;
+  return paiseToRupees(toPaise(val));
 }
 
 export function isReturnedClaimRemark(remarks?: string): boolean {
@@ -26,7 +28,7 @@ export function isReturnedClaimRemark(remarks?: string): boolean {
 }
 
 /**
- * Deterministic claim status and remaining amount calculation:
+ * Deterministic claim status and remaining amount calculation using exact paise math:
  * - Passed Amount > 0  -> claimStatus = "Passed"
  * - Passed Amount <= 0 -> claimStatus = "Pending"
  * - Actual Claim Amount > Passed Amount -> remaining = claimed - passed
@@ -40,12 +42,13 @@ export function evaluateIndividualBillStatusAndAmounts(
   _explicitOverride?: string,
   _remarks?: string
 ): BillPendingEvaluation {
-  const claimed = roundClaimCurrency(Math.max(0, Number(amountClaimed) || 0));
-  const passed = roundClaimCurrency(Math.max(0, Number(amountPassed) || 0));
-  const remaining = roundClaimCurrency(Math.max(0, claimed - passed));
+  const claimedPaise = Math.max(0, toPaise(amountClaimed));
+  const passedPaise = Math.max(0, toPaise(amountPassed));
+  const remainingPaise = Math.max(0, claimedPaise - passedPaise);
+  const remaining = paiseToRupees(remainingPaise);
 
-  if (passed > 0) {
-    if (remaining <= 0) {
+  if (passedPaise > 0) {
+    if (remainingPaise <= 0) {
       return {
         claimStatus: 'Passed',
         pendingStatus: 'Passed',
@@ -64,11 +67,11 @@ export function evaluateIndividualBillStatusAndAmounts(
     };
   }
 
-  if (claimed > 0) {
+  if (claimedPaise > 0) {
     return {
       claimStatus: 'Pending',
       pendingStatus: 'Pending',
-      pendingOrNotPassedAmount: claimed,
+      pendingOrNotPassedAmount: paiseToRupees(claimedPaise),
       amountClassification: 'Pending',
       includeInPendingSection: true,
     };
@@ -96,14 +99,14 @@ export function evaluatePortalClaimStatusAndAmounts(
     remarks
   );
 
-  const passed = roundClaimCurrency(Math.max(0, Number(amountPassed) || 0));
-  if (passed <= 0 && isReturnedClaimRemark(remarks)) {
-    const claimed = roundClaimCurrency(Math.max(0, Number(amountClaimed) || 0));
+  const passedPaise = Math.max(0, toPaise(amountPassed));
+  if (passedPaise <= 0 && isReturnedClaimRemark(remarks)) {
+    const claimedPaise = Math.max(0, toPaise(amountClaimed));
     return {
       claimStatus: 'Returned',
       pendingStatus: 'Returned',
-      pendingOrNotPassedAmount: claimed,
-      amountClassification: claimed > 0 ? 'Returned' : 'None',
+      pendingOrNotPassedAmount: paiseToRupees(claimedPaise),
+      amountClassification: claimedPaise > 0 ? 'Returned' : 'None',
       includeInPendingSection: false,
     };
   }
@@ -127,7 +130,8 @@ export function computeClaimStatus(
 
 export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClaimItem {
   const safeItem = item && typeof item === 'object' ? item : ({} as MedicalClaimItem);
-  const amountClaimed = roundClaimCurrency(Math.max(0, Number(safeItem.amountClaimed) || 0));
+  const amountClaimedPaise = Math.max(0, toPaise(safeItem.amountClaimed));
+  const amountClaimed = paiseToRupees(amountClaimedPaise);
 
   if (safeItem.sourceType === 'writer') {
     const isReturned =
@@ -156,13 +160,14 @@ export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClai
       claimStatus,
       pendingStatus: claimStatus,
       pendingOrNotPassedAmount: isReturned ? 0 : amountClaimed,
-      amountClassification: isReturned ? 'Returned' : amountClaimed > 0 ? 'Pending' : 'None',
-      includeInPendingSection: !isReturned && amountClaimed > 0,
+      amountClassification: isReturned ? 'Returned' : amountClaimedPaise > 0 ? 'Pending' : 'None',
+      includeInPendingSection: !isReturned && amountClaimedPaise > 0,
     };
   }
 
-  const amountPassed = roundClaimCurrency(Math.max(0, Number(safeItem.amountPassed) || 0));
-  const amountPending = roundClaimCurrency(Math.max(0, amountClaimed - amountPassed));
+  const amountPassedPaise = Math.max(0, toPaise(safeItem.amountPassed));
+  const amountPassed = paiseToRupees(amountPassedPaise);
+  const amountPending = paiseToRupees(Math.max(0, amountClaimedPaise - amountPassedPaise));
   const evalResult = evaluatePortalClaimStatusAndAmounts(
     amountClaimed,
     amountPassed,
@@ -186,18 +191,18 @@ export function normalizeClaimItemForClient(item: MedicalClaimItem): MedicalClai
 
 export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalClaimSummary {
   let masterClaimsCount = 0;
-  let totalClaimed = 0;
-  let totalPassed = 0;
-  let totalPending = 0;
+  let totalClaimedPaise = 0;
+  let totalPassedPaise = 0;
+  let totalPendingPaise = 0;
   let pendingSectionCount = 0;
   let pendingOnlyCount = 0;
   let notPassedOnlyCount = 0;
-  let pendingOnlyAmount = 0;
-  let notPassedOnlyAmount = 0;
+  let pendingOnlyPaise = 0;
+  let notPassedOnlyPaise = 0;
 
   let writerClaimsCount = 0;
   let writerPendingCount = 0;
-  let writerPendingAmount = 0;
+  let writerPendingPaise = 0;
   let writerReturnedCount = 0;
 
   for (const c of claims) {
@@ -208,30 +213,34 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
         writerReturnedCount += 1;
       } else {
         writerPendingCount += 1;
-        writerPendingAmount = roundClaimCurrency(writerPendingAmount + c.amountClaimed);
+        writerPendingPaise += toPaise(c.amountClaimed);
       }
       continue;
     }
 
     masterClaimsCount += 1;
+    const claimedPaise = Math.max(0, toPaise(c.amountClaimed));
+    const passedPaise = Math.max(0, toPaise(c.amountPassed));
+    const pendingPaise = Math.max(0, toPaise(c.amountPending));
     const isReturned =
       c.claimStatus === 'Returned' ||
-      (c.amountPassed <= 0 && isReturnedClaimRemark(c.remarks));
+      (passedPaise <= 0 && isReturnedClaimRemark(c.remarks));
 
     if (!isReturned) {
-      totalClaimed = roundClaimCurrency(totalClaimed + c.amountClaimed);
-      totalPending = roundClaimCurrency(totalPending + c.amountPending);
+      totalClaimedPaise += claimedPaise;
+      totalPendingPaise += pendingPaise;
     }
-    totalPassed = roundClaimCurrency(totalPassed + c.amountPassed);
+    totalPassedPaise += passedPaise;
 
     if (!isReturned && c.includeInPendingSection) {
       pendingSectionCount += 1;
+      const remPaise = Math.max(0, toPaise(c.pendingOrNotPassedAmount));
       if (c.pendingStatus === 'Not-Passed') {
         notPassedOnlyCount += 1;
-        notPassedOnlyAmount = roundClaimCurrency(notPassedOnlyAmount + c.pendingOrNotPassedAmount);
+        notPassedOnlyPaise += remPaise;
       } else {
         pendingOnlyCount += 1;
-        pendingOnlyAmount = roundClaimCurrency(pendingOnlyAmount + c.pendingOrNotPassedAmount);
+        pendingOnlyPaise += remPaise;
       }
     }
   }
@@ -239,17 +248,17 @@ export function summarizeNormalizedClaims(claims: MedicalClaimItem[]): MedicalCl
   return {
     totalClaims: masterClaimsCount + writerClaimsCount,
     masterClaimsCount,
-    totalClaimed,
-    totalPassed,
-    totalPending,
+    totalClaimed: paiseToRupees(totalClaimedPaise),
+    totalPassed: paiseToRupees(totalPassedPaise),
+    totalPending: paiseToRupees(totalPendingPaise),
     pendingSectionCount,
     pendingOnlyCount,
     notPassedOnlyCount,
-    pendingOnlyAmount,
-    notPassedOnlyAmount,
+    pendingOnlyAmount: paiseToRupees(pendingOnlyPaise),
+    notPassedOnlyAmount: paiseToRupees(notPassedOnlyPaise),
     writerClaimsCount,
     writerPendingCount,
-    writerPendingAmount,
+    writerPendingAmount: paiseToRupees(writerPendingPaise),
     writerReturnedCount,
   };
 }

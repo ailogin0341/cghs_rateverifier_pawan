@@ -17,6 +17,7 @@ import {
   Info,
   Maximize2,
   Minimize2,
+  Pill,
   Plus,
   Printer,
   RefreshCw,
@@ -24,6 +25,7 @@ import {
   Search,
   Smartphone,
   Sparkles,
+  StickyNote,
   Trash2,
   Upload,
   X,
@@ -61,6 +63,16 @@ import {
   inr,
   matchEntriesWithMaster,
 } from '../utils/calculations';
+import {
+  MEDICINE_TOOLTIP_TEXT,
+  applyMedicineToggle,
+  assessMedicineCandidate,
+  canUserApproveMedicine,
+  isEntryMedicineAllowed,
+  sanitizeMedicineRemarks,
+  summarizeAuditEntries,
+  syncMedicineEntryAmounts,
+} from '../utils/medicineAudit';
 import { detectDeviceCapabilities } from '../utils/deviceDetection';
 import { type DetectedTableRegion, runLocalOcrOnFiles } from '../utils/localOcr';
 import { extractTextPdfStructured } from '../utils/pdfTextExtractor';
@@ -129,6 +141,9 @@ export function NewAuditPage({
   const abortRef = useRef<AbortController | null>(null);
   const [selectorEntryIdx, setSelectorEntryIdx] = useState<number | null>(null);
   const [cghsSearch, setCghsSearch] = useState('');
+  const [medicineRemarkIdx, setMedicineRemarkIdx] = useState<number | null>(null);
+  const [medicineRemarkInput, setMedicineRemarkInput] = useState('');
+  const canApproveMedicine = canUserApproveMedicine(currentUser.role);
 
   // Temporary uploaded/scanned files kept strictly in local UI memory (never stored in DB/backend)
   const [tempFiles, setTempFiles] = useState<UploadedBillFile[]>([]);
@@ -1143,50 +1158,137 @@ export function NewAuditPage({
   const updateEntry = (idx: number, patch: Partial<AuditEntry>) => {
     onChangeDraft((prev) => {
       const next = [...prev.entries];
-      const prevCode = next[idx].cghsCode;
+      const current = next[idx];
+      if (!current) return prev;
+      const prevCode = current.cghsCode;
+      const wasMedAllowed = isEntryMedicineAllowed(current);
       const clearedVerify =
         patch.treatment !== undefined ||
         patch.billedAmount !== undefined ||
         patch.qty !== undefined ||
         patch.cghsCode !== undefined;
-      const updated = {
-        ...next[idx],
+      let updated: AuditEntry = {
+        ...current,
         ...patch,
         ...(clearedVerify && patch.ocrUncertain === undefined ? { ocrUncertain: false } : {}),
       };
-      if (patch.cghsCode !== undefined && patch.cghsCode !== prevCode) {
-        const trimmedCode = patch.cghsCode.trim();
-        if (!trimmedCode) {
-          updated.cghsCode = '';
-          updated.cghsName = '';
-          updated.cghsRate = null;
-          updated.confidence = '';
-          updated.status = 'Not Found';
-        } else {
-          const wardToUse =
-            prev.wardOverride || computeWard(prev.basicPay, config) || 'GENERAL WARD';
-          const match = cghsMaster.find(
-            (r) =>
-              r.cghs_code.trim().toLowerCase() === trimmedCode.toLowerCase() &&
-              r.tier === prev.tier &&
-              r.facility === prev.facility &&
-              r.ward === wardToUse
-          );
-          if (match) {
-            updated.cghsName = match.procedure_name;
-            updated.cghsRate = match.rate;
-            updated.status = 'Matched';
-          } else {
+
+      if (
+        (patch.cghsCode !== undefined && patch.cghsCode !== prevCode) ||
+        (wasMedAllowed && patch.status === 'Matched')
+      ) {
+        if (wasMedAllowed) {
+          updated = {
+            ...updated,
+            classification: 'CGHS',
+            is_medicine_allowed: false,
+            isMedicineAllowed: false,
+            medicine_approved_amount: 0,
+            medicine_approved_by: null,
+            medicine_approved_at: null,
+            medicine_approval_remarks: '',
+            previous_cghs_match: null,
+            previousCghsMatch: null,
+          };
+        }
+        if (patch.cghsCode !== undefined && patch.cghsCode !== prevCode) {
+          const trimmedCode = patch.cghsCode.trim();
+          if (!trimmedCode) {
+            updated.cghsCode = '';
             updated.cghsName = '';
             updated.cghsRate = null;
             updated.confidence = '';
             updated.status = 'Not Found';
+          } else {
+            const wardToUse =
+              prev.wardOverride || computeWard(prev.basicPay, config) || 'GENERAL WARD';
+            const match = cghsMaster.find(
+              (r) =>
+                r.cghs_code.trim().toLowerCase() === trimmedCode.toLowerCase() &&
+                r.tier === prev.tier &&
+                r.facility === prev.facility &&
+                r.ward === wardToUse
+            );
+            if (match) {
+              updated.cghsName = match.procedure_name;
+              updated.cghsRate = match.rate;
+              updated.status = 'Matched';
+            } else {
+              updated.cghsName = '';
+              updated.cghsRate = null;
+              updated.confidence = '';
+              updated.status = 'Not Found';
+            }
           }
         }
+      } else if (isEntryMedicineAllowed(updated)) {
+        updated = syncMedicineEntryAmounts(updated);
       }
+
       next[idx] = updated;
       return { ...prev, entries: next };
     });
+  };
+
+  const handleMedicineToggle = (idx: number, enable: boolean) => {
+    if (!canApproveMedicine) {
+      onToast('Only authorized claim-processing operators can approve Medicine / Drug items.', 'error');
+      return;
+    }
+    const target = draft.entries[idx];
+    if (!target) return;
+
+    const assessment = assessMedicineCandidate(target, draft.entries, idx);
+    if (enable && assessment.isNonAdmissible) {
+      onToast(
+        assessment.nonAdmissibleReason ||
+          'Non-admissible service, registration, tax, or administrative charges cannot be allowed as Medicine.',
+        'error'
+      );
+      return;
+    }
+
+    onChangeDraft((prev) => {
+      const next = [...prev.entries];
+      const current = next[idx];
+      if (!current) return prev;
+      next[idx] = applyMedicineToggle(current, enable, currentUser.username);
+      return { ...prev, entries: next };
+    });
+
+    if (enable) {
+      onLogAudit(
+        'MEDICINE_ALLOWED',
+        `Row ${idx + 1} ("${target.treatment}") allowed at ₹${Number(target.billedAmount || 0).toFixed(2)}`
+      );
+      if (assessment.hasPackageDuplicateWarning && assessment.packageWarning) {
+        onToast(assessment.packageWarning, 'warning');
+      } else if (assessment.isConsumableOrAmbiguous && assessment.consumableWarning) {
+        onToast(assessment.consumableWarning, 'warning');
+      }
+    } else {
+      onLogAudit(
+        'MEDICINE_REVERTED',
+        `Row ${idx + 1} ("${target.treatment}") reverted to CGHS rate matching`
+      );
+    }
+  };
+
+  const handleSaveMedicineRemark = () => {
+    if (medicineRemarkIdx === null) return;
+    const clean = sanitizeMedicineRemarks(medicineRemarkInput);
+    onChangeDraft((prev) => {
+      const next = [...prev.entries];
+      const current = next[medicineRemarkIdx];
+      if (!current) return prev;
+      next[medicineRemarkIdx] = syncMedicineEntryAmounts({
+        ...current,
+        medicine_approval_remarks: clean,
+      });
+      return { ...prev, entries: next };
+    });
+    setMedicineRemarkIdx(null);
+    onToast('Medicine approval remark updated.', 'success');
   };
 
   const moveEntry = (idx: number, direction: -1 | 1) => {
@@ -1261,22 +1363,7 @@ export function NewAuditPage({
     }));
   };
 
-  const summary = useMemo(() => {
-    let billed = 0,
-      ceiling = 0,
-      deduction = 0,
-      payable = 0;
-    draft.entries.forEach((e) => {
-      billed += Number(e.billedAmount) || 0;
-      const c = calcCeiling(e);
-      const p = calcPayable(e, c);
-      const d = calcDeduction(e, c);
-      if (c !== null) ceiling += c;
-      if (p !== null) payable += p;
-      deduction += d;
-    });
-    return { billed, ceiling, deduction, payable };
-  }, [draft.entries]);
+  const summary = useMemo(() => summarizeAuditEntries(draft.entries), [draft.entries]);
 
   const cghsModalMatches = useMemo(() => {
     if (selectorEntryIdx === null) return [];
@@ -1463,6 +1550,9 @@ export function NewAuditPage({
       totalBilled: summary.billed,
       totalPayable: summary.payable,
       totalDeduction: summary.deduction,
+      cghsMatchedAmount: summary.cghsMatchedAmount,
+      medicineAllowedAmount: summary.medicineAllowedAmount,
+      totalAdmissibleAmount: summary.totalAdmissibleAmount,
       status: 'Finalized',
       auditDate: draft.originalAuditDate || new Date().toISOString(),
       auditedBy: draft.originalAuditedBy || currentUser.username,
@@ -1909,28 +1999,44 @@ export function NewAuditPage({
 
       {/* Right Column: Summary + Bill Cross-Check Preview + Serial Audit Table */}
       <div className="lg:col-span-2 space-y-4">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5">
-            <div className="text-xs text-slate-500">Total Billed</div>
-            <div className="font-display font-bold text-slate-900 tabular-nums mt-0.5">
-              {inr(summary.billed)}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          <div className="bg-white rounded-xl border border-slate-200 p-3">
+            <div className="text-[11px] font-medium text-slate-500">CGHS Matched Amount</div>
+            <div className="font-display font-bold text-blue-700 tabular-nums mt-0.5 text-sm">
+              {inr(summary.cghsMatchedAmount)}
             </div>
           </div>
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5">
-            <div className="text-xs text-slate-500">CGHS Ceiling</div>
-            <div className="font-display font-bold text-blue-700 tabular-nums mt-0.5">
-              {inr(summary.ceiling)}
+          <div className="bg-white rounded-xl border border-emerald-200 p-3">
+            <div className="text-[11px] font-medium text-emerald-700 flex items-center justify-between gap-1">
+              <span>Medicine / Drug Allowed</span>
+              {summary.medicineAllowedCount > 0 && (
+                <span className="text-[10px] font-semibold bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                  {summary.medicineAllowedCount}
+                </span>
+              )}
+            </div>
+            <div className="font-display font-bold text-emerald-700 tabular-nums mt-0.5 text-sm">
+              {inr(summary.medicineAllowedAmount)}
             </div>
           </div>
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5">
-            <div className="text-xs text-slate-500">Deduction</div>
-            <div className="font-display font-bold text-amber-700 tabular-nums mt-0.5">
+          <div className="bg-white rounded-xl border border-slate-200 p-3">
+            <div className="text-[11px] font-medium text-slate-500">Total Admissible Amount</div>
+            <div className="font-display font-bold text-slate-900 tabular-nums mt-0.5 text-sm">
+              {inr(summary.totalAdmissibleAmount)}
+            </div>
+            <div className="text-[10px] text-slate-400 tabular-nums mt-0.5">
+              Billed: {inr(summary.billed)}
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-3">
+            <div className="text-[11px] font-medium text-slate-500">Total Deduction Amount</div>
+            <div className="font-display font-bold text-amber-700 tabular-nums mt-0.5 text-sm">
               {inr(summary.deduction)}
             </div>
           </div>
-          <div className="bg-white rounded-xl border border-slate-200 p-3.5">
-            <div className="text-xs text-slate-500">Net Payable</div>
-            <div className="font-display font-bold text-emerald-700 tabular-nums mt-0.5">
+          <div className="bg-emerald-50/70 rounded-xl border border-emerald-300 p-3 col-span-2 sm:col-span-1">
+            <div className="text-[11px] font-semibold text-emerald-900">Final Payable Amount</div>
+            <div className="font-display font-bold text-emerald-800 tabular-nums mt-0.5 text-sm">
               {inr(summary.payable)}
             </div>
           </div>
@@ -2303,18 +2409,24 @@ export function NewAuditPage({
                 </span>
               </h3>
               {entriesFullPage && (
-                <div className="flex items-center gap-4 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 tabular-nums">
+                <div className="flex items-center gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 tabular-nums flex-wrap">
                   <span>
                     Billed: <strong className="text-slate-900">{inr(summary.billed)}</strong>
                   </span>
                   <span>
-                    Ceiling: <strong className="text-blue-700">{inr(summary.ceiling)}</strong>
+                    CGHS: <strong className="text-blue-700">{inr(summary.cghsMatchedAmount)}</strong>
+                  </span>
+                  <span>
+                    Medicine: <strong className="text-emerald-700">{inr(summary.medicineAllowedAmount)}</strong>
+                  </span>
+                  <span>
+                    Admissible: <strong className="text-slate-900">{inr(summary.totalAdmissibleAmount)}</strong>
                   </span>
                   <span>
                     Deduct: <strong className="text-amber-700">{inr(summary.deduction)}</strong>
                   </span>
                   <span>
-                    Payable: <strong className="text-emerald-700">{inr(summary.payable)}</strong>
+                    Final Payable: <strong className="text-emerald-800">{inr(summary.payable)}</strong>
                   </span>
                 </div>
               )}
@@ -2471,6 +2583,12 @@ export function NewAuditPage({
                   <th className="px-2 py-2.5 text-center">Qty</th>
                   <th className="px-2 py-2.5 text-right">Billed ₹</th>
                   <th className="px-2 py-2.5 text-left min-w-[100px]">CGHS Code</th>
+                  <th
+                    className="px-2 py-2.5 text-center whitespace-nowrap"
+                    title={MEDICINE_TOOLTIP_TEXT}
+                  >
+                    💊 Medicine
+                  </th>
                   <th className="px-2 py-2.5 text-right">CGHS ₹</th>
                   <th className="px-2 py-2.5 text-right">Ceiling</th>
                   <th className="px-2 py-2.5 text-right">Deduct</th>
@@ -2482,18 +2600,20 @@ export function NewAuditPage({
               <tbody className="divide-y divide-slate-100">
                 {draft.entries.length === 0 ? (
                   <tr>
-                    <td colSpan={13} className="px-4 py-12 text-center text-slate-400">
+                    <td colSpan={14} className="px-4 py-12 text-center text-slate-400">
                       Upload a medical bill or click &ldquo;Add Row&rdquo; to begin auditing.
                     </td>
                   </tr>
                 ) : (
                   draft.entries.map((entry, idx) => {
+                    const medAllowed = isEntryMedicineAllowed(entry);
+                    const assessment = assessMedicineCandidate(entry, draft.entries, idx);
                     const ceiling = calcCeiling(entry);
                     const payable = calcPayable(entry, ceiling);
                     const deduction = calcDeduction(entry, ceiling);
                     const statusColor =
-                      entry.status === 'Matched'
-                        ? 'text-emerald-700'
+                      entry.status === 'Matched' || medAllowed
+                        ? 'text-emerald-700 font-semibold'
                         : entry.status === 'Not Found'
                           ? 'text-red-700'
                           : 'text-amber-700';
@@ -2523,19 +2643,47 @@ export function NewAuditPage({
                           />
                         </td>
                         <td className="px-2 py-1.5">
-                          <input
-                            type="text"
-                            value={entry.treatment}
-                            onChange={(e) => updateEntry(idx, { treatment: e.target.value })}
-                            className="w-full px-1.5 py-1 border border-transparent hover:border-slate-300 rounded text-xs font-medium text-slate-900"
-                          />
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              value={entry.treatment}
+                              onChange={(e) => updateEntry(idx, { treatment: e.target.value })}
+                              className="w-full px-1.5 py-1 border border-transparent hover:border-slate-300 rounded text-xs font-medium text-slate-900"
+                            />
+                            {!medAllowed && assessment.isSuggestedMedicine && (
+                              <span
+                                title="Detected potential medicine/drug/vaccine — review and check 💊 Medicine if not listed in CGHS Rate List"
+                                className="shrink-0 text-emerald-700"
+                              >
+                                <Pill className="w-3.5 h-3.5" />
+                              </span>
+                            )}
+                            {(assessment.isConsumableOrAmbiguous ||
+                              (medAllowed && assessment.hasPackageDuplicateWarning)) && (
+                              <span
+                                title={
+                                  medAllowed && assessment.packageWarning
+                                    ? assessment.packageWarning
+                                    : assessment.consumableWarning || 'Verify admissibility'
+                                }
+                                className="shrink-0 text-amber-600"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-2 py-1.5">
                           <input
                             type="text"
                             value={entry.cghsName}
+                            readOnly={medAllowed}
                             onChange={(e) => updateEntry(idx, { cghsName: e.target.value })}
-                            className="w-full px-1.5 py-1 border border-transparent hover:border-slate-300 rounded text-xs"
+                            className={`w-full px-1.5 py-1 border border-transparent rounded text-xs ${
+                              medAllowed
+                                ? 'text-emerald-800 font-medium bg-emerald-50/40'
+                                : 'hover:border-slate-300'
+                            }`}
                           />
                         </td>
                         <td className="px-2 py-1.5">
@@ -2564,12 +2712,17 @@ export function NewAuditPage({
                           <div className="flex items-center gap-1">
                             <input
                               type="text"
-                              value={entry.cghsCode}
+                              value={medAllowed ? 'N/A' : entry.cghsCode}
+                              readOnly={medAllowed}
                               onChange={(e) => updateEntry(idx, { cghsCode: e.target.value })}
                               placeholder="—"
-                              className="w-20 px-1.5 py-1 border border-transparent hover:border-slate-300 rounded text-xs font-mono"
+                              className={`w-20 px-1.5 py-1 border border-transparent rounded text-xs font-mono ${
+                                medAllowed
+                                  ? 'text-slate-500 bg-slate-50'
+                                  : 'hover:border-slate-300'
+                              }`}
                             />
-                            {entry.cghsCode && (
+                            {!medAllowed && entry.cghsCode && (
                               <button
                                 type="button"
                                 onClick={() => updateEntry(idx, { cghsCode: '' })}
@@ -2593,8 +2746,56 @@ export function NewAuditPage({
                             </button>
                           </div>
                         </td>
+                        <td
+                          className="px-2 py-1.5 text-center whitespace-nowrap"
+                          title={
+                            !canApproveMedicine
+                              ? 'Only authorized claim-processing operators can approve Medicine / Drug items.'
+                              : assessment.isNonAdmissible
+                                ? assessment.nonAdmissibleReason || 'Not admissible as medicine'
+                                : MEDICINE_TOOLTIP_TEXT
+                          }
+                        >
+                          <div className="inline-flex items-center justify-center gap-1">
+                            <input
+                              type="checkbox"
+                              checked={medAllowed}
+                              disabled={
+                                !canApproveMedicine ||
+                                (!medAllowed && assessment.isNonAdmissible)
+                              }
+                              aria-label={`Allow Medicine / Drug for row ${idx + 1}`}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => handleMedicineToggle(idx, e.target.checked)}
+                              className="w-4 h-4 accent-emerald-600 rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                            />
+                            {medAllowed && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setMedicineRemarkIdx(idx);
+                                  setMedicineRemarkInput(entry.medicine_approval_remarks || '');
+                                }}
+                                title={
+                                  entry.medicine_approval_remarks
+                                    ? `Remark: ${entry.medicine_approval_remarks}`
+                                    : 'Add short medicine approval remark'
+                                }
+                                aria-label={`Medicine approval remark for row ${idx + 1}`}
+                                className={`p-0.5 rounded ${
+                                  entry.medicine_approval_remarks
+                                    ? 'text-emerald-700 bg-emerald-50'
+                                    : 'text-slate-400 hover:text-emerald-700'
+                                }`}
+                              >
+                                <StickyNote className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
                         <td className="px-2 py-1.5 text-right tabular-nums">
-                          {formatRate(entry.cghsRate)}
+                          {medAllowed ? 'N/A' : formatRate(entry.cghsRate)}
                         </td>
                         <td className="px-2 py-1.5 text-right tabular-nums text-blue-700">
                           {ceiling !== null ? inr(ceiling) : '—'}
@@ -2607,8 +2808,8 @@ export function NewAuditPage({
                         </td>
                         <td className={`px-2 py-1.5 font-medium whitespace-nowrap ${statusColor}`}>
                           <div className="flex items-center gap-1.5">
-                            <span>{entry.status}</span>
-                            {entry.ocrUncertain && !entry.manuallyConfirmed && (
+                            <span>{medAllowed ? 'Medicine Allowed' : entry.status}</span>
+                            {!medAllowed && entry.ocrUncertain && !entry.manuallyConfirmed && (
                               <>
                                 <span
                                   title={
@@ -2633,7 +2834,8 @@ export function NewAuditPage({
                                 </button>
                               </>
                             )}
-                            {!entry.ocrUncertain &&
+                            {!medAllowed &&
+                              !entry.ocrUncertain &&
                               entry.status === 'Pending' &&
                               entry.suggestedMatches &&
                               entry.suggestedMatches.length > 0 && (
@@ -2701,7 +2903,7 @@ export function NewAuditPage({
                     TOTALS:
                   </td>
                   <td className="px-2 py-2.5 text-right tabular-nums">{inr(summary.billed)}</td>
-                  <td colSpan={2} />
+                  <td colSpan={3} />
                   <td className="px-2 py-2.5 text-right tabular-nums text-blue-700">
                     {inr(summary.ceiling)}
                   </td>
@@ -2963,6 +3165,96 @@ export function NewAuditPage({
         onClose={() => setSystemScannerOpen(false)}
         onAddDocuments={handleIncomingSystemScanFiles}
       />
+
+      {/* Compact Medicine Approval Remark & Admissibility Checklist Modal */}
+      {medicineRemarkIdx !== null && draft.entries[medicineRemarkIdx] && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-slate-200 shadow-2xl max-w-md w-full p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+                <Pill className="w-4 h-4 text-emerald-700" />
+                <span>Medicine / Drug Approval Note</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setMedicineRemarkIdx(null)}
+                aria-label="Close remark modal"
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-xs bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-1">
+              <div className="font-semibold text-slate-900">
+                Row {medicineRemarkIdx + 1}: {draft.entries[medicineRemarkIdx].treatment}
+              </div>
+              <div className="text-slate-600 flex items-center justify-between">
+                <span>Allowed Amount:</span>
+                <strong className="text-emerald-700 tabular-nums">
+                  {inr(draft.entries[medicineRemarkIdx].billedAmount)}
+                </strong>
+              </div>
+              {draft.entries[medicineRemarkIdx].medicine_approved_by && (
+                <div className="text-[11px] text-slate-500">
+                  Approved by {draft.entries[medicineRemarkIdx].medicine_approved_by}
+                  {draft.entries[medicineRemarkIdx].medicine_approved_at
+                    ? ` on ${new Date(
+                        String(draft.entries[medicineRemarkIdx].medicine_approved_at)
+                      ).toLocaleString('en-IN')}`
+                    : ''}
+                </div>
+              )}
+            </div>
+            {(() => {
+              const target = draft.entries[medicineRemarkIdx];
+              const assess = assessMedicineCandidate(target, draft.entries, medicineRemarkIdx);
+              return (
+                <>
+                  {assess.consumableWarning && (
+                    <div className="text-xs bg-amber-50 text-amber-800 border border-amber-200 rounded-lg p-2">
+                      {assess.consumableWarning}
+                    </div>
+                  )}
+                  {assess.packageWarning && (
+                    <div className="text-xs bg-amber-50 text-amber-800 border border-amber-200 rounded-lg p-2">
+                      {assess.packageWarning}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+            <div>
+              <label className="text-xs font-medium text-slate-700 block mb-1">
+                Optional Approval Remark (prescription verified / emergency medicine)
+              </label>
+              <input
+                type="text"
+                maxLength={250}
+                value={medicineRemarkInput}
+                onChange={(e) => setMedicineRemarkInput(e.target.value)}
+                placeholder="e.g., Valid prescription & pharmacy voucher verified"
+                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setMedicineRemarkIdx(null)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveMedicineRemark}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+              >
+                Save Remark
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

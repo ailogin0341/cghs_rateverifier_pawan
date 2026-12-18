@@ -145,6 +145,25 @@ export interface SectionReconciliation {
   itemCount: number;
 }
 
+export type AuditEntryStatus =
+  | 'Matched'
+  | 'Not Found'
+  | 'Pending'
+  | 'Unlisted'
+  | 'Medicine Allowed';
+
+export interface PreviousCghsMatchSnapshot {
+  cghsCode: string;
+  cghsName: string;
+  cghsRate: number | string | null;
+  speciality?: string;
+  confidence: string;
+  status: 'Matched' | 'Not Found' | 'Pending' | 'Unlisted';
+  remarks: string;
+  classification?: string;
+  reviewReason?: string;
+}
+
 export interface AuditEntry {
   srNo: number;
   billPage?: number;
@@ -161,8 +180,17 @@ export interface AuditEntry {
   confidence: string;
   ocrConfidence?: number;
   ocrUncertain?: boolean;
-  status: 'Matched' | 'Not Found' | 'Pending' | 'Unlisted';
+  status: AuditEntryStatus;
   remarks: string;
+  classification?: 'CGHS' | 'MEDICINE';
+  is_medicine_allowed?: boolean;
+  isMedicineAllowed?: boolean;
+  medicine_approved_amount?: number;
+  medicine_approved_by?: string | null;
+  medicine_approved_at?: string | null;
+  medicine_approval_remarks?: string;
+  previous_cghs_match?: PreviousCghsMatchSnapshot | null;
+  previousCghsMatch?: PreviousCghsMatchSnapshot | null;
   qtySource?: QtySource;
   qtyUnit?: string;
   tariffAmount?: number;
@@ -192,6 +220,9 @@ export interface BillRecord {
   totalBilled: number;
   totalPayable: number;
   totalDeduction: number;
+  cghsMatchedAmount?: number;
+  medicineAllowedAmount?: number;
+  totalAdmissibleAmount?: number;
   status: 'Finalized' | 'Draft';
   auditDate: string;
   auditedBy: string;
@@ -482,6 +513,8 @@ export interface ClaimPreviewResponse {
   willUpdateCount: number;
   willSkipDuplicateCount?: number;
   willRemoveCount?: number;
+  matchedByResilientKeyCount?: number;
+  excessInDbCount?: number;
   warnings: string[];
   previewTruncated: boolean;
   rejectedTruncated?: boolean;
@@ -499,8 +532,10 @@ export interface ClaimImportResponse {
   totalRows: number;
   importedCount: number;
   updatedCount: number;
+  skippedUnchangedCount?: number;
   rejectedCount: number;
   duplicateCount: number;
+  excessInDbCount?: number;
   rejectedNotImportedCount?: number;
   requiresCorrectionCount?: number;
   remainingUnprocessedCount?: number;
@@ -512,6 +547,7 @@ export interface ClaimImportResponse {
   rejectedRows: ClaimRejectedRow[];
   stats?: ClaimPortalStats;
   historyEntry?: ClaimImportHistoryItem;
+  integrityCheck?: ClaimIntegrityCheckReport;
 }
 
 export interface ClaimImportHistoryItem {
@@ -536,6 +572,16 @@ export interface ClaimPortalStats {
   totalClaimed: number;
   totalPassed: number;
   totalPending: number;
+  grossClaimed?: number;
+  returnedCount?: number;
+  returnedAmount?: number;
+  unitPendingCount?: number;
+  managementPendingCount?: number;
+  ipdCount?: number;
+  opdCount?: number;
+  passedCount?: number;
+  requiresReconciliation?: boolean;
+  lastUpdated?: string | null;
 }
 
 export type ClaimAnalyticsStatusKey =
@@ -560,11 +606,33 @@ export interface PublicClaimAnalyticsSummary {
   totalClaimed: number;
   totalPassed: number;
   totalPending: number;
+  grossClaimed?: number;
+  returnedCount?: number;
+  returnedAmount?: number;
 }
 
 export interface PublicWriterPendingUnitSummary {
   count: number;
   totalAmount: number;
+}
+
+export interface ClaimIntegrityCheckItem {
+  id: string;
+  label: string;
+  passed: boolean;
+  expected?: string;
+  actual?: string;
+  detail: string;
+}
+
+export interface ClaimIntegrityCheckReport {
+  allPassed: boolean;
+  requiresReconciliation: boolean;
+  reconciliationMessage: string;
+  duplicateKeyCount: number;
+  potentialDuplicateCount: number;
+  checks: ClaimIntegrityCheckItem[];
+  checkedAt: string;
 }
 
 export interface ClaimAnalyticsReconciliation {
@@ -575,9 +643,22 @@ export interface ClaimAnalyticsReconciliation {
   unclassifiedAmountClaimed: number;
   unclassifiedAmountPending: number;
   grandTotalClaimedAmount: number;
+  eligibleClaimedAmount?: number;
+  returnedClaimedAmount?: number;
   pendingCategoriesAmount: number;
   partialPassedPendingAmount: number;
+  overPassedExcessAmount?: number;
   pendingAmountReconciled: boolean;
+  eligibleEquationReconciled?: boolean;
+  ipdOpdReconciled?: boolean;
+  sharePctReconciled?: boolean;
+  duplicateKeysDetected?: number;
+  potentialDuplicatesDetected?: number;
+  requiresReconciliation?: boolean;
+  reconciliationMessage?: string;
+  integrityChecks?: ClaimIntegrityCheckItem[];
+  lastSuccessfulReconciliationAt?: string | null;
+  lastSuccessfulReconciliationBy?: string | null;
 }
 
 export type ManagementPendingSubType = 'ipd' | 'opd';
@@ -1122,4 +1203,175 @@ export interface AdminMedicalClaimFormItem extends PublicMedicalClaimFormItem {
   createdAt: string;
 }
 
+export type ReconciliationDiscrepancyCategory =
+  | 'matched'
+  | 'missing_in_db'
+  | 'duplicate_in_db'
+  | 'excess_in_db'
+  | 'status_mismatch'
+  | 'amount_mismatch'
+  | 'ipd_opd_mismatch'
+  | 'date_period_mismatch'
+  | 'field_mismatch';
 
+export interface ReconciliationRecordSide {
+  claimKey?: string;
+  sourceRow?: number;
+  subBillNo: string;
+  cisfNo: string;
+  rank: string;
+  personnelName: string;
+  patientRelation: string;
+  amountClaimed: number;
+  amountPassed: number;
+  amountPending: number;
+  statusCategory: ClaimAnalyticsStatusKey;
+  statusLabel: string;
+  managementType?: 'ipd' | 'opd' | null;
+  claimRef: string;
+  remarks: string;
+  claimYear: number | null;
+  claimMonth: number | null;
+  maskedAccount: string;
+}
+
+export interface ExcelReconciliationRecordDiff {
+  diffId: string;
+  category: Exclude<ReconciliationDiscrepancyCategory, 'matched'>;
+  categoryLabel: string;
+  severity: 'high' | 'medium' | 'low';
+  matchConfidence: string;
+  targetClaimKey: string;
+  excelRecord: ReconciliationRecordSide | null;
+  databaseRecord: ReconciliationRecordSide | null;
+  changedFields: string[];
+  proposedAction: 'insert' | 'update' | 'remove_excess' | 'deduplicate' | 'review';
+  proposedCorrectionSummary: string;
+}
+
+export interface ReconciliationCategoryComparisonRow {
+  key: ClaimAnalyticsStatusKey | 'ipd' | 'opd' | 'grand_total';
+  label: string;
+  excelCount: number;
+  dbCount: number;
+  countDiff: number;
+  excelAmountClaimed: number;
+  dbAmountClaimed: number;
+  amountClaimedDiff: number;
+  excelAmountPassed: number;
+  dbAmountPassed: number;
+  excelAmountPending: number;
+  dbAmountPending: number;
+}
+
+export interface ReconciliationSummaryCounters {
+  excelClaimCount: number;
+  dbClaimCount: number;
+  countDiff: number;
+  excelGrossAmount: number;
+  dbGrossAmount: number;
+  grossAmountDiff: number;
+  excelEligibleClaimed: number;
+  dbEligibleClaimed: number;
+  eligibleClaimedDiff: number;
+  excelPassedAmount: number;
+  dbPassedAmount: number;
+  passedAmountDiff: number;
+  excelPendingAmount: number;
+  dbPendingAmount: number;
+  pendingAmountDiff: number;
+  matchedCount: number;
+  duplicateRecordsCount: number;
+  missingInDbCount: number;
+  excessInDbCount: number;
+  statusMismatchCount: number;
+  amountMismatchCount: number;
+  ipdOpdMismatchCount: number;
+  datePeriodMismatchCount: number;
+  fieldMismatchCount: number;
+  excelDuplicateRowsCount: number;
+}
+
+export interface AdminReconciliationStateSnapshot {
+  status: 'matched' | 'reconciliation_required' | 'not_run';
+  requiresReconciliation: boolean;
+  reconciliationMessage: string;
+  fileName?: string;
+  scopeYear?: number | 'all';
+  scopeMonth?: number | 'all';
+  lastReconciledAt: string | null;
+  lastReconciledBy: string | null;
+  lastCheckedAt: string | null;
+  excelClaimCount: number | null;
+  dbClaimCount: number;
+  excelGrossAmount: number | null;
+  dbGrossAmount: number;
+  duplicateCount: number;
+  missingCount: number;
+  excessCount: number;
+  statusMismatchCount: number;
+  amountMismatchCount: number;
+  lastBackupId?: string | null;
+}
+
+export interface AdminReconciliationStatusResponse {
+  ok: boolean;
+  liveStats: ClaimPortalStats;
+  integrityCheck: ClaimIntegrityCheckReport;
+  lastState: AdminReconciliationStateSnapshot;
+  availableYears: number[];
+  availableMonths: number[];
+}
+
+export interface ExcelReconciliationPreviewResponse {
+  ok: boolean;
+  fileName: string;
+  scope: {
+    year: number | 'all';
+    month: number | 'all';
+  };
+  isExactMatch: boolean;
+  reconciliationMessage: string;
+  parsedValidExcelRows: number;
+  excelParserRejectedCount: number;
+  summary: ReconciliationSummaryCounters;
+  categoryComparison: ReconciliationCategoryComparisonRow[];
+  differences: ExcelReconciliationRecordDiff[];
+  differencesTruncated: boolean;
+  totalDifferencesCount: number;
+  integrityCheck: ClaimIntegrityCheckReport;
+  warnings: string[];
+}
+
+export interface ExcelReconciliationApplyRequest {
+  fileName: string;
+  fileBase64: string;
+  scopeYear?: number | 'all';
+  scopeMonth?: number | 'all';
+  confirmReconciliation: boolean;
+  selectedDiffIds?: string[];
+  applyCategories?: {
+    insertMissing?: boolean;
+    updateMismatched?: boolean;
+    deduplicateDb?: boolean;
+    removeExcessDb?: boolean;
+  };
+}
+
+export interface ExcelReconciliationApplyResponse {
+  ok: boolean;
+  backupId: string;
+  backupRecordCount: number;
+  appliedCount: number;
+  insertedCount: number;
+  updatedCount: number;
+  deduplicatedCount: number;
+  removedExcessCount: number;
+  message: string;
+  isExactMatchAfter: boolean;
+  summaryAfter: ReconciliationSummaryCounters;
+  categoryComparisonAfter: ReconciliationCategoryComparisonRow[];
+  integrityCheckAfter: ClaimIntegrityCheckReport;
+  liveStatsAfter: ClaimPortalStats;
+  lastState: AdminReconciliationStateSnapshot;
+}

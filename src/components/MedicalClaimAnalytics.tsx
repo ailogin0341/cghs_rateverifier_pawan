@@ -24,6 +24,7 @@ import type {
   PublicClaimAnalyticsResponse,
 } from '../types/cghs';
 import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
+import { addRupeesExact, paiseToRupees, toPaise } from '../utils/currency';
 
 const ANALYTICS_EVENT_NAME = 'cisf-claims-register-updated';
 const ANALYTICS_CHANNEL_NAME = 'cisf-claims-analytics-sync';
@@ -1032,15 +1033,16 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
   }, [activeKey, orderedBreakdown]);
 
   const grandTotalClaimedAmount = useMemo(() => {
+    if (typeof summary.grossClaimed === 'number' && (summary.grossClaimed > 0 || summary.totalClaims > 0)) {
+      return summary.grossClaimed;
+    }
     const returnedAmount =
       orderedBreakdown.find((row) => row.key === 'returned')?.amountClaimed || 0;
-    const total = Math.round(((Number(summary.totalClaimed) || 0) + returnedAmount) * 100) / 100;
+    const total = addRupeesExact(summary.totalClaimed, returnedAmount);
     if (total > 0 || summary.totalClaims > 0) return total;
-    return orderedBreakdown.reduce(
-      (acc, row) => Math.round((acc + (Number(row.amountClaimed) || 0)) * 100) / 100,
-      0
-    );
-  }, [orderedBreakdown, summary.totalClaimed, summary.totalClaims]);
+    const totalPaise = orderedBreakdown.reduce((acc, row) => acc + toPaise(row.amountClaimed), 0);
+    return paiseToRupees(totalPaise);
+  }, [orderedBreakdown, summary.grossClaimed, summary.totalClaimed, summary.totalClaims]);
 
   const grandTotalShareText = summary.totalClaims === 0 ? '0%' : '100%';
 
@@ -1548,7 +1550,16 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                                       {row.count.toLocaleString('en-IN')}
                                     </td>
                                     <td className="px-2 sm:px-3 py-2.5 text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                                      {formatInrFull(row.amountClaimed)}
+                                      <div>{formatInrFull(row.amountClaimed)}</div>
+                                      {row.key === 'passed' &&
+                                        toPaise(row.amountPassed) !== toPaise(row.amountClaimed) && (
+                                          <div
+                                            className="text-[10px] font-medium text-emerald-700"
+                                            title="Actual amount passed after minor partial/rounding deductions (remaining balance included in Pending)"
+                                          >
+                                            Passed: {formatInrFull(row.amountPassed)}
+                                          </div>
+                                        )}
                                     </td>
                                     <td className="px-2.5 sm:px-4 py-2.5 text-right font-bold text-slate-800 tabular-nums whitespace-nowrap">
                                       {share.toFixed(1)}%
@@ -1638,7 +1649,9 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                           Click <strong className="text-[#0759C7]">Pending with Management</strong> arrow for IPD/OPD split
                         </span>
                         <span className="text-slate-500">
-                          Returned / Objection excluded from Claimed &amp; Pending KPIs
+                          {typeof summary.returnedCount === 'number' && summary.returnedCount > 0
+                            ? `${summary.returnedCount.toLocaleString('en-IN')} Returned / Objection (${formatInrFull(summary.returnedAmount || 0)}) excluded from Claimed & Pending KPIs`
+                            : 'Returned / Objection excluded from Claimed & Pending KPIs'}
                         </span>
                       </div>
                     </div>

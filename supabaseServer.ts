@@ -19,6 +19,14 @@ import {
   REGISTRATION_PENDING_MESSAGE,
   REGISTRATION_REJECTED_MESSAGE,
 } from './src/utils/authz.ts';
+import {
+  computeEntryCeiling,
+  computeEntryDeduction,
+  computeEntryPayable,
+  isEntryMedicineAllowed,
+  summarizeAuditEntries,
+  validateAndNormalizeBillEntriesServer,
+} from './src/utils/medicineAudit.ts';
 
 export const VALID_WRITER_COYS = [
   'HQrs-Coy',
@@ -3719,6 +3727,8 @@ export function attachSupabaseServer(app: Express) {
 
       const bills = (billsRes.data || []).map((b: Record<string, unknown>) => {
         const billId = String(b.id);
+        const entries = Array.isArray(b.entries) ? b.entries : [];
+        const computedSummary = summarizeAuditEntries(entries);
         return {
           id: billId,
           userId: String(b.user_id || ''),
@@ -3732,10 +3742,22 @@ export function attachSupabaseServer(app: Express) {
           facility: String(b.facility || 'NABH'),
           ward: String(b.ward || 'GENERAL WARD'),
           basicPay: Number(b.basic_pay) || 0,
-          entries: Array.isArray(b.entries) ? b.entries : [],
-          totalBilled: Number(b.total_billed) || 0,
-          totalPayable: Number(b.total_payable) || 0,
-          totalDeduction: Number(b.total_deduction) || 0,
+          entries,
+          totalBilled: Number(b.total_billed) || computedSummary.billed,
+          totalPayable: Number(b.total_payable) || computedSummary.payable,
+          totalDeduction: Number(b.total_deduction) || computedSummary.deduction,
+          cghsMatchedAmount:
+            b.cghs_matched_amount !== undefined && b.cghs_matched_amount !== null
+              ? Number(b.cghs_matched_amount)
+              : computedSummary.cghsMatchedAmount,
+          medicineAllowedAmount:
+            b.medicine_allowed_amount !== undefined && b.medicine_allowed_amount !== null
+              ? Number(b.medicine_allowed_amount)
+              : computedSummary.medicineAllowedAmount,
+          totalAdmissibleAmount:
+            b.total_admissible_amount !== undefined && b.total_admissible_amount !== null
+              ? Number(b.total_admissible_amount)
+              : computedSummary.totalAdmissibleAmount,
           status: b.status === 'Draft' ? 'Draft' : 'Finalized',
           auditDate: String(b.audit_date || new Date().toISOString()),
           auditedBy: String(b.audited_by || ''),
@@ -3919,6 +3941,18 @@ export function attachSupabaseServer(app: Express) {
       // Never store uploaded images or file payloads in draft storage; retain text & audit data only
       const draftWithoutFiles = { ...draft };
       delete draftWithoutFiles.files;
+      if (Array.isArray(draftWithoutFiles.entries)) {
+        const validatedDraft = validateAndNormalizeBillEntriesServer(
+          draftWithoutFiles.entries,
+          auth.profile.username,
+          auth.profile.role
+        );
+        if (!validatedDraft.ok) {
+          res.status(400).json({ error: validatedDraft.error || 'Invalid Medicine entry in draft.' });
+          return;
+        }
+        draftWithoutFiles.entries = validatedDraft.entries;
+      }
       const nowIso = new Date().toISOString();
 
       const { error } = await auth.client.from('user_drafts').upsert(
@@ -3991,10 +4025,26 @@ export function attachSupabaseServer(app: Express) {
         return;
       }
 
+      const rawEntries = Array.isArray(bill.entries) ? bill.entries : [];
+      const existingEntries = Array.isArray(existingBill?.entries)
+        ? existingBill.entries
+        : undefined;
+      const validated = validateAndNormalizeBillEntriesServer(
+        rawEntries,
+        auth.profile.username,
+        auth.profile.role,
+        existingEntries
+      );
+      if (!validated.ok) {
+        res.status(400).json({ error: validated.error || 'Invalid bill entries.' });
+        return;
+      }
+
       const ownerUid = existingBill ? String(existingBill.user_id) : auth.uid;
       const nowIso = new Date().toISOString();
+      const computed = validated.summary;
 
-      const baseRow = {
+      const coreBaseRow = {
         id: billId,
         user_id: ownerUid,
         bill_ref: String(bill.billRef),
@@ -4007,17 +4057,23 @@ export function attachSupabaseServer(app: Express) {
         facility: String(bill.facility || 'NABH'),
         ward: String(bill.ward || 'GENERAL WARD'),
         basic_pay: Number(bill.basicPay) || 0,
-        entries: Array.isArray(bill.entries) ? bill.entries : [],
-        total_billed: Number(bill.totalBilled) || 0,
-        total_payable: Number(bill.totalPayable) || 0,
-        total_deduction: Number(bill.totalDeduction) || 0,
+        entries: validated.entries,
+        total_billed: computed.billed,
+        total_payable: computed.payable,
+        total_deduction: computed.deduction,
         status: bill.status === 'Draft' ? 'Draft' : 'Finalized',
         audit_date: String(bill.auditDate || nowIso),
         audited_by: String(bill.auditedBy || auth.profile.username),
         updated_at: nowIso,
       };
+      const extendedBaseRow = {
+        ...coreBaseRow,
+        cghs_matched_amount: computed.cghsMatchedAmount,
+        medicine_allowed_amount: computed.medicineAllowedAmount,
+        total_admissible_amount: computed.totalAdmissibleAmount,
+      };
       const rowWithCreatedAt = {
-        ...baseRow,
+        ...extendedBaseRow,
         created_at: existingBill?.created_at
           ? String(existingBill.created_at)
           : String(bill.auditDate || nowIso),
@@ -4027,13 +4083,78 @@ export function attachSupabaseServer(app: Express) {
       let { error } = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
       if (
         error &&
-        String(error.message || '').toLowerCase().includes('created_at')
+        (String(error.message || '').toLowerCase().includes('created_at') ||
+          String(error.message || '').toLowerCase().includes('cghs_matched_amount') ||
+          String(error.message || '').toLowerCase().includes('medicine_allowed_amount') ||
+          String(error.message || '').toLowerCase().includes('total_admissible_amount'))
       ) {
-        row = baseRow;
+        row = {
+          ...coreBaseRow,
+          ...(existingBill?.created_at || !String(error.message || '').toLowerCase().includes('created_at')
+            ? { created_at: existingBill?.created_at ? String(existingBill.created_at) : String(bill.auditDate || nowIso) }
+            : {}),
+        };
         const retryRes = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
-        error = retryRes.error;
+        if (
+          retryRes.error &&
+          String(retryRes.error.message || '').toLowerCase().includes('created_at')
+        ) {
+          row = coreBaseRow;
+          const retryCore = await auth.client.from('bills').upsert(row, { onConflict: 'id' });
+          error = retryCore.error;
+        } else {
+          error = retryRes.error;
+        }
       }
       if (error) throw error;
+
+      // Sync normalized line items (including Medicine approval fields) non-fatally if bill_entries is migrated
+      try {
+        const entryWriter =
+          ownerUid === auth.uid ? auth.client : adminClient || auth.client;
+        await entryWriter.from('bill_entries').delete().eq('bill_id', billId);
+        if (validated.entries.length > 0) {
+          const entryRows = validated.entries.map((entry, idx) => {
+            const isMed = isEntryMedicineAllowed(entry);
+            const ceiling = computeEntryCeiling(entry);
+            const payable = computeEntryPayable(entry, ceiling);
+            const deduction = computeEntryDeduction(entry, ceiling);
+            return {
+              id: `${billId}::${idx + 1}`,
+              bill_id: billId,
+              user_id: ownerUid,
+              sr_no: idx + 1,
+              entry_date: entry.date || '',
+              treatment: entry.treatment || '',
+              cghs_name: entry.cghsName || '',
+              qty: Number(entry.qty) || 1,
+              billed_amount: Number(entry.billedAmount) || 0,
+              cghs_code: isMed ? 'N/A' : entry.cghsCode || '',
+              cghs_rate: isMed
+                ? 'N/A'
+                : entry.cghsRate === null || entry.cghsRate === undefined
+                  ? null
+                  : String(entry.cghsRate),
+              classification: isMed ? 'MEDICINE' : 'CGHS',
+              ceiling_amount: ceiling,
+              deduction_amount: deduction,
+              payable_amount: payable,
+              status: isMed ? 'Medicine Allowed' : entry.status,
+              remarks: entry.remarks || '',
+              is_medicine_allowed: isMed,
+              medicine_approved_amount: isMed ? Number(entry.medicine_approved_amount) || 0 : 0,
+              medicine_approved_by: isMed ? entry.medicine_approved_by || auth.profile.username : null,
+              medicine_approved_at: isMed ? entry.medicine_approved_at || nowIso : null,
+              medicine_approval_remarks: isMed ? entry.medicine_approval_remarks || '' : '',
+              previous_cghs_match: entry.previousCghsMatch ?? entry.previous_cghs_match ?? null,
+              updated_at: nowIso,
+            };
+          });
+          await entryWriter.from('bill_entries').insert(entryRows);
+        }
+      } catch {
+        // non-fatal if bill_entries table has not been migrated yet
+      }
 
       // Persist extracted text & audit snapshot in user_work cleanly keyed by bill id (never store images)
       try {
@@ -4076,6 +4197,9 @@ export function attachSupabaseServer(app: Express) {
           totalBilled: row.total_billed,
           totalPayable: row.total_payable,
           totalDeduction: row.total_deduction,
+          cghsMatchedAmount: computed.cghsMatchedAmount,
+          medicineAllowedAmount: computed.medicineAllowedAmount,
+          totalAdmissibleAmount: computed.totalAdmissibleAmount,
           status: row.status,
           auditDate: row.audit_date,
           auditedBy: row.audited_by,

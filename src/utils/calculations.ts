@@ -3,6 +3,14 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { AuditEntry, CghsRate, CghsSuggestedMatch, SystemConfig } from '../types/cghs';
 import { parseRawBillTextToStructured } from './billExtraction';
+import {
+  computeEntryCeiling,
+  computeEntryDeduction,
+  computeEntryPayable,
+  isEntryMedicineAllowed,
+  summarizeAuditEntries,
+  syncMedicineEntryAmounts,
+} from './medicineAudit';
 
 export function inr(n: number | string | null | undefined): string {
   if (n === null || n === undefined || n === '' || isNaN(Number(n))) return '₹ 0.00';
@@ -33,21 +41,15 @@ export function computeWard(
 }
 
 export function calcCeiling(entry: AuditEntry): number | null {
-  if (entry.cghsRate === null || entry.cghsRate === undefined) return null;
-  if (typeof entry.cghsRate === 'string' && isNaN(parseFloat(entry.cghsRate))) return null;
-  const r = parseFloat(String(entry.cghsRate));
-  if (isNaN(r)) return null;
-  return Math.ceil(r * (Number(entry.qty) || 1));
+  return computeEntryCeiling(entry);
 }
 
 export function calcPayable(entry: AuditEntry, ceiling: number | null): number | null {
-  if (ceiling === null) return null;
-  return Math.min(Number(entry.billedAmount) || 0, ceiling);
+  return computeEntryPayable(entry, ceiling);
 }
 
 export function calcDeduction(entry: AuditEntry, ceiling: number | null): number {
-  if (ceiling === null) return 0;
-  return Math.max(0, (Number(entry.billedAmount) || 0) - ceiling);
+  return computeEntryDeduction(entry, ceiling);
 }
 
 const MEDICAL_SYNONYMS: Array<[RegExp, string[]]> = [
@@ -520,6 +522,9 @@ export function matchEntriesWithMaster(
   ward: string
 ): AuditEntry[] {
   return entries.map((entry, idx) => {
+    if (isEntryMedicineAllowed(entry)) {
+      return syncMedicineEntryAmounts({ ...entry, srNo: idx + 1 });
+    }
     // Stage 1 Validation Gate: Never auto-apply CGHS ceiling/payables on unverified low-confidence OCR
     // or incomplete/corrupted row descriptions until human auditor confirms Stage 1 extraction.
     if (entry.ocrUncertain && !entry.manuallyConfirmed) {
@@ -705,6 +710,7 @@ export function exportAuditExcel(
   }
 ): void {
   const sheet1 = entries.map((e, i) => {
+    const isMed = isEntryMedicineAllowed(e);
     const c = calcCeiling(e);
     const p = calcPayable(e, c);
     const d = calcDeduction(e, c);
@@ -713,42 +719,42 @@ export function exportAuditExcel(
       Date: sanitizeExcelCellText(e.date),
       'Nature of Treatment': sanitizeExcelCellText(e.treatment),
       'Standardized CGHS Name': sanitizeExcelCellText(e.cghsName || ''),
+      Classification: isMed ? 'MEDICINE' : e.classification || 'CGHS',
       Qty: e.qty,
       'Billed Rate': e.billedRate,
       'Billed Amount': e.billedAmount,
-      'CGHS Code': sanitizeExcelCellText(e.cghsCode || ''),
-      'CGHS Rate': typeof e.cghsRate === 'number' ? e.cghsRate : sanitizeExcelCellText(e.cghsRate ?? ''),
+      'CGHS Code': sanitizeExcelCellText(isMed ? 'N/A' : e.cghsCode || ''),
+      'Medicine Allowed': isMed ? 'Yes' : 'No',
+      'CGHS Rate': isMed
+        ? 'N/A'
+        : typeof e.cghsRate === 'number'
+          ? e.cghsRate
+          : sanitizeExcelCellText(e.cghsRate ?? ''),
       'CGHS Ceiling': c !== null ? c : '',
       Deduction: d,
       'Net Payable': p !== null ? p : '',
-      Status: sanitizeExcelCellText(e.status),
+      Status: sanitizeExcelCellText(isMed ? 'Medicine Allowed' : e.status),
+      'Medicine Approval Remarks': sanitizeExcelCellText(e.medicine_approval_remarks || ''),
+      'Approved By': sanitizeExcelCellText(isMed ? e.medicine_approved_by || meta.auditedBy || '' : ''),
       Remarks: sanitizeExcelCellText(e.remarks || ''),
     };
   });
 
-  let totalBilled = 0,
-    totalCeiling = 0,
-    totalDeduction = 0,
-    totalPayable = 0;
-  entries.forEach((e) => {
-    totalBilled += Number(e.billedAmount) || 0;
-    const c = calcCeiling(e);
-    const p = calcPayable(e, c);
-    const d = calcDeduction(e, c);
-    if (c !== null) totalCeiling += c;
-    if (p !== null) totalPayable += p;
-    totalDeduction += d;
-  });
+  const totals = summarizeAuditEntries(entries);
 
   const sheet2 = [
     { Field: 'Employee Name', Value: sanitizeExcelCellText(meta.empName) },
     { Field: 'Hospital', Value: sanitizeExcelCellText(meta.hospital) },
     { Field: 'Ward Entitlement', Value: sanitizeExcelCellText(meta.ward) },
     { Field: 'Total Entries', Value: entries.length },
-    { Field: 'Total Billed Amount', Value: totalBilled.toFixed(2) },
-    { Field: 'Total CGHS Ceiling', Value: totalCeiling.toFixed(2) },
-    { Field: 'Total Deduction', Value: totalDeduction.toFixed(2) },
-    { Field: 'Net Amount Payable', Value: totalPayable.toFixed(2) },
+    { Field: 'Medicine / Drug Entries Allowed', Value: totals.medicineAllowedCount },
+    { Field: 'Total Billed Amount', Value: totals.billed.toFixed(2) },
+    { Field: 'Total CGHS Ceiling', Value: totals.ceiling.toFixed(2) },
+    { Field: 'CGHS Matched Amount', Value: totals.cghsMatchedAmount.toFixed(2) },
+    { Field: 'Medicine / Drug Allowed Amount', Value: totals.medicineAllowedAmount.toFixed(2) },
+    { Field: 'Total Admissible Amount', Value: totals.totalAdmissibleAmount.toFixed(2) },
+    { Field: 'Total Deduction Amount', Value: totals.deduction.toFixed(2) },
+    { Field: 'Final Payable Amount', Value: totals.payable.toFixed(2) },
     { Field: 'Audit Date', Value: new Date().toLocaleString('en-IN') },
     { Field: 'Audited By', Value: sanitizeExcelCellText(meta.auditedBy) },
   ];
@@ -777,44 +783,51 @@ export function exportBillPdf(
   const doc = new jsPDF();
   doc.setFontSize(14);
   doc.setFont('helvetica', 'bold');
-  doc.text('CISF/CGHS MEDICAL CLAIM', 105, 15, { align: 'center' });
+  doc.text('CISF/CGHS MEDICAL CLAIM', 105, 14, { align: 'center' });
   doc.setFontSize(10);
   doc.setFont('helvetica', 'normal');
-  doc.text('CISF Unit', 105, 22, { align: 'center' });
-  doc.text('........................................', 105, 27, { align: 'center' });
+  doc.text('CISF Unit', 105, 20, { align: 'center' });
+  doc.setFontSize(8.5);
+  doc.text(
+    `Ref: ${meta.billRef || '—'}  |  Employee: ${meta.empName || '—'}  |  CISF No: ${meta.cisfNo || '—'}`,
+    14,
+    27
+  );
+  doc.text(
+    `Hospital: ${meta.hospital || '—'}  |  Ward: ${meta.ward || '—'}`,
+    14,
+    32
+  );
 
-  const y = 34;
+  const y = 37;
 
+  const medicineRowIndices = new Set<number>();
   const rows: (string | number)[][] = entries.map((e, i) => {
+    const isMed = isEntryMedicineAllowed(e);
+    if (isMed) medicineRowIndices.add(i);
     const c = calcCeiling(e);
     const p = calcPayable(e, c);
     const d = calcDeduction(e, c);
+    const treatmentDisplay = (e.treatment || '').slice(0, 28);
+    const remarkNote =
+      isMed && e.medicine_approval_remarks
+        ? `${treatmentDisplay}\n[${e.medicine_approval_remarks.slice(0, 32)}]`
+        : treatmentDisplay;
     return [
       i + 1,
       e.date,
-      (e.treatment || '').slice(0, 30),
-      e.cghsCode || '-',
+      remarkNote,
+      isMed ? 'N/A' : e.cghsCode || '-',
       e.qty,
       (Number(e.billedAmount) || 0).toFixed(2),
       c !== null ? c.toFixed(2) : '-',
       d.toFixed(2),
       p !== null ? p.toFixed(2) : '-',
+      isMed ? 'Medicine Allowed' : e.status,
     ];
   });
 
-  let totalBilled = 0,
-    totalCeiling = 0,
-    totalDed = 0,
-    totalPay = 0;
-  entries.forEach((e) => {
-    totalBilled += Number(e.billedAmount) || 0;
-    const c = calcCeiling(e);
-    const p = calcPayable(e, c);
-    const d = calcDeduction(e, c);
-    if (c !== null) totalCeiling += c;
-    if (p !== null) totalPay += p;
-    totalDed += d;
-  });
+  const totals = summarizeAuditEntries(entries);
 
   rows.push([
     '',
@@ -822,39 +835,88 @@ export function exportBillPdf(
     '',
     'TOTALS:',
     '',
-    totalBilled.toFixed(2),
-    totalCeiling.toFixed(2),
-    totalDed.toFixed(2),
-    totalPay.toFixed(2),
+    totals.billed.toFixed(2),
+    totals.ceiling.toFixed(2),
+    totals.deduction.toFixed(2),
+    totals.payable.toFixed(2),
+    '',
   ]);
 
   autoTable(doc, {
     startY: y,
-    head: [['#', 'Date', 'Treatment', 'CGHS Code', 'Qty', 'Billed', 'Ceiling', 'Deduct', 'Payable']],
+    head: [
+      ['#', 'Date', 'Treatment', 'CGHS Code', 'Qty', 'Billed', 'Ceiling', 'Deduct', 'Payable', 'Status'],
+    ],
     body: rows,
-    styles: { fontSize: 7, cellPadding: 1.5 },
+    styles: { fontSize: 6.7, cellPadding: 1.4 },
     headStyles: { fillColor: [30, 58, 138] },
+    columnStyles: {
+      5: { halign: 'right' },
+      6: { halign: 'right' },
+      7: { halign: 'right' },
+      8: { halign: 'right' },
+    },
     didParseCell: (data) => {
-      if (data.row.index === rows.length - 1) {
-        data.cell.styles.fontStyle = 'bold';
+      if (data.section === 'body') {
+        if (data.row.index === rows.length - 1) {
+          data.cell.styles.fontStyle = 'bold';
+        } else if (medicineRowIndices.has(data.row.index) && data.column.index === 9) {
+          data.cell.styles.textColor = [22, 163, 74];
+          data.cell.styles.fontStyle = 'bold';
+        }
       }
     },
   });
 
   let finalY =
-    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40) + 14;
+    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40) + 8;
   const pageHeight = doc.internal.pageSize.getHeight();
-  if (finalY > pageHeight - 20) {
+  if (finalY > pageHeight - 56) {
     doc.addPage();
-    finalY = 25;
+    finalY = 20;
+  }
+
+  autoTable(doc, {
+    startY: finalY,
+    head: [['Claim Settlement Summary', 'Amount (INR)']],
+    body: [
+      ['Total Billed Amount', totals.billed.toFixed(2)],
+      ['CGHS Matched Amount', totals.cghsMatchedAmount.toFixed(2)],
+      ['Medicine / Drug Allowed Amount', totals.medicineAllowedAmount.toFixed(2)],
+      ['Total Admissible Amount', totals.totalAdmissibleAmount.toFixed(2)],
+      ['Total Deduction Amount', totals.deduction.toFixed(2)],
+      ['Final Payable Amount', totals.payable.toFixed(2)],
+    ],
+    theme: 'grid',
+    styles: { fontSize: 8, cellPadding: 1.8 },
+    headStyles: { fillColor: [15, 23, 42] },
+    columnStyles: {
+      0: { cellWidth: 95 },
+      1: { cellWidth: 45, halign: 'right', fontStyle: 'bold' },
+    },
+    margin: { left: 14 },
+    tableWidth: 140,
+    didParseCell: (data) => {
+      if (data.section === 'body' && data.row.index === 5) {
+        data.cell.styles.fillColor = [236, 253, 245];
+        data.cell.styles.textColor = [6, 95, 70];
+      }
+    },
+  });
+
+  const signY =
+    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? finalY + 35) + 12;
+  const resolvedSignY = signY > pageHeight - 16 ? 25 : signY;
+  if (signY > pageHeight - 16) {
+    doc.addPage();
   }
 
   doc.setFontSize(9);
   doc.setFont('helvetica', 'normal');
-  doc.text(`Checked by: ${meta.auditedBy || ''}`, 14, finalY);
-  doc.text('DDO Signature', 196, finalY, { align: 'right' });
+  doc.text(`Checked by: ${meta.auditedBy || ''}`, 14, resolvedSignY);
+  doc.text('DDO Signature', 196, resolvedSignY, { align: 'right' });
   doc.setFontSize(8);
-  doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, 14, finalY + 5);
+  doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, 14, resolvedSignY + 5);
   doc.save(`CGHS_Audit_${meta.billRef || 'Bill'}_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 

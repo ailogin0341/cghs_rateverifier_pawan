@@ -3515,6 +3515,148 @@ GRANT EXECUTE ON FUNCTION public.admin_recovery_mark_verified(TEXT, UUID, TEXT, 
 REVOKE ALL ON FUNCTION public.admin_recovery_consume_auth(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.admin_recovery_consume_auth(TEXT, TEXT) TO service_role;
 
+-- ============================================================================
+-- 13. MEDICAL CLAIM DATA RECONCILIATION STATE & PRE-CHANGE BACKUPS
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.claim_reconciliation_state (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'matched' CHECK (status IN ('matched', 'reconciliation_required')),
+  requires_reconciliation BOOLEAN NOT NULL DEFAULT FALSE,
+  last_reconciled_at TIMESTAMPTZ,
+  last_reconciled_by TEXT,
+  state_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.claim_reconciliation_backups (
+  id TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  file_name TEXT NOT NULL DEFAULT '',
+  scope_year TEXT NOT NULL DEFAULT 'all',
+  scope_month TEXT NOT NULL DEFAULT 'all',
+  affected_records_count INTEGER NOT NULL DEFAULT 0,
+  backup_payload JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_claim_reconciliation_backups_created
+  ON public.claim_reconciliation_backups (created_at DESC);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_claim_reconciliation_state_updated_at') THEN
+    CREATE TRIGGER trg_claim_reconciliation_state_updated_at
+      BEFORE UPDATE ON public.claim_reconciliation_state
+      FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+  END IF;
+END $$;
+
+ALTER TABLE public.claim_reconciliation_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.claim_reconciliation_backups ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname='public' AND tablename='claim_reconciliation_state' AND policyname='claim_reconciliation_state_admin_all'
+  ) THEN
+    CREATE POLICY claim_reconciliation_state_admin_all
+      ON public.claim_reconciliation_state
+      FOR ALL TO authenticated
+      USING (public.is_admin())
+      WITH CHECK (public.is_admin());
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname='public' AND tablename='claim_reconciliation_backups' AND policyname='claim_reconciliation_backups_admin_all'
+  ) THEN
+    CREATE POLICY claim_reconciliation_backups_admin_all
+      ON public.claim_reconciliation_backups
+      FOR ALL TO authenticated
+      USING (public.is_admin())
+      WITH CHECK (public.is_admin());
+  END IF;
+END $$;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_reconciliation_state TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.claim_reconciliation_backups TO authenticated;
+GRANT ALL ON public.claim_reconciliation_state TO service_role;
+GRANT ALL ON public.claim_reconciliation_backups TO service_role;
+
+-- ============================================================================
+-- 14. MEDICINE / DRUG MANUAL REIMBURSEMENT APPROVALS
+-- ============================================================================
+ALTER TABLE public.bills
+  ADD COLUMN IF NOT EXISTS cghs_matched_amount NUMERIC NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS medicine_allowed_amount NUMERIC NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS total_admissible_amount NUMERIC NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS public.bill_entries (
+  id TEXT PRIMARY KEY,
+  bill_id TEXT NOT NULL REFERENCES public.bills(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  sr_no INTEGER NOT NULL DEFAULT 1,
+  entry_date TEXT NOT NULL DEFAULT '',
+  treatment TEXT NOT NULL DEFAULT '',
+  cghs_name TEXT NOT NULL DEFAULT '',
+  qty NUMERIC NOT NULL DEFAULT 1,
+  billed_amount NUMERIC NOT NULL DEFAULT 0,
+  cghs_code TEXT NOT NULL DEFAULT '',
+  cghs_rate TEXT,
+  classification TEXT NOT NULL DEFAULT 'CGHS' CHECK (classification IN ('CGHS', 'MEDICINE')),
+  ceiling_amount NUMERIC,
+  deduction_amount NUMERIC NOT NULL DEFAULT 0,
+  payable_amount NUMERIC,
+  status TEXT NOT NULL DEFAULT 'Pending',
+  remarks TEXT NOT NULL DEFAULT '',
+  is_medicine_allowed BOOLEAN NOT NULL DEFAULT FALSE,
+  medicine_approved_amount NUMERIC NOT NULL DEFAULT 0,
+  medicine_approved_by TEXT,
+  medicine_approved_at TIMESTAMPTZ,
+  medicine_approval_remarks TEXT NOT NULL DEFAULT '',
+  previous_cghs_match JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_bill_entries_bill_id
+  ON public.bill_entries (bill_id, sr_no);
+
+CREATE INDEX IF NOT EXISTS idx_bill_entries_medicine_allowed
+  ON public.bill_entries (bill_id)
+  WHERE is_medicine_allowed = TRUE;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_bill_entries_updated_at') THEN
+    CREATE TRIGGER trg_bill_entries_updated_at
+      BEFORE UPDATE ON public.bill_entries
+      FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+  END IF;
+END $$;
+
+ALTER TABLE public.bill_entries ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname='public' AND tablename='bill_entries' AND policyname='bill_entries_owner_or_admin_all'
+  ) THEN
+    CREATE POLICY bill_entries_owner_or_admin_all
+      ON public.bill_entries
+      FOR ALL TO authenticated
+      USING (auth.uid() = user_id OR public.is_admin())
+      WITH CHECK (auth.uid() = user_id OR public.is_admin());
+  END IF;
+END $$;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.bill_entries TO authenticated;
+GRANT ALL ON public.bill_entries TO service_role;
+
+
 
 
 

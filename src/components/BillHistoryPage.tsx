@@ -186,7 +186,13 @@ export function BillHistoryPage({
                       {inr(b.totalBilled)}
                     </td>
                     <td className="px-4 py-3 text-right tabular-nums font-semibold text-emerald-700">
-                      {inr(b.totalPayable)}
+                      <div>{inr(b.totalPayable)}</div>
+                      {(b.medicineAllowedAmount || 0) > 0 && (
+                        <div className="text-[10px] font-normal text-slate-500">
+                          CGHS {inr(b.cghsMatchedAmount || 0)} + Med{' '}
+                          {inr(b.medicineAllowedAmount)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right tabular-nums text-amber-700">
                       {inr(b.totalDeduction)}

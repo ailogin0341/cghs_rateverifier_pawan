@@ -96,17 +96,29 @@ export function ClaimRegisterReconciliationAlert({
     return null;
   }
 
+  const duplicateKeys = reconciliation.duplicateKeysDetected ?? 0;
+  const potentialDuplicates = reconciliation.potentialDuplicatesDetected ?? 0;
+  const hasFailedIntegrityCheck =
+    Array.isArray(reconciliation.integrityChecks) &&
+    reconciliation.integrityChecks.some((c) => !c.passed);
+
   const hasGenuineDiscrepancy =
+    Boolean(reconciliation.requiresReconciliation) ||
     !reconciliation.isComplete ||
     !reconciliation.pendingAmountReconciled ||
+    reconciliation.eligibleEquationReconciled === false ||
+    reconciliation.ipdOpdReconciled === false ||
     reconciliation.classifiedClaims !== reconciliation.totalClaims ||
-    reconciliation.unclassifiedCount > 0;
+    reconciliation.unclassifiedCount > 0 ||
+    duplicateKeys > 0 ||
+    hasFailedIntegrityCheck;
 
   if (!hasGenuineDiscrepancy) {
     return null;
   }
 
   const count = reconciliation.unclassifiedCount;
+  const failedChecks = (reconciliation.integrityChecks || []).filter((c) => !c.passed);
 
   return (
     <section
@@ -121,7 +133,8 @@ export function ClaimRegisterReconciliationAlert({
           </div>
           <div className="min-w-0 space-y-1">
             <h4 className="font-display text-sm font-bold text-amber-950">
-              Reconciliation Review Required
+              {reconciliation.reconciliationMessage ||
+                'Data Reconciliation Required — Medical Register and Portal figures do not match.'}
             </h4>
             <p className="text-xs text-amber-900 leading-relaxed">
               {count > 0 ? (
@@ -138,6 +151,19 @@ export function ClaimRegisterReconciliationAlert({
                   ) could not be matched to a classification category and require Status / Remarks
                   verification. These claims remain retained in overall register totals and are not
                   excluded or misclassified.
+                </>
+              ) : duplicateKeys > 0 || potentialDuplicates > 0 ? (
+                <>
+                  Detected{' '}
+                  <strong className="tabular-nums">
+                    {(duplicateKeys || potentialDuplicates).toLocaleString('en-IN')}
+                  </strong>{' '}
+                  duplicate or overlapping claim record(s) out of{' '}
+                  <strong className="tabular-nums">
+                    {reconciliation.totalClaims.toLocaleString('en-IN')}
+                  </strong>{' '}
+                  total records. Open Claim Register Upload to run full Excel-to-Database
+                  reconciliation and inspect differences before confirming corrections.
                 </>
               ) : (
                 <>
@@ -161,6 +187,15 @@ export function ClaimRegisterReconciliationAlert({
                 </>
               )}
             </p>
+            {failedChecks.length > 0 && (
+              <ul className="text-[11px] text-amber-900/90 list-disc pl-4 space-y-0.5 pt-0.5">
+                {failedChecks.slice(0, 3).map((chk) => (
+                  <li key={chk.id}>
+                    <strong>{chk.label}:</strong> {chk.detail}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </div>
 

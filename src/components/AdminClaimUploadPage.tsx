@@ -26,6 +26,7 @@ import {
 } from '../types/cghs';
 import { extractSafeApiError, safeParseJsonResponse } from '../utils/safeJson';
 import { notifyClaimsRegisterUpdated } from './MedicalClaimAnalytics';
+import { AdminReconciliationPanel } from './AdminReconciliationPanel';
 
 interface AdminClaimUploadPageProps {
   portalRole?: 'admin' | 'user';
@@ -133,6 +134,7 @@ export function AdminClaimUploadPage({
   const [confirmDeleteBatchId, setConfirmDeleteBatchId] = useState<string | null>(null);
   const [lastFileDeleteTarget, setLastFileDeleteTarget] = useState<ClaimImportHistoryItem | null>(null);
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
+  const [reconcileRefreshSignal, setReconcileRefreshSignal] = useState(0);
 
   useEffect(() => {
     return () => {
@@ -384,6 +386,7 @@ export function AdminClaimUploadPage({
       );
 
       await fetchHistoryAndStats();
+      setReconcileRefreshSignal((n) => n + 1);
       notifyClaimsRegisterUpdated();
     } catch (err) {
       setErrorMsg(
@@ -673,6 +676,7 @@ export function AdminClaimUploadPage({
       );
       onToast(`Removed upload batch: ${item.fileName}`, 'success');
       await fetchHistoryAndStats();
+      setReconcileRefreshSignal((n) => n + 1);
       notifyClaimsRegisterUpdated();
     } catch {
       onToast('Unable to delete claim upload batch.', 'error');
@@ -1008,11 +1012,30 @@ export function AdminClaimUploadPage({
                   {formatInr(stats.totalPending)}
                 </span>
               </div>
+              {typeof stats.returnedCount === 'number' && stats.returnedCount > 0 && (
+                <div className="flex justify-between px-4 py-2 bg-slate-50/70 text-xs">
+                  <span className="text-slate-600">
+                    Returned / Objection ({stats.returnedCount})
+                  </span>
+                  <span className="font-semibold text-red-700 tabular-nums">
+                    {formatInr(stats.returnedAmount || 0)}
+                  </span>
+                </div>
+              )}
+              {typeof stats.grossClaimed === 'number' &&
+                stats.grossClaimed !== stats.totalClaimed && (
+                  <div className="flex justify-between px-4 py-2 bg-blue-50/40 text-xs">
+                    <span className="text-slate-700 font-medium">Gross Register Amount</span>
+                    <span className="font-bold text-slate-900 tabular-nums">
+                      {formatInr(stats.grossClaimed)}
+                    </span>
+                  </div>
+                )}
             </div>
           </div>
 
           <p className="text-xs text-slate-500 mt-4 leading-relaxed">
-            Account Numbers are hashed on the backend and never displayed in plain text or exposed to browser storage.
+            Totals match the homepage Claim Analytics engine (Returned / Objection excluded from Eligible Claimed &amp; Pending). Account Numbers are hashed on the backend and never displayed in plain text.
           </p>
         </div>
       </div>
@@ -1761,6 +1784,23 @@ export function AdminClaimUploadPage({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Admin-Only Data Reconciliation & Audit Summary */}
+      {portalRole === 'admin' && (
+        <AdminReconciliationPanel
+          supabaseEnabled={supabaseEnabled}
+          sbFetch={sbFetch}
+          refreshSignal={reconcileRefreshSignal}
+          stagedUploadFile={
+            selectedFileName && stagedBase64
+              ? { fileName: selectedFileName, fileBase64: stagedBase64 }
+              : null
+          }
+          onLogAudit={onLogAudit}
+          onToast={onToast}
+          onReconciled={fetchHistoryAndStats}
+        />
       )}
 
       {/* Upload History Table */}
