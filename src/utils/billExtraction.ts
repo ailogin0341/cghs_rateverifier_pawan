@@ -47,91 +47,146 @@ export interface StructuredExtractionOutput {
   sectionReconciliations: SectionReconciliation[];
 }
 
-export const DATE_TOKEN_RE = /\b(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2})\b/;
+export const DATE_TOKEN_RE =
+  /\b(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[\s-](?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s-,]+\d{2,4})\b/i;
 
-const SECTION_HEADING_TOKENS = new Set([
-  'anaesthesia',
-  'anesthesia',
-  'billing',
-  'care section',
-  'clinical pathology',
-  'pathology',
-  'biochemistry',
-  'microbiology',
-  'haematology',
-  'hematology',
-  'serology',
-  'gen units',
-  'general units',
-  'medical records',
-  'radiology',
-  'imaging',
-  'pharmacy',
-  'medicines',
-  'consumables',
-  'consultation',
-  'consultations',
-  'surgery',
-  'surgical',
-  'operation theatre',
-  'ot charges',
-  'ward charges',
-  'room rent',
-  'icu charges',
-  'physiotherapy',
-  'dental',
-  'emergency',
-  'casualty',
-  'blood bank',
-  'dialysis',
-  'investigation',
-  'investigations',
-  'laboratory',
-  'lab charges',
-  'services',
-  'procedures',
-  'doctor charges',
-  'nursing charges',
-  'misc charges',
-  'miscellaneous',
-  'other charges',
-  'hospital charges',
-]);
-
-const MEDICAL_ITEM_POSITIVE_RE =
-  /\b(anaesthesia|anesthesia|haemoglobin|hemoglobin|hb|prof\s*charges?|professional|surgery|surgical|operation|labour|labor|triage|room\s*rent|bed|ward|icu|step\s*down|nicu|picu|consultation|visit|doctor|surgeon|physician|nursing|pathology|cbc|blood|glucose|sugar|lft|kft|rft|lipid|thyroid|tsh|urine|culture|biopsy|x[-\s]?ray|xray|mri|ct\b|ncct|cect|usg|ultrasound|doppler|ecg|ekg|echo|dialysis|oxygen|compressed\s*air|nebuli[sz]|ventilator|physiotherapy|muscle\s*testing|dental|dressing|suture|injection|inj\.?|tablet|tab\.?|capsule|cap\.?|syrup|saline|iv\s*fluid|cannula|catheter|syringe|medicine|pharmacy|consumable|implant|stent|ot\s*charges?|theatre|procedure|therapy|scan|endoscopy|colonoscopy|echo|transfusion|cross\s*match|pack(?:ed)?\s*cell|platelet|creatinine|urea|electrolyte|sodium|potassium|bilirubin|crp|esr|widal|malaria|dengue|hba1c|prothrombin|reticulocyte)\b/i;
-
-const ADMIN_CHARGE_RE =
-  /\b(ip\s+reimbursement\s+certific(?:ate)?|reimbursement\s+certific(?:ate)?|medical\s+certific(?:ate)?|certificate\s+fee|registration\b(?!\s*[-–]\s*(?:ecg|x[-\s]?ray))|admission\s+(?:fee|charges?)|mrd\s+charges?|medical\s+record(?:s)?\s+(?:fee|charges?)|documentation\s+(?:fee|charges?)|file\s+charges?|duplicate\s+bill|folder\s+charges?|stationery|smart\s*card|id\s*card|biomedical\s+waste\s+admin)\b/i;
+const MONTH_MAP: Record<string, string> = {
+  jan: '01',
+  feb: '02',
+  mar: '03',
+  apr: '04',
+  may: '05',
+  jun: '06',
+  jul: '07',
+  aug: '08',
+  sep: '09',
+  sept: '09',
+  oct: '10',
+  nov: '11',
+  dec: '12',
+};
 
 const BILLING_ADJUSTMENT_RE =
-  /\b(rupee\s+adjustment|dis\.?\s*bi\b|round(?:ing)?\s*off|bill\s+adjustment|discount\s+adjustment|credit\s+adjustment|debit\s+adjustment|rebate|waiver|concession\s+adj)\b/i;
+  /\b(rupee\s+adjustment|dis\.?\s*bi\b|round(?:ing)?\s*off|bill\s+adjustment|discount\s+adjustment|credit\s+adjustment|debit\s+adjustment|rebate|waiver|concession\s+adj|hospital\s+discount|overall\s+discount|less\s*discount)\b/i;
+
+const ADMIN_CHARGE_RE =
+  /\b(registration\s*(?:charges?|fee)|admission\s*(?:charges?|fee)|administrative\s*(?:charges?|fee)|admin\s*(?:charges?|fee)|mrd\s*(?:charges?|fee)|medical\s*record(?:s)?\s*(?:charges?|fee)|documentation\s*(?:charges?|fee)|file\s*(?:charges?|fee)|duplicate\s*bill|folder\s*(?:charges?|fee)|stationery|smart\s*card|id\s*card|reimbursement\s*certific(?:ate)?|medical\s*certific(?:ate)?|certificate\s*fee|service\s*charges?|biomedical\s*waste)\b/i;
+
+const MEDICAL_ITEM_POSITIVE_RE =
+  /\b(bed|room|ward|icu|nicu|picu|ccu|consultation|visit|doctor|surgeon|anaesthes|anesthes|pathology|radiology|lab|test|blood|cbc|grbs|rbs|hba1c|tsh|x[\s-]?ray|ultrasound|usg|ct\s*scan|mri|ecg|echo|eeg|emg|endoscopy|biopsy|surgery|operation|procedure|ot\s*charges?|dialysis|physiotherapy|pharmacy|medicine|drug|injection|tablet|capsule|syrup|infusion|iv\s*fluid|vaccine|bandage|dressing|suture|implant|stent|catheter|oxygen|ventilator|nebuli[sz]ation)\b/i;
 
 const TABLE_HEADER_RE =
-  /\b(?:particulars|description|service\s*name|item\s*name)\b.*\b(?:amount|tariff|rate|qty|quantity|concession|net)\b/i;
+  /^(?:s\.?\s*no\.?|sr\.?\s*(?:no\.?|#)|sl\.?\s*no\.?|date|particulars|description|service\s*(?:name|desc)|item\s*(?:name|description)|treatment)\b.*\b(?:amount|net\s*amt|tariff|concession|rate|qty|qnty|quantity|total|price)\b/i;
 
 const TOTAL_LINE_RE =
-  /^(?:sub[\s-]*total|subtotal|grand\s*total|gross\s*total|bill\s*total|net\s*total|total\s*(?:amount|charges?|payable|billed|tariff|concession)?|amount\s*payable|net\s*payable|balance\s*(?:due|payable|amount)?|advance\s*(?:paid|received|adjusted)?|amount\s*paid|received\s*amount)\b/i;
+  /^(?:sub[\s-]*total|section[\s-]*total|grand[\s-]*total|bill[\s-]*total|net[\s-]*(?:total|payable|amount)|total[\s-]*(?:amount|payable|charges?|bill)|amount[\s-]*payable|balance[\s-]*due|advance[\s-]*(?:paid|received)|paid[\s-]*amount|discount[\s-]*total|concession[\s-]*total|total)\b/i;
+
+const SECTION_HEADING_TOKENS = new Set([
+  'room rent',
+  'room charges',
+  'bed charges',
+  'ward charges',
+  'icu charges',
+  'consultation',
+  'consultation charges',
+  'doctor visit',
+  'professional charges',
+  'surgeon charges',
+  'investigations',
+  'pathology',
+  'laboratory',
+  'lab charges',
+  'radiology',
+  'imaging',
+  'diagnostics',
+  'pharmacy',
+  'medicines',
+  'medicines and consumables',
+  'consumables',
+  'disposables',
+  'procedures',
+  'surgical procedures',
+  'operation theatre',
+  'ot charges',
+  'ot consumables',
+  'implant charges',
+  'nursing charges',
+  'physiotherapy',
+  'other charges',
+  'miscellaneous',
+  'medical records',
+  'billing adjustments',
+]);
+
+function expandTwoDigitYear(y: string): string {
+  if (y.length === 4) return y;
+  if (y.length === 2) {
+    const n = parseInt(y, 10);
+    return n <= 49 ? `20${y}` : `19${y}`;
+  }
+  return y;
+}
+
+function isValidDayMonth(dStr: string, mStr: string): boolean {
+  const d = parseInt(dStr, 10);
+  const m = parseInt(mStr, 10);
+  return d >= 1 && d <= 31 && m >= 1 && m <= 12;
+}
 
 export function normalizeBillDate(raw: string | undefined, fallbackDate = ''): string {
   const s = String(raw || '').trim();
-  if (!s) return fallbackDate;
-  const match = s.match(/^(\d{1,2})([-/])(\d{1,2})\2(\d{2,4})$/);
-  if (match) {
-    const d = match[1].padStart(2, '0');
-    const m = match[3].padStart(2, '0');
-    let y = match[4];
-    if (y.length === 2) {
-      const n = parseInt(y, 10);
-      y = n <= 49 ? `20${y}` : `19${y}`;
-    }
-    return `${d}-${m}-${y}`;
-  }
-  const iso = s.match(/^(\d{4})([-/])(\d{1,2})\2(\d{1,2})$/);
+  if (!s || /^not\s*verified$/i.test(s)) return fallbackDate;
+
+  // 1. YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD -> DD-MM-YYYY
+  const iso = s.match(/^(\d{4})([-/.\s])(\d{1,2})\2(\d{1,2})$/);
   if (iso) {
-    return `${iso[1]}-${iso[3].padStart(2, '0')}-${iso[4].padStart(2, '0')}`;
+    const yyyy = iso[1];
+    const mm = iso[3].padStart(2, '0');
+    const dd = iso[4].padStart(2, '0');
+    if (isValidDayMonth(dd, mm)) {
+      return `${dd}-${mm}-${yyyy}`;
+    }
+    return fallbackDate;
   }
-  return s;
+
+  // 2. DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY or DD-MM-YY -> DD-MM-YYYY
+  const dmy = s.match(/^(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})$/);
+  if (dmy) {
+    const first = parseInt(dmy[1], 10);
+    const second = parseInt(dmy[3], 10);
+    const yyyy = expandTwoDigitYear(dmy[4]);
+    // Swap if clearly MM-DD-YYYY (first <= 12 and second > 12)
+    let dd = dmy[1].padStart(2, '0');
+    let mm = dmy[3].padStart(2, '0');
+    if (first <= 12 && second > 12) {
+      mm = dmy[1].padStart(2, '0');
+      dd = dmy[3].padStart(2, '0');
+    }
+    if (isValidDayMonth(dd, mm)) {
+      return `${dd}-${mm}-${yyyy}`;
+    }
+    return fallbackDate;
+  }
+
+  // 3. DD MMM YYYY or DD-MMM-YYYY -> DD-MM-YYYY
+  const named = s.match(
+    /^(\d{1,2})[\s-/]+(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,-/]+(\d{2,4})$/i
+  );
+  if (named) {
+    const dd = named[1].padStart(2, '0');
+    const mm = MONTH_MAP[named[2].toLowerCase()] || '';
+    const yyyy = expandTwoDigitYear(named[3]);
+    if (mm && isValidDayMonth(dd, mm)) {
+      return `${dd}-${mm}-${yyyy}`;
+    }
+    return fallbackDate;
+  }
+
+  return fallbackDate;
+}
+
+export function formatIsoToDdMmYyyy(isoOrDate: string | undefined): string {
+  return normalizeBillDate(isoOrDate, '');
 }
 
 export function detectContinuation(rawText: string): boolean {
@@ -342,17 +397,18 @@ export function evaluateLineRelevance(rawLine: string): IrrelevantLineResult {
     return { irrelevant: true, category: 'footer_noise', reason: 'Page marker, QR footer, or legal footer text' };
   }
 
-  // Emails, URLs, Hospital/Bill/Patient/Firm/UHID/CISF/GSTIN/PAN/Tax metadata lines
+  // Emails, URLs, Hospital/Bill/Patient/Firm/UHID/CISF/GSTIN/PAN/Tax/Bank/UPI metadata lines
   if (
     /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(trimmed) ||
-    /\b(?:www\.|https?:\/\/)/i.test(trimmed) ||
+    /\b(?:www\.|https?:\/\/|upi:\/\/)/i.test(trimmed) ||
+    /\b[a-z0-9._-]+@(?:okaxis|okicici|okhdfcbank|oksbi|ybl|ibl|axl|paytm|upi|icici|sbi|hdfcbank)\b/i.test(trimmed) ||
     /\b(?:cgst|sgst|igst|utgst|vat|service\s*tax|taxable\s*(?:value|amount))\b/i.test(trimmed) ||
     /\bgst\s*(?:@|\d+(?:\.\d+)?\s*%|:|-|\b(?:amount|total|payable)\b)/i.test(trimmed) ||
-    /\b(?:gstin|pan\s*no\.?|tan\s*no\.?|uhid|mr\s*no\.?|ipd\s*no\.?|opd\s*no\.?|hospital\s*no\.?|bill\s*no\.?|invoice\s*no\.?|receipt\s*no\.?|claim\s*no\.?|cisf\s*no\.?|patient\s*name|firm\s*[:\-]|age\s*[:/]\s*\d+|sex\s*[:/]|gender\s*[:/]|bill\s*date\s*[:\-]|admission\s*date|discharge\s*date|printed\s*(?:on|by)|ifsc|a\/c\s*no)\b/i.test(
+    /\b(?:gstin|pan\s*no\.?|tan\s*no\.?|uhid|mr\s*no\.?|ipd\s*no\.?|opd\s*no\.?|hospital\s*no\.?|bill\s*no\.?|invoice\s*no\.?|receipt\s*no\.?|claim\s*no\.?|cisf\s*no\.?|patient\s*name|firm\s*[:\-]|age\s*[:/]\s*\d+|sex\s*[:/]|gender\s*[:/]|bill\s*date\s*[:\-]|admission\s*date|discharge\s*date|printed\s*(?:on|by)|ifsc\b|micr\b|swift\s*code|upi\s*id|beneficiary\s*name|bank\s*(?:name|branch|account|a\/c)|a\/c\s*(?:no|number))\b/i.test(
       trimmed
     )
   ) {
-    return { irrelevant: true, category: 'metadata', reason: 'Header, patient, hospital, tax, or contact metadata' };
+    return { irrelevant: true, category: 'metadata', reason: 'Header, patient, hospital, tax, or bank/UPI metadata' };
   }
 
   // Phone / Mobile / Fax numbers (when not paired with a clear medical item + decimal amount)
@@ -413,6 +469,70 @@ export interface QuantityExtractionResult {
   reviewReason?: string;
 }
 
+const PROTECTED_CLINICAL_CODE_RE =
+  /\b(?:vit(?:amin)?\s*b[-\s]?12|b[-\s]?12|b[-\s]?6|b[-\s]?1|d[-\s]?3|vit(?:amin)?\s*d[-\s]?3|t[-\s]?3|t[-\s]?4|ca[-\s]?125|ca[-\s]?19[-\s]?9|cd[-\s]?4|cd[-\s]?8|h1n1|covid[-\s]?19|hba1c|il[-\s]?6|g6pd|icd[-\s]?10|factor[-\s]?8|igg[-\s]?4|type[-\s]?[12]|stage[-\s]?[1-4]|grade[-\s]?[1-4]|phase[-\s]?[1-4])\b/i;
+
+/**
+ * Separates appended investigation/frequency counts from clinical procedure names
+ * (e.g. "GRBS-2" -> base "GRBS", qty 2; "GRBS-7" -> qty 7; "GRBS-4" -> qty 4; "ECG (2)" -> qty 2)
+ * while strictly preserving clinical identifiers like "Vitamin B-12", "CA-125", "COVID-19", "T3", "T4", and dosages.
+ */
+export function separateInvestigationQuantity(treatment: string): {
+  baseTreatment: string;
+  extractedQty: number | null;
+} {
+  const raw = String(treatment || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return { baseTreatment: '', extractedQty: null };
+
+  // Strip strength/dosage before checking trailing frequency numbers
+  if (/\b\d+(?:\.\d+)?\s*(?:mg|mcg|ug|gm|gms|g|ml|l|ltr|iu|meq|mmol|%)\s*$/i.test(raw)) {
+    return { baseTreatment: raw, extractedQty: null };
+  }
+
+  // Known repeatable investigation patterns like "GRBS-2", "GRBS - 7", "GRBS-4", "GRBS 4", "GRBS x 7"
+  const knownRepeatMatch = raw.match(
+    /^(GRBS|RBS|FBS|PPBS|ECG|EKG|ABG|X-?RAY|NEBULI[SZ]ATION|DRESSING|BLOOD\s*SUGAR(?:\s*TEST)?|GLUCOMETER(?:\s*TEST)?)(?:\s*[-–/:×x*]|\s+)\s*(\d{1,2})\b(.*)$/i
+  );
+  if (knownRepeatMatch) {
+    const qty = parseInt(knownRepeatMatch[2], 10);
+    if (qty >= 1 && qty <= 50) {
+      const rest = knownRepeatMatch[3].trim();
+      const base = `${knownRepeatMatch[1].trim()}${rest ? ` ${rest}` : ''}`.trim();
+      return { baseTreatment: base, extractedQty: qty };
+    }
+  }
+
+  // Explicit parenthesized count like "GRBS (7)", "ECG (Qty: 2)", "Blood Glucose (4)"
+  const parenQty = raw.match(/^(.+?)\s*\(\s*(?:qty|nos|times)?\s*[:=\-]?\s*(\d{1,2})\s*(?:nos?|times?|tests?)?\s*\)$/i);
+  if (parenQty) {
+    const baseCandidate = parenQty[1].trim();
+    const qty = parseInt(parenQty[2], 10);
+    if (qty >= 1 && qty <= 50 && baseCandidate.length >= 2 && !PROTECTED_CLINICAL_CODE_RE.test(raw)) {
+      return { baseTreatment: baseCandidate, extractedQty: qty };
+    }
+  }
+
+  // Trailing separator + small integer count (e.g. "Capillary Glucose - 4", "Nebulization x 3")
+  const trailingSep = raw.match(/^(.+?)\s*(?:[-–×x*]|Qty\s*[:\-]?)\s*(\d{1,2})$/i);
+  if (trailingSep) {
+    const baseCandidate = trailingSep[1].trim();
+    const qty = parseInt(trailingSep[2], 10);
+    if (
+      qty >= 1 &&
+      qty <= 50 &&
+      baseCandidate.length >= 2 &&
+      !PROTECTED_CLINICAL_CODE_RE.test(raw) &&
+      !/\b(?:type|stage|grade|phase|tier|cat|category|ward|room|bed|part|step|covid|factor|icd|ca)\s*$/i.test(
+        baseCandidate
+      )
+    ) {
+      return { baseTreatment: baseCandidate, extractedQty: qty };
+    }
+  }
+
+  return { baseTreatment: raw, extractedQty: null };
+}
+
 /**
  * Strips medicine strength/dosage, procedure/surgery codes (SCODE:OBS26),
  * firm/unit prefixes (OG3:), dates, and IDs before scanning treatment text for quantities.
@@ -420,7 +540,7 @@ export interface QuantityExtractionResult {
 function stripNonQuantityTokens(text: string): string {
   return text
     // Strip dates like 10-10-26 or 10/10/2026
-    .replace(/\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b/g, ' ')
+    .replace(/\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g, ' ')
     // Strip procedure / surgery / tariff codes like SCODE:OBS26, CODE:LAB12, ICD-10
     .replace(/\b(?:s?code|icd|hsn|sac|cghs)\s*[:\-]?\s*[a-z0-9-]+\b/gi, ' ')
     // Strip trailing code numbers attached to alphanumeric procedure codes (OBS26, MRI01, ICU2)
@@ -486,6 +606,8 @@ export function extractMedicalQuantity(input: {
 
   let descQty: number | null = null;
   let descUnit: string | undefined = providedUnit;
+  const sepInv = separateInvestigationQuantity(treatment);
+
   if (descQtyKeyword) {
     const n = parseFloat(descQtyKeyword[1]);
     if (Number.isFinite(n) && n > 0 && n <= 1000) {
@@ -502,6 +624,9 @@ export function extractMedicalQuantity(input: {
     if (Number.isFinite(n) && n > 0 && n <= 1000) {
       descQty = n;
     }
+  } else if (sepInv.extractedQty !== null) {
+    descQty = sepInv.extractedQty;
+    descUnit = descUnit || 'Tests';
   }
 
   // 2. Check explicit QTY column value (when column exists or explicitQty passed from structured parser)
@@ -624,7 +749,7 @@ export function structureAndValidateExtractedRows(input: {
     printedSectionTotals = [],
     rawPageTexts = [],
     pageCount = 1,
-    defaultDate = new Date().toISOString().slice(0, 10),
+    defaultDate = '',
     sourceLabel = 'bill serial',
   } = input;
 
@@ -737,11 +862,18 @@ export function structureAndValidateExtractedRows(input: {
       continue;
     }
 
+    const nature: ChargeNature =
+      cand.chargeNatureHint && cand.chargeNatureHint !== 'medical'
+        ? cand.chargeNatureHint
+        : classifyChargeNature(treatmentTrimmed, secName);
+
+    const isNegativeAdjustment = billedAmount < 0 || nature === 'billing_adjustment';
+
     if (!treatmentTrimmed || treatmentTrimmed.length < 2) {
       continue;
     }
 
-    if (billedAmount <= 0 && !cand.tariffAmount) {
+    if (billedAmount === 0 && !cand.tariffAmount && !isNegativeAdjustment) {
       excludedItems.push({
         id: `excl-zero-${billPage}-${i}`,
         billPage,
@@ -777,27 +909,66 @@ export function structureAndValidateExtractedRows(input: {
       ocrUncertain: cand.ocrUncertain,
     });
 
-    const normalizedDate = normalizeBillDate(cand.date, defaultDate);
-    const nature: ChargeNature =
-      cand.chargeNatureHint && cand.chargeNatureHint !== 'medical'
-        ? cand.chargeNatureHint
-        : classifyChargeNature(treatmentTrimmed, secName);
+    const normalizedDate = '';
+    const dateMissing = false;
 
     trackSectionAmount(billPage, secName, billedAmount);
 
-    if (nature === 'administrative' || nature === 'billing_adjustment') {
-      otherCharges.push({
-        id: `other-${billPage}-${i}`,
+    if (isNegativeAdjustment) {
+      medicalEntries.push({
+        srNo: medicalEntries.length + 1,
         billPage,
-        date: normalizedDate,
+        date: '',
+        dateMissing: false,
         treatment: treatmentTrimmed,
-        sectionName: secName || undefined,
-        chargeNature: nature,
-        qty: qtyRes.qty,
-        tariffAmount: tariffAmount > 0 ? tariffAmount : undefined,
-        discount: discount > 0 ? discount : undefined,
+        rawTreatment: treatmentTrimmed,
+        cghsName: 'Bill Adjustment / Concession',
+        classification: 'BILL_ADJUSTMENT',
+        qty: 1,
+        billedRate: billedAmount,
         billedAmount,
-        decision: 'pending',
+        discount: 0,
+        cghsCode: 'N/A',
+        cghsRate: 'N/A',
+        confidence: 'Bill Adjustment',
+        ocrUncertain: false,
+        manuallyConfirmed: true,
+        status: 'Bill Adjustment',
+        remarks: `Page ${billPage} (${sourceLabel} · Bill Adjustment)`,
+        sectionName: secName || undefined,
+        chargeNature: 'billing_adjustment',
+        sourceCoords: cand.sourceCoords,
+      });
+      continue;
+    }
+
+    if (nature === 'administrative') {
+      medicalEntries.push({
+        srNo: medicalEntries.length + 1,
+        billPage,
+        date: '',
+        dateMissing: false,
+        treatment: treatmentTrimmed,
+        rawTreatment: treatmentTrimmed,
+        cghsName: 'Non-Admissible Charge',
+        classification: 'NON_ADMISSIBLE',
+        qty: qtyRes.qty,
+        billedRate: qtyRes.qty > 0 ? roundMoney(billedAmount / qtyRes.qty) : billedAmount,
+        billedAmount,
+        discount,
+        cghsCode: 'N/A',
+        cghsRate: 0,
+        confidence: 'Scrutiny Rule',
+        ocrUncertain: Boolean(cand.ocrUncertain),
+        manuallyConfirmed: !cand.ocrUncertain,
+        status: 'Non-Admissible',
+        remarks: `Page ${billPage} (${sourceLabel} · Non-Admissible Administrative/Registration Charge)`,
+        medicine_approval_remarks: 'Administrative / registration fee — non-admissible under CGHS',
+        qtySource: qtyRes.qtySource,
+        qtyUnit: qtyRes.qtyUnit,
+        tariffAmount: tariffAmount > 0 ? tariffAmount : undefined,
+        sectionName: secName || undefined,
+        chargeNature: 'administrative',
         sourceCoords: cand.sourceCoords,
       });
       continue;
@@ -818,8 +989,11 @@ export function structureAndValidateExtractedRows(input: {
       srNo: medicalEntries.length + 1,
       billPage,
       date: normalizedDate,
+      dateMissing,
       treatment: treatmentTrimmed,
+      rawTreatment: treatmentTrimmed,
       cghsName: '',
+      classification: 'CGHS_PROCEDURE',
       qty: qtyRes.qty,
       billedRate: derivedRate,
       billedAmount,
@@ -879,14 +1053,30 @@ export function structureAndValidateExtractedRows(input: {
 }
 
 function parseNumericToken(raw: string): number | null {
-  const cleaned = raw
+  let s = String(raw || '').trim();
+  if (!s) return null;
+  let isNeg = false;
+  if (/^\((.+)\)$/.test(s)) {
+    isNeg = true;
+    s = s.slice(1, -1).trim();
+  }
+  if (/\bcr\.?$/i.test(s)) {
+    isNeg = true;
+    s = s.replace(/\bcr\.?$/i, '').trim();
+  }
+  if (s.startsWith('-')) {
+    isNeg = true;
+    s = s.slice(1).trim();
+  }
+  const cleaned = s
     .replace(/[₹Rs.\s]/gi, (m) => (m === '.' ? '.' : ''))
     .replace(/\/-$/g, '')
     .replace(/,/g, '')
     .trim();
   if (!/^\d+(?:\.\d{1,2})?$/.test(cleaned)) return null;
   const val = parseFloat(cleaned);
-  return Number.isFinite(val) ? val : null;
+  if (!Number.isFinite(val)) return null;
+  return isNeg ? -val : val;
 }
 
 /**
@@ -898,7 +1088,7 @@ export function parseRawBillTextToStructured(
   options: { defaultDate?: string; billPage?: number; sourceLabel?: string } = {}
 ): StructuredExtractionOutput {
   const {
-    defaultDate = new Date().toISOString().slice(0, 10),
+    defaultDate = '',
     billPage = 1,
     sourceLabel = 'Parsed from pasted bill',
   } = options;
@@ -1045,7 +1235,7 @@ export function parseRawBillTextToStructured(
 
         candidates.push({
           billPage,
-          date: itemDate,
+          date: '',
           treatment,
           rawText: line,
           explicitQty,
@@ -1092,7 +1282,7 @@ export function parseRawBillTextToStructured(
     }
 
     if (trailingNumbers.length === 0) {
-      const endMatch = working.match(/^(.+?)\s+(?:₹|rs\.?\s*)?([\d,]+(?:\.\d{1,2})?)(?:\s*\/-)?$/i);
+      const endMatch = working.match(/^(.+?)\s+(?:₹|rs\.?\s*)?(\(?-?[\d,]+(?:\.\d{1,2})?\)?)(?:\s*\/-)?$/i);
       if (endMatch) {
         const parsed = parseNumericToken(endMatch[2]);
         if (parsed !== null) {
@@ -1154,7 +1344,7 @@ export function parseRawBillTextToStructured(
 
     candidates.push({
       billPage,
-      date: itemDate,
+      date: '',
       treatment,
       rawText: line,
       explicitQty,

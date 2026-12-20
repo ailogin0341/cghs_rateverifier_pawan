@@ -1,13 +1,31 @@
 import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
+import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { AuditEntry, CghsRate, CghsSuggestedMatch, SystemConfig } from '../types/cghs';
-import { parseRawBillTextToStructured } from './billExtraction';
 import {
+  AuditClassification,
+  AuditEntry,
+  CghsRate,
+  CghsSuggestedMatch,
+  SystemConfig,
+} from '../types/cghs';
+import {
+  normalizeBillDate,
+  parseRawBillTextToStructured,
+  separateInvestigationQuantity,
+} from './billExtraction';
+import {
+  applyEntryClassification,
+  BILL_ADJUSTMENT_CGHS_NAME,
+  CLASSIFICATION_LABELS,
   computeEntryCeiling,
   computeEntryDeduction,
   computeEntryPayable,
+  computeEntryPendingAmount,
+  formatRupeesInWords,
+  getAuditReconciliationReadiness,
   isEntryMedicineAllowed,
+  resolveCghsOmReference,
+  resolveEntryClassification,
   summarizeAuditEntries,
   syncMedicineEntryAmounts,
 } from './medicineAudit';
@@ -60,7 +78,10 @@ const MEDICAL_SYNONYMS: Array<[RegExp, string[]]> = [
   [/\blipids?\b|\blipid\s*profile\b/i, ['lipid profile', 'serum cholesterol', 'triglyceride']],
   [/\bhba1c\b|\bglycosylated\b/i, ['hba1c', 'glycosylated haemoglobin', 'glycosylated hemoglobin']],
   [/\b(?:haemoglobin|hemoglobin)\b/i, ['haemoglobin', 'hemoglobin', 'hb']],
-  [/\b(?:fbs|ppbs|rbs|blood\s*sugar|blood\s*glucose)\b/i, ['blood sugar', 'blood glucose', 'glucose fasting', 'glucose post prandial', 'random blood sugar']],
+  [/\b(?:fbs|fasting\s*blood\s*(?:sugar|glucose))\b/i, ['blood sugar fasting', 'glucose fasting', 'fasting blood sugar', 'blood sugar']],
+  [/\b(?:ppbs|post\s*prandial\s*blood\s*(?:sugar|glucose))\b/i, ['blood sugar post prandial', 'glucose post prandial', 'post prandial blood sugar', 'blood sugar']],
+  [/\b(?:rbs|grbs|random\s*blood\s*(?:sugar|glucose)|capillary\s*blood\s*glucose|glucometer)\b/i, ['blood sugar random', 'random blood sugar', 'glucose random', 'grbs', 'rbs', 'glucometer', 'blood sugar', 'blood glucose']],
+  [/\b(?:blood\s*sugar|blood\s*glucose)\b/i, ['blood sugar', 'blood glucose', 'random blood sugar', 'glucose fasting', 'glucose post prandial']],
   [/\becg\b|\be\.?c\.?g\.?\b|\belectrocardiogra/i, ['ecg', 'electrocardiogram', 'electrocardiography']],
   [/\b2d\s*echo\b|\becho\s*cardiogra|\bechocardiogra/i, ['echocardiography', '2d echo', 'echo']],
   [/\busg\b|\bultra\s*sound\b|\bsono\s*graphy\b/i, ['ultrasound', 'ultrasonography', 'sonography', 'usg']],
@@ -88,19 +109,18 @@ const MEDICAL_SYNONYMS: Array<[RegExp, string[]]> = [
   [/\b(?:hemo|haemo)?dialysis\b/i, ['haemodialysis', 'hemodialysis', 'dialysis']],
   [/\bblood\s*transfusion\b|\bprbc\b|\bpacked\s*cell/i, ['blood transfusion', 'packed red blood cells']],
   [/\bicu\b|\bintensive\s*care\b|\bnicu\b|\bpicu\b/i, ['icu', 'intensive care', 'icu charges', 'icu bed']],
-  [/\b(?:bed|room|ward)\s*(?:charges?|rent)?\b/i, ['room rent', 'ward charges', 'bed charges', 'general ward', 'semi private ward', 'private ward']],
+  [/\b(?:bed\s*(?:charges?|rent)|room\s*(?:charges?|rent)|ward\s*(?:charges?|rent)|general\s*ward|semi[\s-]*private\s*ward|private\s*ward)\b/i, ['room rent', 'ward charges', 'bed charges', 'general ward', 'semi private ward', 'private ward']],
   [/\b(?:doctor|consultant|specialist|physician|surgeon)\s*(?:visit|consultation|fee|charges?)\b|\bopd\s*(?:consultation|visit|charges?)\b/i, ['consultation', 'doctor visit', 'specialist visit', 'visit charges', 'opd consultation']],
   [/\bnursing\b/i, ['nursing charges', 'nursing care', 'nursing']],
   [/\bdressing\b/i, ['dressing', 'wound dressing']],
   [/\bnebuli[sz]ation\b/i, ['nebulization', 'nebulisation']],
   [/\boxygen\b|\bo2\s*charges?\b/i, ['oxygen', 'oxygen administration', 'oxygen charges']],
   [/\bphysiotherap/i, ['physiotherapy']],
-  [/\bregistration\s*(?:charges?|fee)?\b|\badmission\s*(?:charges?|fee)?\b/i, ['registration charges', 'admission charges']],
   [/\btroponin\b/i, ['troponin', 'troponin i', 'troponin t']],
   [/\bd[\s-]*dimer\b/i, ['d dimer', 'd-dimer']],
   [/\bferritin\b/i, ['serum ferritin', 'ferritin']],
   [/\bvitamin\s*d\b|\b25[\s-]*oh\b/i, ['vitamin d', '25 oh vitamin d']],
-  [/\bvitamin\s*b12\b/i, ['vitamin b12', 'b12']],
+  [/\bvitamin\s*b[\s-]*12\b/i, ['vitamin b12', 'b12']],
 ];
 
 const BILL_NOISE_STOPWORDS = new Set([
@@ -255,6 +275,20 @@ export interface CghsRankedMatch {
   isGenericAmbiguous: boolean;
 }
 
+const ADMIN_NON_ADMISSIBLE_PRE_MATCH_RE =
+  /\b(?:(?:ward|ipd|opd|hospital|patient|file|medical)?\s*registration\s*(?:charges?|fee)?|admission\s*(?:charges?|fee)|file\s*(?:charges?|fee)|mrd\s*(?:charges?|fee)|medical\s*record(?:s)?\s*(?:charges?|fee)|documentation\s*(?:charges?|fee)|service\s*charges?|administrative\s*(?:charges?|fee)|reimbursement\s*certific(?:ate)?|medical\s*certific(?:ate)?|certificate\s*fee|duplicate\s*bill|folder\s*(?:charges?|fee)|smart\s*card|id\s*card|biomedical\s*waste|attendant\s*(?:food|meal|charges?)|guest\s*meal|cafeteria|mineral\s*water|toiletries)\b/i;
+
+const BILL_ADJUSTMENT_PRE_MATCH_RE =
+  /\b(rupee\s+adjustment|dis\.?\s*bi\b|round(?:ing)?\s*off|bill\s+adjustment|discount\s+adjustment|credit\s+adjustment|debit\s+adjustment|rebate|waiver|concession\s+adj|hospital\s+discount|overall\s+discount|less\s*discount)\b/i;
+
+function isNonAdmissibleAdminRow(treatment: string): boolean {
+  const t = String(treatment || '').trim();
+  if (!t) return false;
+  if (ADMIN_NON_ADMISSIBLE_PRE_MATCH_RE.test(t)) return true;
+  if (/\bregistration\b/i.test(t) && !/\b(?:ecg|x[-\s]?ray|ct|mri)\b/i.test(t)) return true;
+  return false;
+}
+
 export function getRankedCghsMatches(
   master: CghsRate[],
   treatment: string,
@@ -264,8 +298,13 @@ export function getRankedCghsMatches(
   limit = 6
 ): CghsRankedMatch[] {
   if (!treatment || master.length === 0) return [];
-  const rawLower = treatment.toLowerCase().trim();
-  const cleaned = normalizeTreatmentText(treatment);
+  // Never match administrative / registration rows (e.g., "Ward Registration Charges") to room rent or clinical rates
+  if (isNonAdmissibleAdminRow(treatment) || BILL_ADJUSTMENT_PRE_MATCH_RE.test(treatment)) {
+    return [];
+  }
+  const baseQuery = separateInvestigationQuantity(treatment).baseTreatment || treatment;
+  const rawLower = baseQuery.toLowerCase().trim();
+  const cleaned = normalizeTreatmentText(baseQuery);
   if (!cleaned) return [];
 
   const targetTier = normalizeClassificationValue(tier);
@@ -443,10 +482,13 @@ export function getRankedCghsMatches(
     }
 
     if (score >= 44) {
+      const uncoveredExtraTokens = pCoreTokens.filter(
+        (pt) => !queryCoreTokens.includes(pt) && !synonymTokens.has(pt)
+      ).length;
       const hasExtraClinicalSpecifiers =
         queryCoreTokens.length === 1 &&
-        (GENERIC_UNSPECIFIED_TERMS.has(queryCoreTokens[0]) || pCoreTokens.length >= 3) &&
-        pCoreTokens.length > queryCoreTokens.length;
+        pCoreTokens.length > queryCoreTokens.length &&
+        (GENERIC_UNSPECIFIED_TERMS.has(queryCoreTokens[0]) || uncoveredExtraTokens >= 2);
       ranked.push({
         rate: r,
         score,
@@ -498,7 +540,7 @@ function parseCleanNumberToken(raw: string): number | null {
 
 export function parsePastedBillText(rawText: string): AuditEntry[] {
   return parseRawBillTextToStructured(rawText, {
-    defaultDate: new Date().toISOString().slice(0, 10),
+    defaultDate: '',
     billPage: 1,
     sourceLabel: 'Parsed from pasted bill',
   }).medicalEntries;
@@ -511,7 +553,12 @@ function isIncompleteOrCorruptedDescription(treatment: string): boolean {
     return true;
   }
   const core = tokenizeMeaningfulWords(cleaned);
-  return core.length === 0 && !/^(?:ct|hb|usg|mri|ecg|ekg|opd|ipd|icu)$/i.test(cleaned);
+  return core.length === 0 && !/^(?:ct|hb|usg|mri|ecg|ekg|opd|ipd|icu|grbs|rbs|fbs|cbc|lft|kft)$/i.test(cleaned);
+}
+
+function canonicalInvestigationKey(treatment: string): string {
+  const { baseTreatment } = separateInvestigationQuantity(treatment);
+  return normalizeTreatmentText(baseTreatment || treatment);
 }
 
 export function matchEntriesWithMaster(
@@ -521,44 +568,123 @@ export function matchEntriesWithMaster(
   facility: string,
   ward: string
 ): AuditEntry[] {
-  return entries.map((entry, idx) => {
-    if (isEntryMedicineAllowed(entry)) {
-      return syncMedicineEntryAmounts({ ...entry, srNo: idx + 1 });
+  const firstPass = entries.map((entry, idx) => {
+    const optionalLegacyDate = entry.date ? normalizeBillDate(entry.date, '') : '';
+    const cls = resolveEntryClassification(entry);
+
+    // 1. Preserve manual decisions and bill adjustments across re-matching
+    if (cls === 'MEDICINE' || cls === 'VACCINE' || cls === 'CONSUMABLE') {
+      return syncMedicineEntryAmounts({
+        ...entry,
+        srNo: idx + 1,
+        date: optionalLegacyDate,
+        dateMissing: false,
+      });
     }
-    // Stage 1 Validation Gate: Never auto-apply CGHS ceiling/payables on unverified low-confidence OCR
-    // or incomplete/corrupted row descriptions until human auditor confirms Stage 1 extraction.
-    if (entry.ocrUncertain && !entry.manuallyConfirmed) {
+    if (cls === 'INCLUDED_IN_PACKAGE' || cls === 'NON_ADMISSIBLE') {
       return {
         ...entry,
         srNo: idx + 1,
+        date: optionalLegacyDate,
+        dateMissing: false,
+        cghsCode: 'N/A',
+        cghsRate: 0,
+      };
+    }
+    if (
+      cls === 'BILL_ADJUSTMENT' ||
+      Number(entry.billedAmount) < 0 ||
+      BILL_ADJUSTMENT_PRE_MATCH_RE.test(entry.treatment)
+    ) {
+      return {
+        ...entry,
+        srNo: idx + 1,
+        date: optionalLegacyDate,
+        dateMissing: false,
+        classification: 'BILL_ADJUSTMENT' as AuditClassification,
+        cghsCode: 'N/A',
+        cghsName: BILL_ADJUSTMENT_CGHS_NAME,
+        cghsRate: 'N/A',
+        status: 'Bill Adjustment' as const,
+        chargeNature: 'billing_adjustment' as const,
+        confidence: 'Bill Adjustment',
+        ocrUncertain: false,
+        manuallyConfirmed: true,
+        remarks: entry.remarks || 'Hospital bill adjustment / discount',
+      };
+    }
+
+    // 2. Administrative / registration charges (e.g. "Ward Registration Charges") MUST NEVER match CGHS Room Rent
+    if (isNonAdmissibleAdminRow(entry.treatment) && !entry.manuallyConfirmed) {
+      return applyEntryClassification(
+        {
+          ...entry,
+          srNo: idx + 1,
+          date: optionalLegacyDate,
+          dateMissing: false,
+          chargeNature: 'administrative',
+        },
+        'NON_ADMISSIBLE',
+        entry.medicine_approved_by || 'System Rule',
+        'Administrative / registration charge — non-admissible under CGHS rules'
+      );
+    }
+
+    // Also normalize investigation quantity suffixes like GRBS-2 / GRBS-7 / GRBS-4 if qty was 1
+    const sepInv = separateInvestigationQuantity(entry.treatment);
+    const effectiveQty =
+      sepInv.extractedQty !== null && (!entry.qty || entry.qty === 1)
+        ? sepInv.extractedQty
+        : Number(entry.qty) || 1;
+    const effectiveBilledRate =
+      effectiveQty > 0 && entry.billedAmount > 0
+        ? Math.round((entry.billedAmount / effectiveQty) * 100) / 100
+        : entry.billedRate;
+
+    const workingEntry: AuditEntry = {
+      ...entry,
+      srNo: idx + 1,
+      date: optionalLegacyDate,
+      dateMissing: false,
+      rawTreatment: entry.rawTreatment || entry.treatment,
+      qty: effectiveQty,
+      billedRate: effectiveBilledRate,
+    };
+
+    // 3. Stage 1 Validation Gate: Never auto-apply CGHS ceiling/payables on unverified low-confidence OCR
+    if (workingEntry.ocrUncertain && !workingEntry.manuallyConfirmed) {
+      return {
+        ...workingEntry,
+        classification: 'MANUAL_VERIFICATION' as AuditClassification,
         cghsCode: '',
         cghsName: '',
         cghsRate: null,
         suggestedMatches: undefined,
-        confidence: entry.ocrConfidence ? `OCR ${entry.ocrConfidence}% (Verify)` : 'Verify OCR',
-        status: 'Pending',
-        reviewReason: entry.reviewReason || 'Stage 1 OCR verification required before CGHS matching',
-        remarks: `Stage 1 review required: ${entry.reviewReason || 'Verify extracted text/qty/amount'}`,
+        confidence: workingEntry.ocrConfidence ? `OCR ${workingEntry.ocrConfidence}% (Verify)` : 'Verify OCR',
+        status: 'Pending' as const,
+        reviewReason: workingEntry.reviewReason || 'Stage 1 OCR verification required before CGHS matching',
+        remarks: `Stage 1 review required: ${workingEntry.reviewReason || 'Verify extracted text/qty/amount'}`,
       };
     }
 
-    if (isIncompleteOrCorruptedDescription(entry.treatment) && !entry.manuallyConfirmed) {
+    if (isIncompleteOrCorruptedDescription(workingEntry.treatment) && !workingEntry.manuallyConfirmed) {
       return {
-        ...entry,
-        srNo: idx + 1,
+        ...workingEntry,
+        classification: 'MANUAL_VERIFICATION' as AuditClassification,
         cghsCode: '',
         cghsName: '',
         cghsRate: null,
         suggestedMatches: undefined,
         confidence: 'Verify OCR',
         ocrUncertain: true,
-        status: 'Pending',
+        status: 'Pending' as const,
         reviewReason: 'Incomplete or generic treatment description — verify original bill line',
         remarks: 'Incomplete description — manual verification required',
       };
     }
 
-    const ranked = getRankedCghsMatches(master, entry.treatment, tier, facility, ward, 5);
+    const baseTreatmentQuery = sepInv.baseTreatment || workingEntry.treatment;
+    const ranked = getRankedCghsMatches(master, baseTreatmentQuery, tier, facility, ward, 5);
     const suggestions: CghsSuggestedMatch[] = ranked.map((r) => ({
       cghsCode: r.rate.cghs_code,
       cghsName: r.rate.procedure_name,
@@ -581,9 +707,8 @@ export function matchEntriesWithMaster(
       (top.exact ||
         (!top.isGenericAmbiguous &&
           !hasCompetingRates &&
-          top.score >= 54 &&
-          // If there are multiple DB matches with different rates for a generic single-token query, require manual confirmation
-          !(tokenizeMeaningfulWords(normalizeTreatmentText(entry.treatment)).length <= 1 &&
+          top.score >= 62 &&
+          !(tokenizeMeaningfulWords(normalizeTreatmentText(baseTreatmentQuery)).length <= 1 &&
             ranked.length > 1 &&
             new Set(ranked.map((r) => String(r.rate.rate))).size > 1 &&
             !top.exact &&
@@ -591,7 +716,7 @@ export function matchEntriesWithMaster(
 
     if (canAutoConfirm) {
       const match = top.rate;
-      const normQuery = normalizeTreatmentText(entry.treatment);
+      const normQuery = normalizeTreatmentText(baseTreatmentQuery);
       const normMatch = normalizeTreatmentText(match.procedure_name);
       const exactOrCore =
         normQuery === normMatch ||
@@ -599,82 +724,133 @@ export function matchEntriesWithMaster(
       const isUnlisted =
         typeof match.rate === 'string' && match.rate.toLowerCase().includes('unlisted');
       return {
-        ...entry,
-        srNo: idx + 1,
+        ...workingEntry,
+        classification: isUnlisted ? ('MANUAL_VERIFICATION' as AuditClassification) : ('CGHS_PROCEDURE' as AuditClassification),
         cghsCode: match.cghs_code,
         cghsName: match.procedure_name,
         cghsRate: match.rate,
         speciality: match.speciality_classification,
         suggestedMatches: suggestions.length > 1 ? suggestions : undefined,
         confidence: exactOrCore ? 'High' : 'Medium',
-        status: isUnlisted ? 'Unlisted' : 'Matched',
+        status: isUnlisted ? ('Unlisted' as const) : ('Matched' as const),
         remarks: `Matched: ${match.procedure_name}`,
       };
     }
 
     if (ranked.length > 0) {
       const reason = top.isGenericAmbiguous
-        ? `Generic/unspecified term ("${entry.treatment}") — select exact CGHS procedure`
+        ? `Generic/unspecified term ("${workingEntry.treatment}") — select exact CGHS procedure`
         : hasCompetingRates
-          ? `Multiple CGHS rates match ("${entry.treatment}") — manual selection required`
+          ? `Multiple CGHS rates match ("${workingEntry.treatment}") — manual selection required`
           : `Low CGHS match confidence (${Math.round(top.score)}%) — verify before applying rate`;
       return {
-        ...entry,
-        srNo: idx + 1,
+        ...workingEntry,
+        classification: 'MANUAL_VERIFICATION' as AuditClassification,
         cghsCode: '',
         cghsName: '',
         cghsRate: null,
         suggestedMatches: suggestions,
         confidence: 'Manual Review',
-        status: 'Pending',
+        status: 'Pending' as const,
         reviewReason: reason,
         remarks: reason,
       };
     }
 
     return {
-      ...entry,
-      srNo: idx + 1,
+      ...workingEntry,
+      classification: 'MANUAL_VERIFICATION' as AuditClassification,
       cghsCode: '',
       cghsName: '',
       cghsRate: null,
       suggestedMatches: undefined,
       confidence: 'None',
-      status: 'Not Found',
+      status: 'Not Found' as const,
       remarks: 'CGHS CODE NOT FOUND - Manual verification required',
+    };
+  });
+
+  // 4. Same-Investigation Consistency Pass:
+  // Ensure identical base investigations on the same claim (e.g. GRBS-2, GRBS-7, GRBS-4)
+  // always receive the exact same verified CGHS code, procedure name, and unit rate.
+  const canonicalMatchMap = new Map<
+    string,
+    { cghsCode: string; cghsName: string; cghsRate: number | string | null; speciality?: string; confidence: string }
+  >();
+
+  for (const row of firstPass) {
+    if (row.status !== 'Matched' || !row.cghsCode || row.cghsCode === 'N/A') continue;
+    const key = canonicalInvestigationKey(row.treatment);
+    if (!key) continue;
+    const existing = canonicalMatchMap.get(key);
+    if (!existing || (row.confidence === 'High' && existing.confidence !== 'High')) {
+      canonicalMatchMap.set(key, {
+        cghsCode: row.cghsCode,
+        cghsName: row.cghsName,
+        cghsRate: row.cghsRate,
+        speciality: row.speciality,
+        confidence: row.confidence,
+      });
+    }
+  }
+
+  return firstPass.map((row) => {
+    const cls = resolveEntryClassification(row);
+    if (cls !== 'CGHS_PROCEDURE' && cls !== 'MANUAL_VERIFICATION') return row;
+    if (row.manuallyConfirmed) return row;
+    const key = canonicalInvestigationKey(row.treatment);
+    const canonical = canonicalMatchMap.get(key);
+    if (!canonical) return row;
+    if (
+      row.status === 'Matched' &&
+      row.cghsCode === canonical.cghsCode &&
+      String(row.cghsRate) === String(canonical.cghsRate)
+    ) {
+      return row;
+    }
+    return {
+      ...row,
+      classification: 'CGHS_PROCEDURE' as AuditClassification,
+      cghsCode: canonical.cghsCode,
+      cghsName: canonical.cghsName,
+      cghsRate: canonical.cghsRate,
+      speciality: canonical.speciality,
+      confidence: canonical.confidence,
+      status: 'Matched' as const,
+      reviewReason: undefined,
+      remarks: `Matched: ${canonical.cghsName}`,
     };
   });
 }
 
 export function generateDemoEntries(): AuditEntry[] {
   // Ordered strictly in typical top-to-bottom hospital bill serial order for cross-checking
-  const today = new Date().toISOString().slice(0, 10);
   const demo = [
-    { date: today, treatment: 'Consultation - Medicine', qty: 1, billedAmount: 800 },
-    { date: today, treatment: 'Bed Charges - General Ward', qty: 3, billedAmount: 4500 },
-    { date: today, treatment: 'Nursing Charges - General', qty: 1, billedAmount: 1500 },
-    { date: today, treatment: 'Complete Blood Count (CBC)', qty: 1, billedAmount: 450 },
-    { date: today, treatment: 'Blood Sugar Fasting', qty: 1, billedAmount: 180 },
-    { date: today, treatment: 'Liver Function Test', qty: 1, billedAmount: 950 },
-    { date: today, treatment: 'Kidney Function Test', qty: 1, billedAmount: 850 },
-    { date: today, treatment: 'Thyroid Profile (T3 T4 TSH)', qty: 1, billedAmount: 750 },
-    { date: today, treatment: 'Urine Routine & Microscopy', qty: 1, billedAmount: 250 },
-    { date: today, treatment: 'X-Ray Chest PA View', qty: 1, billedAmount: 650 },
-    { date: today, treatment: 'ECG', qty: 1, billedAmount: 350 },
-    { date: today, treatment: 'Ultrasound Whole Abdomen', qty: 1, billedAmount: 1800 },
-    { date: today, treatment: 'IV Normal Saline 500ml', qty: 3, billedAmount: 240 },
-    { date: today, treatment: 'Injection Vomikind 4mg', qty: 2, billedAmount: 280 },
-    { date: today, treatment: 'Paracetamol 500mg Tablet', qty: 20, billedAmount: 120 },
-    { date: today, treatment: 'Amoxicillin 500mg Capsule', qty: 15, billedAmount: 225 },
-    { date: today, treatment: 'Pantoprazole 40mg Tablet', qty: 10, billedAmount: 180 },
-    { date: today, treatment: 'Dressing - Minor', qty: 2, billedAmount: 400 },
-    { date: today, treatment: 'Nebulization', qty: 3, billedAmount: 450 },
-    { date: today, treatment: 'Oxygen Administration', qty: 2, billedAmount: 600 },
+    { treatment: 'Consultation - Medicine', qty: 1, billedAmount: 800 },
+    { treatment: 'Bed Charges - General Ward', qty: 3, billedAmount: 4500 },
+    { treatment: 'Nursing Charges - General', qty: 1, billedAmount: 1500 },
+    { treatment: 'Complete Blood Count (CBC)', qty: 1, billedAmount: 450 },
+    { treatment: 'Blood Sugar Fasting', qty: 1, billedAmount: 180 },
+    { treatment: 'Liver Function Test', qty: 1, billedAmount: 950 },
+    { treatment: 'Kidney Function Test', qty: 1, billedAmount: 850 },
+    { treatment: 'Thyroid Profile (T3 T4 TSH)', qty: 1, billedAmount: 750 },
+    { treatment: 'Urine Routine & Microscopy', qty: 1, billedAmount: 250 },
+    { treatment: 'X-Ray Chest PA View', qty: 1, billedAmount: 650 },
+    { treatment: 'ECG', qty: 1, billedAmount: 350 },
+    { treatment: 'Ultrasound Whole Abdomen', qty: 1, billedAmount: 1800 },
+    { treatment: 'IV Normal Saline 500ml', qty: 3, billedAmount: 240 },
+    { treatment: 'Injection Vomikind 4mg', qty: 2, billedAmount: 280 },
+    { treatment: 'Paracetamol 500mg Tablet', qty: 20, billedAmount: 120 },
+    { treatment: 'Amoxicillin 500mg Capsule', qty: 15, billedAmount: 225 },
+    { treatment: 'Pantoprazole 40mg Tablet', qty: 10, billedAmount: 180 },
+    { treatment: 'Dressing - Minor', qty: 2, billedAmount: 400 },
+    { treatment: 'Nebulization', qty: 3, billedAmount: 450 },
+    { treatment: 'Oxygen Administration', qty: 2, billedAmount: 600 },
   ];
   return demo.map((d, i) => ({
     srNo: i + 1,
     billPage: 1,
-    date: d.date,
+    date: '',
     treatment: d.treatment,
     cghsName: '',
     qty: d.qty,
@@ -707,36 +883,41 @@ export function exportAuditExcel(
     ward: string;
     billRef: string;
     auditedBy: string;
-  }
+  } & Partial<ExportBillPdfMeta>
 ): void {
   const sheet1 = entries.map((e, i) => {
+    const cls = resolveEntryClassification(e);
     const isMed = isEntryMedicineAllowed(e);
     const c = calcCeiling(e);
     const p = calcPayable(e, c);
     const d = calcDeduction(e, c);
+    const pend = computeEntryPendingAmount(e);
     return {
       'Sr. No.': i + 1,
-      Date: sanitizeExcelCellText(e.date),
-      'Nature of Treatment': sanitizeExcelCellText(e.treatment),
-      'Standardized CGHS Name': sanitizeExcelCellText(e.cghsName || ''),
-      Classification: isMed ? 'MEDICINE' : e.classification || 'CGHS',
+      'Test / Treatment / Medicine Description': sanitizeExcelCellText(e.rawTreatment || e.treatment),
+      'Verified CGHS Procedure': sanitizeExcelCellText(e.cghsName || CLASSIFICATION_LABELS[cls]),
+      Classification: CLASSIFICATION_LABELS[cls],
       Qty: e.qty,
       'Billed Rate': e.billedRate,
       'Billed Amount': e.billedAmount,
-      'CGHS Code': sanitizeExcelCellText(isMed ? 'N/A' : e.cghsCode || ''),
-      'Medicine Allowed': isMed ? 'Yes' : 'No',
-      'CGHS Rate': isMed
-        ? 'N/A'
-        : typeof e.cghsRate === 'number'
-          ? e.cghsRate
-          : sanitizeExcelCellText(e.cghsRate ?? ''),
-      'CGHS Ceiling': c !== null ? c : '',
+      'CGHS Code': sanitizeExcelCellText(cls !== 'CGHS_PROCEDURE' ? 'N/A' : e.cghsCode || ''),
+      'CGHS Unit Rate':
+        cls !== 'CGHS_PROCEDURE'
+          ? 'N/A'
+          : typeof e.cghsRate === 'number'
+            ? e.cghsRate
+            : sanitizeExcelCellText(e.cghsRate ?? ''),
+      'Total Ceiling': c !== null ? c : '',
       Deduction: d,
-      'Net Payable': p !== null ? p : '',
-      Status: sanitizeExcelCellText(isMed ? 'Medicine Allowed' : e.status),
-      'Medicine Approval Remarks': sanitizeExcelCellText(e.medicine_approval_remarks || ''),
-      'Approved By': sanitizeExcelCellText(isMed ? e.medicine_approved_by || meta.auditedBy || '' : ''),
-      Remarks: sanitizeExcelCellText(e.remarks || ''),
+      'Payable Amount': p !== null ? p : '',
+      'Pending Amount': pend,
+      Status: sanitizeExcelCellText(e.status),
+      'Scrutiny Remarks': sanitizeExcelCellText(e.medicine_approval_remarks || e.reviewReason || e.remarks || ''),
+      'Approved / Checked By': sanitizeExcelCellText(e.medicine_approved_by || meta.auditedBy || ''),
+      'Approved Timestamp': sanitizeExcelCellText(
+        e.medicine_approved_at ? new Date(e.medicine_approved_at).toLocaleString('en-IN') : ''
+      ),
+      'Medicine Allowed': isMed ? 'Yes' : 'No',
     };
   });
 
@@ -745,18 +926,25 @@ export function exportAuditExcel(
   const sheet2 = [
     { Field: 'Employee Name', Value: sanitizeExcelCellText(meta.empName) },
     { Field: 'Hospital', Value: sanitizeExcelCellText(meta.hospital) },
+    { Field: 'Treatment Period', Value: sanitizeExcelCellText(meta.treatmentPeriod || 'Not Verified') },
     { Field: 'Ward Entitlement', Value: sanitizeExcelCellText(meta.ward) },
     { Field: 'Total Entries', Value: entries.length },
-    { Field: 'Medicine / Drug Entries Allowed', Value: totals.medicineAllowedCount },
-    { Field: 'Total Billed Amount', Value: totals.billed.toFixed(2) },
-    { Field: 'Total CGHS Ceiling', Value: totals.ceiling.toFixed(2) },
-    { Field: 'CGHS Matched Amount', Value: totals.cghsMatchedAmount.toFixed(2) },
-    { Field: 'Medicine / Drug Allowed Amount', Value: totals.medicineAllowedAmount.toFixed(2) },
-    { Field: 'Total Admissible Amount', Value: totals.totalAdmissibleAmount.toFixed(2) },
+    { Field: 'Total Billed Amount (Gross)', Value: totals.grossBilled.toFixed(2) },
+    { Field: 'Bill Adjustments', Value: totals.billAdjustments.toFixed(2) },
+    { Field: 'Net Billed Amount', Value: totals.netBilled.toFixed(2) },
+    { Field: 'CGHS Rate Admissible Amount', Value: totals.cghsMatchedAmount.toFixed(2) },
+    { Field: 'Medicine / Vaccine Allowed Amount', Value: totals.medicineAllowedAmount.toFixed(2) },
+    { Field: 'Consumables Allowed Amount', Value: totals.consumablesAllowedAmount.toFixed(2) },
+    { Field: 'CGHS Ceiling Deduction', Value: totals.cghsCeilingDeduction.toFixed(2) },
+    { Field: 'Non-Admissible Amount', Value: totals.nonAdmissibleAmount.toFixed(2) },
+    { Field: 'Amount Included in Package', Value: totals.includedInPackageAmount.toFixed(2) },
+    { Field: 'Pending Verification Amount', Value: totals.pendingVerificationAmount.toFixed(2) },
     { Field: 'Total Deduction Amount', Value: totals.deduction.toFixed(2) },
-    { Field: 'Final Payable Amount', Value: totals.payable.toFixed(2) },
-    { Field: 'Audit Date', Value: new Date().toLocaleString('en-IN') },
-    { Field: 'Audited By', Value: sanitizeExcelCellText(meta.auditedBy) },
+    { Field: 'Final Admissible Amount', Value: totals.payable.toFixed(2) },
+    { Field: 'Amount in Words', Value: formatRupeesInWords(totals.payable) },
+    { Field: 'Reconciliation Difference', Value: totals.unreconciledDifference.toFixed(2) },
+    { Field: 'Generated Date', Value: new Date().toLocaleString('en-IN') },
+    { Field: 'Checked By', Value: sanitizeExcelCellText(meta.auditedBy) },
   ];
 
   const wb = XLSX.utils.book_new();
@@ -769,155 +957,548 @@ export function exportAuditExcel(
   );
 }
 
-export function exportBillPdf(
-  entries: AuditEntry[],
-  meta: {
-    billRef: string;
-    empName: string;
-    cisfNo: string;
-    hospital: string;
-    ward: string;
-    auditedBy: string;
-  }
-): void {
-  const doc = new jsPDF();
-  doc.setFontSize(14);
+export interface ExportBillPdfMeta {
+  billRef: string;
+  empName: string;
+  empRank?: string;
+  cisfNo: string;
+  patientName?: string;
+  patientRelationship?: string;
+  hospital: string;
+  hospitalBillNo?: string;
+  hospitalBillDate?: string;
+  treatmentPeriod?: string;
+  claimType?: string;
+  city?: string;
+  cityClass?: string;
+  tier?: string;
+  facility?: string;
+  ward: string;
+  cghsRateEffectiveDate?: string;
+  auditedBy: string;
+  isDraft?: boolean;
+  mode?: 'final' | 'draft';
+  skipSave?: boolean;
+}
+
+function pdfTextOrNotVerified(val: string | undefined): string {
+  const s = String(val || '').trim();
+  return s || 'Not Verified';
+}
+
+export function exportBillPdf(entries: AuditEntry[], meta: ExportBillPdfMeta): jsPDF {
+  const doc = new jsPDF({
+    orientation: 'landscape',
+    unit: 'mm',
+    format: 'a4',
+  });
+  const pageWidth = doc.internal.pageSize.getWidth(); // 297mm
+  const pageHeight = doc.internal.pageSize.getHeight(); // 210mm
+  const marginX = 10;
+  const usableWidth = pageWidth - marginX * 2; // 277mm
+
+  const totals = summarizeAuditEntries(entries);
+  const readiness = getAuditReconciliationReadiness(entries);
+  const isDraft = Boolean(meta.isDraft) || meta.mode === 'draft' || !readiness.canExportFinalPdf;
+
+  // Official 3-line Header
   doc.setFont('helvetica', 'bold');
-  doc.text('CISF/CGHS MEDICAL CLAIM', 105, 14, { align: 'center' });
+  doc.setFontSize(12);
+  doc.setTextColor(15, 23, 42);
+  doc.text('CENTRAL INDUSTRIAL SECURITY FORCE', pageWidth / 2, 11, { align: 'center' });
   doc.setFontSize(10);
-  doc.setFont('helvetica', 'normal');
-  doc.text('CISF Unit', 105, 20, { align: 'center' });
-  doc.setFontSize(8.5);
+  doc.text('CISF UNIT ASG NAGPUR', pageWidth / 2, 16, { align: 'center' });
+  doc.setFontSize(10.5);
+  doc.setTextColor(30, 58, 138);
   doc.text(
-    `Ref: ${meta.billRef || '—'}  |  Employee: ${meta.empName || '—'}  |  CISF No: ${meta.cisfNo || '—'}`,
-    14,
-    27
+    isDraft
+      ? 'MEDICAL REIMBURSEMENT SCRUTINY SHEET (PROVISIONAL DRAFT)'
+      : 'MEDICAL REIMBURSEMENT SCRUTINY SHEET',
+    pageWidth / 2,
+    21,
+    { align: 'center' }
   );
-  doc.text(
-    `Hospital: ${meta.hospital || '—'}  |  Ward: ${meta.ward || '—'}`,
-    14,
-    32
-  );
+  doc.setTextColor(15, 23, 42);
 
-  const y = 37;
+  let headerStartY = 24;
+  if (isDraft) {
+    doc.setFillColor(254, 243, 199);
+    doc.setDrawColor(217, 119, 6);
+    doc.rect(marginX, headerStartY, usableWidth, 6, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.setTextColor(146, 64, 14);
+    doc.text(
+      `PROVISIONAL DRAFT — PENDING VERIFICATION: ${readiness.blockers.slice(0, 2).join(' | ') || 'Draft Scrutiny Review'}`,
+      pageWidth / 2,
+      headerStartY + 4.2,
+      { align: 'center' }
+    );
+    doc.setTextColor(15, 23, 42);
+    headerStartY += 8;
+  }
 
-  const medicineRowIndices = new Set<number>();
-  const rows: (string | number)[][] = entries.map((e, i) => {
-    const isMed = isEntryMedicineAllowed(e);
-    if (isMed) medicineRowIndices.add(i);
+  // Resolve 12 Header Scrutiny Fields (display "Not Verified" if missing — never invent)
+  const formattedBillDate = meta.hospitalBillDate
+    ? normalizeBillDate(meta.hospitalBillDate, meta.hospitalBillDate)
+    : 'Not Verified';
+  const billNoAndDate =
+    meta.hospitalBillNo && meta.hospitalBillDate
+      ? `${meta.hospitalBillNo} (${formattedBillDate})`
+      : meta.hospitalBillNo
+        ? `${meta.hospitalBillNo} (Date Not Verified)`
+        : meta.hospitalBillDate
+          ? `No. Not Verified (${formattedBillDate})`
+          : 'Not Verified';
+
+  const rankAndName = [meta.empRank, meta.empName].filter((s) => s && s.trim()).join(' ') || 'Not Verified';
+  const patientAndRel =
+    meta.patientName && meta.patientRelationship
+      ? `${meta.patientName} (${meta.patientRelationship})`
+      : meta.patientName
+        ? meta.patientName
+        : meta.patientRelationship
+          ? `Self/Dependent (${meta.patientRelationship})`
+          : 'Not Verified';
+  const cityAndCat =
+    meta.city && meta.cityClass
+      ? `${meta.city} (${meta.cityClass})`
+      : meta.city || meta.tier || 'Not Verified';
+  const accredAndRateCat =
+    meta.facility && meta.tier
+      ? `${meta.facility} / ${meta.tier}`
+      : meta.facility || meta.tier || 'Not Verified';
+  const rateListEffective =
+    meta.cghsRateEffectiveDate?.trim() ||
+    resolveCghsOmReference(meta.treatmentPeriod, meta.hospitalBillDate, entries);
+
+  const metaRows = [
+    [
+      'Claim Ref No.',
+      pdfTextOrNotVerified(meta.billRef),
+      'Hospital Name',
+      pdfTextOrNotVerified(meta.hospital),
+    ],
+    [
+      'CISF No.',
+      pdfTextOrNotVerified(meta.cisfNo),
+      'Original Hospital Bill No. & Date',
+      billNoAndDate,
+    ],
+    [
+      'Rank & Employee Name',
+      rankAndName,
+      'Treatment Period',
+      pdfTextOrNotVerified(meta.treatmentPeriod),
+    ],
+    [
+      'Patient Name & Relationship',
+      patientAndRel,
+      'IPD / OPD',
+      pdfTextOrNotVerified(meta.claimType),
+    ],
+    [
+      'Hospital City & CGHS Category',
+      cityAndCat,
+      'Ward Entitlement',
+      pdfTextOrNotVerified(meta.ward),
+    ],
+    [
+      'Accreditation & Rate Category',
+      accredAndRateCat,
+      'Applicable CGHS Rate List & Effective Date',
+      rateListEffective,
+    ],
+  ];
+
+  autoTable(doc, {
+    startY: headerStartY,
+    body: metaRows,
+    theme: 'grid',
+    margin: { left: marginX, right: marginX },
+    tableWidth: usableWidth,
+    styles: {
+      fontSize: 7.4,
+      cellPadding: 1.3,
+      lineColor: [203, 213, 225],
+      lineWidth: 0.15,
+      overflow: 'linebreak',
+    },
+    columnStyles: {
+      0: { cellWidth: 46, fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [30, 41, 59] },
+      1: { cellWidth: 92, textColor: [15, 23, 42] },
+      2: { cellWidth: 53, fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [30, 41, 59] },
+      3: { cellWidth: 86, textColor: [15, 23, 42] },
+    },
+  });
+
+  const tableStartY =
+    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? headerStartY + 30) + 3.5;
+
+  const rowClassifications: AuditClassification[] = [];
+  const tableBody: (string | number)[][] = entries.map((e, i) => {
+    const cls = resolveEntryClassification(e);
+    rowClassifications.push(cls);
+
     const c = calcCeiling(e);
     const p = calcPayable(e, c);
     const d = calcDeduction(e, c);
-    const treatmentDisplay = (e.treatment || '').slice(0, 28);
-    const remarkNote =
-      isMed && e.medicine_approval_remarks
-        ? `${treatmentDisplay}\n[${e.medicine_approval_remarks.slice(0, 32)}]`
-        : treatmentDisplay;
+    const pend = computeEntryPendingAmount(e);
+
+    const origDesc = (e.rawTreatment || e.treatment || '').trim() || '-';
+    const verifiedProc =
+      cls === 'CGHS_PROCEDURE'
+        ? e.cghsName || '-'
+        : e.cghsName || CLASSIFICATION_LABELS[cls];
+    const cghsCodeDisp = cls === 'CGHS_PROCEDURE' ? e.cghsCode || '-' : 'N/A';
+    const unitRateDisp =
+      cls !== 'CGHS_PROCEDURE'
+        ? 'N/A'
+        : typeof e.cghsRate === 'number'
+          ? e.cghsRate.toFixed(2)
+          : String(e.cghsRate || '-');
+    const ceilingDisp =
+      cls === 'BILL_ADJUSTMENT'
+        ? '-'
+        : c !== null
+          ? c.toFixed(2)
+          : '-';
+    const deductDisp = cls === 'BILL_ADJUSTMENT' ? '0.00' : d.toFixed(2);
+    const admDisp =
+      cls === 'BILL_ADJUSTMENT'
+        ? (Number(e.billedAmount) || 0).toFixed(2)
+        : p !== null
+          ? p.toFixed(2)
+          : pend > 0
+            ? 'Pending'
+            : '0.00';
+
+    const reasonParts: string[] = [];
+    if (e.medicine_approval_remarks) reasonParts.push(e.medicine_approval_remarks);
+    else if (e.reviewReason) reasonParts.push(e.reviewReason);
+    if (
+      (cls === 'MEDICINE' ||
+        cls === 'VACCINE' ||
+        cls === 'CONSUMABLE' ||
+        cls === 'INCLUDED_IN_PACKAGE' ||
+        cls === 'NON_ADMISSIBLE') &&
+      e.medicine_approved_by
+    ) {
+      const ts = e.medicine_approved_at
+        ? ` (${normalizeBillDate(e.medicine_approved_at.slice(0, 10), e.medicine_approved_at.slice(0, 10))})`
+        : '';
+      reasonParts.push(`By: ${e.medicine_approved_by}${ts}`);
+    } else if (e.packageCoveredBy) {
+      reasonParts.push(`Pkg: ${e.packageCoveredBy}`);
+    }
+
+    const statusLabel =
+      cls === 'MANUAL_VERIFICATION'
+        ? e.status || 'Pending Verification'
+        : CLASSIFICATION_LABELS[cls];
+    const statusRemarksText =
+      reasonParts.length > 0 ? `${statusLabel}\n${reasonParts.join(' | ')}` : statusLabel;
+
     return [
       i + 1,
-      e.date,
-      remarkNote,
-      isMed ? 'N/A' : e.cghsCode || '-',
-      e.qty,
+      origDesc,
+      verifiedProc,
+      cghsCodeDisp,
+      cls === 'BILL_ADJUSTMENT' ? '-' : e.qty,
       (Number(e.billedAmount) || 0).toFixed(2),
-      c !== null ? c.toFixed(2) : '-',
-      d.toFixed(2),
-      p !== null ? p.toFixed(2) : '-',
-      isMed ? 'Medicine Allowed' : e.status,
+      unitRateDisp,
+      ceilingDisp,
+      deductDisp,
+      admDisp,
+      statusRemarksText,
     ];
   });
 
-  const totals = summarizeAuditEntries(entries);
-
-  rows.push([
+  // Totals Footer Row (11 columns)
+  tableBody.push([
+    '',
+    'TOTALS (NET BILLED / PAYABLE):',
     '',
     '',
     '',
-    'TOTALS:',
+    totals.netBilled.toFixed(2),
     '',
-    totals.billed.toFixed(2),
     totals.ceiling.toFixed(2),
     totals.deduction.toFixed(2),
     totals.payable.toFixed(2),
-    '',
+    totals.pendingVerificationAmount > 0
+      ? `Pending: Rs. ${totals.pendingVerificationAmount.toFixed(2)}`
+      : 'All Items Accounted',
   ]);
 
   autoTable(doc, {
-    startY: y,
+    startY: tableStartY,
     head: [
-      ['#', 'Date', 'Treatment', 'CGHS Code', 'Qty', 'Billed', 'Ceiling', 'Deduct', 'Payable', 'Status'],
+      [
+        'Sl. No.',
+        'Test / Treatment / Medicine Description',
+        'Verified CGHS Procedure',
+        'CGHS Code',
+        'Quantity',
+        'Billed Amount (Rs.)',
+        'CGHS Unit Rate (Rs.)',
+        'Total Ceiling (Rs.)',
+        'Deduction (Rs.)',
+        'Payable Amount (Rs.)',
+        'Status / Remarks',
+      ],
     ],
-    body: rows,
-    styles: { fontSize: 6.7, cellPadding: 1.4 },
-    headStyles: { fillColor: [30, 58, 138] },
+    body: tableBody,
+    showHead: 'everyPage',
+    margin: { left: marginX, right: marginX, bottom: 14 },
+    tableWidth: usableWidth,
+    styles: {
+      fontSize: 6.9,
+      cellPadding: 1.35,
+      overflow: 'linebreak',
+      lineColor: [203, 213, 225],
+      lineWidth: 0.12,
+      valign: 'top',
+    },
+    headStyles: {
+      fillColor: [30, 58, 138],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 6.9,
+      valign: 'middle',
+    },
     columnStyles: {
-      5: { halign: 'right' },
-      6: { halign: 'right' },
-      7: { halign: 'right' },
-      8: { halign: 'right' },
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 50 },
+      2: { cellWidth: 44 },
+      3: { cellWidth: 17, halign: 'center' },
+      4: { cellWidth: 13, halign: 'right' },
+      5: { cellWidth: 21, halign: 'right' },
+      6: { cellWidth: 20, halign: 'right' },
+      7: { cellWidth: 21, halign: 'right' },
+      8: { cellWidth: 20, halign: 'right' },
+      9: { cellWidth: 21, halign: 'right' },
+      10: { cellWidth: 41 },
     },
     didParseCell: (data) => {
-      if (data.section === 'body') {
-        if (data.row.index === rows.length - 1) {
+      if (data.section !== 'body') return;
+      if (data.row.index === tableBody.length - 1) {
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.fillColor = [239, 246, 255];
+        data.cell.styles.textColor = [15, 23, 42];
+        return;
+      }
+      const cls = rowClassifications[data.row.index];
+      if (cls === 'MEDICINE' || cls === 'VACCINE' || cls === 'CONSUMABLE') {
+        if (data.column.index === 10) {
+          data.cell.styles.textColor = [21, 128, 61];
           data.cell.styles.fontStyle = 'bold';
-        } else if (medicineRowIndices.has(data.row.index) && data.column.index === 9) {
-          data.cell.styles.textColor = [22, 163, 74];
+        }
+        data.cell.styles.fillColor = [240, 253, 244];
+      } else if (cls === 'MANUAL_VERIFICATION') {
+        if (data.column.index === 10 || data.column.index === 9) {
+          data.cell.styles.textColor = [180, 83, 9];
+          data.cell.styles.fontStyle = 'bold';
+        }
+        data.cell.styles.fillColor = [255, 251, 235];
+      } else if (cls === 'NON_ADMISSIBLE' || cls === 'INCLUDED_IN_PACKAGE') {
+        if (data.column.index === 10) {
+          data.cell.styles.textColor = [153, 27, 27];
+          data.cell.styles.fontStyle = 'bold';
+        }
+      } else if (cls === 'BILL_ADJUSTMENT') {
+        if (data.column.index === 10) {
+          data.cell.styles.textColor = [30, 64, 175];
           data.cell.styles.fontStyle = 'bold';
         }
       }
     },
   });
 
-  let finalY =
-    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 40) + 8;
-  const pageHeight = doc.internal.pageSize.getHeight();
-  if (finalY > pageHeight - 56) {
+  // Ensure Claim Settlement Summary (13 lines) + 3 Signature Blocks stay together cleanly on the same page
+  const afterTableY =
+    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 80) + 5;
+  const requiredSummaryAndSignatureHeight = 96; // ~70mm summary + ~26mm signature row above 14mm bottom footer
+  let summaryStartY = afterTableY;
+  if (afterTableY + requiredSummaryAndSignatureHeight > pageHeight - 13) {
     doc.addPage();
-    finalY = 20;
+    summaryStartY = 14;
   }
 
+  const amountInWordsText = formatRupeesInWords(totals.payable);
+  const summaryRows: Array<[string, string]> = [
+    ['Total Billed Amount (Gross)', `Rs. ${totals.grossBilled.toFixed(2)}`],
+    ['Bill Adjustments (Discounts / Round-Off)', `Rs. ${totals.billAdjustments.toFixed(2)}`],
+    ['Net Billed Amount', `Rs. ${totals.netBilled.toFixed(2)}`],
+    ['CGHS Rate Admissible Amount', `Rs. ${totals.cghsMatchedAmount.toFixed(2)}`],
+    ['Medicine / Vaccine Allowed Amount', `Rs. ${totals.medicineAllowedAmount.toFixed(2)}`],
+    ['Consumables Allowed Amount', `Rs. ${totals.consumablesAllowedAmount.toFixed(2)}`],
+    ['CGHS Ceiling Deduction', `Rs. ${totals.cghsCeilingDeduction.toFixed(2)}`],
+    ['Non-Admissible Amount', `Rs. ${totals.nonAdmissibleAmount.toFixed(2)}`],
+    ['Amount Included in Package', `Rs. ${totals.includedInPackageAmount.toFixed(2)}`],
+    ['Pending Verification Amount', `Rs. ${totals.pendingVerificationAmount.toFixed(2)}`],
+    ['Total Deduction Amount', `Rs. ${totals.deduction.toFixed(2)}`],
+    ['Final Admissible Amount', `Rs. ${totals.payable.toFixed(2)}`],
+    ['Amount in Words', amountInWordsText],
+  ];
+
   autoTable(doc, {
-    startY: finalY,
-    head: [['Claim Settlement Summary', 'Amount (INR)']],
-    body: [
-      ['Total Billed Amount', totals.billed.toFixed(2)],
-      ['CGHS Matched Amount', totals.cghsMatchedAmount.toFixed(2)],
-      ['Medicine / Drug Allowed Amount', totals.medicineAllowedAmount.toFixed(2)],
-      ['Total Admissible Amount', totals.totalAdmissibleAmount.toFixed(2)],
-      ['Total Deduction Amount', totals.deduction.toFixed(2)],
-      ['Final Payable Amount', totals.payable.toFixed(2)],
-    ],
+    startY: summaryStartY,
+    head: [['Claim Settlement Summary', 'Amount / Particulars']],
+    body: summaryRows,
     theme: 'grid',
-    styles: { fontSize: 8, cellPadding: 1.8 },
-    headStyles: { fillColor: [15, 23, 42] },
-    columnStyles: {
-      0: { cellWidth: 95 },
-      1: { cellWidth: 45, halign: 'right', fontStyle: 'bold' },
+    margin: { left: marginX },
+    tableWidth: 185,
+    styles: {
+      fontSize: 7.5,
+      cellPadding: 1.25,
+      overflow: 'linebreak',
+      lineColor: [203, 213, 225],
+      lineWidth: 0.15,
     },
-    margin: { left: 14 },
-    tableWidth: 140,
+    headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold' },
+    columnStyles: {
+      0: { cellWidth: 78, fontStyle: 'bold' },
+      1: { cellWidth: 107, halign: 'right' },
+    },
     didParseCell: (data) => {
-      if (data.section === 'body' && data.row.index === 5) {
-        data.cell.styles.fillColor = [236, 253, 245];
+      if (data.section !== 'body') return;
+      if (data.row.index === 2) {
+        data.cell.styles.fillColor = [241, 245, 249];
+        data.cell.styles.fontStyle = 'bold';
+      } else if (data.row.index === 11) {
+        data.cell.styles.fillColor = [220, 252, 231];
         data.cell.styles.textColor = [6, 95, 70];
+        data.cell.styles.fontStyle = 'bold';
+      } else if (data.row.index === 12) {
+        data.cell.styles.halign = 'left';
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.fillColor = [248, 250, 252];
       }
     },
   });
 
-  const signY =
-    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? finalY + 35) + 12;
-  const resolvedSignY = signY > pageHeight - 16 ? 25 : signY;
-  if (signY > pageHeight - 16) {
-    doc.addPage();
+  // Reconciliation Check box beside Summary on wide Landscape sheet
+  const recBoxX = marginX + 190;
+  const recBoxW = usableWidth - 190; // 87mm
+  const recOk = Math.abs(totals.unreconciledDifference) < 0.005;
+  doc.setFillColor(recOk ? 240 : 254, recOk ? 253 : 242, recOk ? 244 : 242);
+  doc.setDrawColor(recOk ? 22 : 220, recOk ? 163 : 38, recOk ? 74 : 38);
+  doc.rect(recBoxX, summaryStartY, recBoxW, 38, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(15, 23, 42);
+  doc.text('FINANCIAL RECONCILIATION CHECK', recBoxX + 3, summaryStartY + 6);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.3);
+  doc.text(`Net Billed: Rs. ${totals.netBilled.toFixed(2)}`, recBoxX + 3, summaryStartY + 12.5);
+  doc.text(
+    `Admissible + Deductions + Pending: Rs. ${(
+      totals.totalAdmissibleAmount +
+      totals.deduction +
+      totals.pendingVerificationAmount
+    ).toFixed(2)}`,
+    recBoxX + 3,
+    summaryStartY + 18
+  );
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(recOk ? 21 : 185, recOk ? 128 : 28, recOk ? 61 : 28);
+  doc.text(
+    `Unreconciled Difference: Rs. ${totals.unreconciledDifference.toFixed(2)} (${recOk ? 'TALLIED' : 'VARIANCE'})`,
+    recBoxX + 3,
+    summaryStartY + 24.5
+  );
+  doc.setTextColor(71, 85, 105);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.9);
+  doc.text(
+    `Mode: ${isDraft ? 'Provisional Draft Scrutiny' : 'Final Certified Scrutiny'}`,
+    recBoxX + 3,
+    summaryStartY + 31
+  );
+  doc.text(
+    `Pending Items: ${totals.pendingVerificationCount}`,
+    recBoxX + 3,
+    summaryStartY + 35.5
+  );
+
+  // 3 Official Signature Blocks kept on the same page right below the Summary
+  const summaryEndY =
+    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ??
+      summaryStartY + 70) + 14;
+  const sigY = Math.min(pageHeight - 16, summaryEndY);
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.text('___________________________________', marginX, sigY);
+  doc.setFont('helvetica', 'bold');
+  doc.text('Prepared by — Account Staff', marginX, sigY + 4.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.text('___________________________________', pageWidth / 2, sigY, { align: 'center' });
+  doc.setFont('helvetica', 'bold');
+  doc.text(
+    `Checked by — Authorised Official${meta.auditedBy ? ` (${meta.auditedBy})` : ''}`,
+    pageWidth / 2,
+    sigY + 4.5,
+    { align: 'center' }
+  );
+
+  doc.setFont('helvetica', 'normal');
+  doc.text('___________________________________', pageWidth - marginX, sigY, { align: 'right' });
+  doc.setFont('helvetica', 'bold');
+  doc.text('DDO Signature', pageWidth - marginX, sigY + 4.5, { align: 'right' });
+
+  // Multi-page pass: stamp Draft watermark (when draft) & page footer on every page
+  const totalPages = doc.getNumberOfPages();
+  const now = new Date();
+  const generatedStr = `${String(now.getDate()).padStart(2, '0')}-${String(
+    now.getMonth() + 1
+  ).padStart(2, '0')}-${now.getFullYear()} ${String(now.getHours()).padStart(2, '0')}:${String(
+    now.getMinutes()
+  ).padStart(2, '0')}`;
+
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    if (isDraft) {
+      doc.saveGraphicsState();
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(22);
+      doc.setTextColor(217, 119, 6);
+      // Light watermark header stamp in margin gap & soft angled badge
+      const GStateCtor = (doc as unknown as { GState?: new (opts: { opacity: number }) => unknown }).GState;
+      if (GStateCtor) {
+        (doc as unknown as { setGState: (g: unknown) => void }).setGState(
+          new GStateCtor({ opacity: 0.14 })
+        );
+      }
+      doc.text('PROVISIONAL DRAFT — PENDING VERIFICATION', pageWidth / 2, pageHeight / 2 + 12, {
+        align: 'center',
+        angle: 28,
+      });
+      doc.restoreGraphicsState();
+    }
+
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.2);
+    doc.line(marginX, pageHeight - 10, pageWidth - marginX, pageHeight - 10);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`Claim Ref: ${meta.billRef || 'Not Assigned'}`, marginX, pageHeight - 5.8);
+    doc.text(`Generated: ${generatedStr}`, pageWidth / 2, pageHeight - 5.8, { align: 'center' });
+    doc.text(`Page ${p} of ${totalPages}`, pageWidth - marginX, pageHeight - 5.8, {
+      align: 'right',
+    });
   }
 
-  doc.setFontSize(9);
-  doc.setFont('helvetica', 'normal');
-  doc.text(`Checked by: ${meta.auditedBy || ''}`, 14, resolvedSignY);
-  doc.text('DDO Signature', 196, resolvedSignY, { align: 'right' });
-  doc.setFontSize(8);
-  doc.text(`Generated: ${new Date().toLocaleString('en-IN')}`, 14, resolvedSignY + 5);
-  doc.save(`CGHS_Audit_${meta.billRef || 'Bill'}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  if (!meta.skipSave) {
+    const safeBillRef = String(meta.billRef || 'Bill').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 40);
+    const modeTag = isDraft ? 'DRAFT' : 'FINAL';
+    doc.save(`CGHS_Scrutiny_${safeBillRef || 'Bill'}_${modeTag}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  }
+  return doc;
 }
 
 export function exportMasterExcel(master: CghsRate[]): void {

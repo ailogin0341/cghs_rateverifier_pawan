@@ -405,7 +405,7 @@ export async function extractTextPdfStructured(
     printedSectionTotals: allSectionTotals,
     rawPageTexts,
     pageCount: Math.max(1, rawPageTexts.length),
-    defaultDate: combinedMeta.billDate || '',
+    defaultDate: '',
     sourceLabel: 'PDF Coordinate Extractor',
   });
 

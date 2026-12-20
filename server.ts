@@ -23,7 +23,7 @@ interface UploadedFilePayload {
 interface ExtractedBillItem {
   srNo: number;
   billPage: number;
-  date: string;
+  date?: string;
   treatment: string;
   qty: number;
   unitRate: number;
@@ -98,9 +98,12 @@ const BILL_ITEM_SCHEMA = {
       description: 'Bill header metadata ONLY if clearly printed on this page. Use empty string "" if missing or uncertain — NEVER invent values.',
       properties: {
         patientName: { type: Type.STRING, description: 'Printed patient name, else "".' },
+        patientRelationship: { type: Type.STRING, description: 'Relationship to employee if printed (e.g. Self, Wife, Son, Daughter, Dependent), else "".' },
         hospitalName: { type: Type.STRING, description: 'Printed hospital/clinic name, else "".' },
         billNumber: { type: Type.STRING, description: 'Printed bill/invoice number, else "".' },
-        billDate: { type: Type.STRING, description: 'Printed bill date (YYYY-MM-DD or as printed), else "".' },
+        billDate: { type: Type.STRING, description: 'Printed bill date formatted DD-MM-YYYY if clearly readable, else "".' },
+        claimType: { type: Type.STRING, description: 'IPD or OPD ONLY if explicitly printed/evidenced (e.g. Inpatient/Admission/Room Rent -> IPD; Outpatient -> OPD), else "".' },
+        treatmentPeriod: { type: Type.STRING, description: 'Admission to Discharge period or consultation date range if printed (DD-MM-YYYY to DD-MM-YYYY), else "".' },
       },
     },
     items: {
@@ -113,21 +116,17 @@ const BILL_ITEM_SCHEMA = {
             type: Type.INTEGER,
             description: 'Printed serial number (1, 2, 3...).',
           },
-          date: {
-            type: Type.STRING,
-            description: 'Item date if printed, else empty string.',
-          },
           sectionName: {
             type: Type.STRING,
             description: 'Printed section heading above this row (e.g. ANAESTHESIA, CLINICAL PATHOLOGY, GEN UNITS), else "".',
           },
           treatment: {
             type: Type.STRING,
-            description: 'Exact treatment/investigation/medicine name as printed.',
+            description: 'Exact treatment/investigation/medicine/vaccine/consumable description as printed (preserve suffixes like GRBS-2, GRBS-7, GRBS-4; do NOT include row transaction dates in treatment).',
           },
           qty: {
             type: Type.NUMBER,
-            description: 'Numeric quantity (default 1). Extract from "2Days", "2 Nos", Qty column, etc.',
+            description: 'Numeric quantity (default 1). Extract from "2Days", "2 Nos", "GRBS-7" (7), Qty column, etc.',
           },
           unitRate: {
             type: Type.NUMBER,
@@ -143,7 +142,7 @@ const BILL_ITEM_SCHEMA = {
           },
           netAmount: {
             type: Type.NUMBER,
-            description: 'Final billed amount (₹) as a plain number.',
+            description: 'Final billed amount (₹) as a plain number. Preserve negative sign for discounts, round-off, or rupee adjustments (e.g. -120.00).',
           },
         },
         required: ['srNo', 'treatment', 'qty', 'netAmount'],
@@ -154,11 +153,13 @@ const BILL_ITEM_SCHEMA = {
 };
 
 const EXTRACTION_SYSTEM_INSTRUCTION = `Extract EVERY billed line item from the Indian medical bill strictly in exact top-to-bottom printed serial order (S. No. 1, 2, 3...).
-- Never group, sort, reorder, merge, or invent rows. Preserve exact line sequence from top to bottom (including bed/ICU charges, doctor visits, lab investigations, scans, admission, registration, billing adjustments, nursing, surgeries, implants, consumables, and medicines).
-- STRICTLY EXCLUDE non-billable/irrelevant lines: hospital headers/addresses/phone/email/GSTIN/PAN, patient demographics (UHID, MR No, IPD/OPD No, Age/Sex, DOA/DOD), table column headings ("S.No", "Particulars", "Qty", "Rate", "Amount"), pure section sub-headers, tax summary rows (CGST/SGST/IGST/Taxable Value), bill summary totals ("Sub-Total", "Grand Total", "Net Payable", "Advance Paid", "Balance Due", "Round Off", "Amount in Words"), and signatures/footers.
+- Never group, sort, reorder, merge, or invent rows. Preserve exact line sequence from top to bottom (including bed/ICU charges, doctor visits, lab investigations, scans, admission, registration, billing adjustments, nursing, surgeries, implants, consumables, vaccines, and medicines).
+- STRICTLY EXCLUDE non-billable/irrelevant lines: hospital headers/addresses/phone/email/GSTIN/PAN, patient demographics (UHID, MR No, IPD/OPD No, Age/Sex, DOA/DOD), table column headings ("S.No", "Particulars", "Qty", "Rate", "Amount"), pure section sub-headers, tax summary rows (CGST/SGST/IGST/Taxable Value), bill summary totals ("Sub-Total", "Grand Total", "Net Payable", "Advance Paid", "Balance Due", "Amount in Words"), and signatures/footers.
+- IGNORE all individual item-wise transaction dates printed next to hospital bill rows (do NOT extract or return individual item dates, and NEVER confuse printed row dates with quantities, medical codes, or billed amounts).
+- Extract only: original medical item description, medical test/treatment/medicine/vaccine/consumable name, quantity, unit rate (where available), billed amount (netAmount), discount/concession (where applicable), and negative bill adjustments (e.g. -120.00 or -0.36).
 - IMPORTANT: Keep genuine clinical tests/procedures that contain "Total", such as "Total Bilirubin", "Total Protein", "Total Cholesterol", "Total WBC/Leukocyte Count", or "Total Hip/Knee Replacement".
-- Keep full item description as printed (do NOT drop prefixes like "SURGERY FEES SCODE:..." or "OG3:2Days-PROF CHARGES"). Extract numeric qty accurately ("2Days" -> 2, "10 x 15" -> qty 10 & unitRate 15, "5 Nos" -> 5, "3 Tabs" -> 3) and netAmount ("13,000.00" -> 13000) as plain numbers.
-- For billMeta (patientName, hospitalName, billNumber, billDate) and item date/unitRate/tariffAmount/sectionName: extract ONLY if clearly printed on the bill; leave "" or 0 if not printed.`;
+- Keep full item description as printed (do NOT drop prefixes like "SURGERY FEES SCODE:..." or "OG3:2Days-PROF CHARGES" or suffixes like "GRBS-2", "GRBS-7", "GRBS-4"). Extract numeric qty accurately ("2Days" -> 2, "GRBS-7" -> qty 7, "10 x 15" -> qty 10 & unitRate 15, "5 Nos" -> 5, "3 Tabs" -> 3) and netAmount ("13,000.00" -> 13000) as plain numbers.
+- For billMeta (patientName, patientRelationship, hospitalName, billNumber, billDate formatted DD-MM-YYYY, claimType, treatmentPeriod formatted DD-MM-YYYY to DD-MM-YYYY) and unitRate/tariffAmount/sectionName: extract ONLY if clearly printed on the bill; leave "" or 0 if not printed.`;
 
 const SERVER_IRRELEVANT_EXACT_OR_PREFIX_RE =
   /^(?:(?:s\.?\s*no|sr\.?\s*no|sr\.?\s*#|serial\s*no|particulars|description|service\s*name|item\s*name|item\s*description|procedure\s*name|hsn\s*\/?\s*sac|qty|quantity|unit\s*rate|rate|amount|net\s*amount|gross\s*amount|sub[\s-]*total|subtotal|grand\s*total|gross\s*total|net\s*total|bill\s*total|total\s*(?:bill|amount|charges?|payable|claim(?:ed)?|due|discount|tax|gst|value|quantity|qty)?|net\s*(?:bill\s*)?payable|amount\s*payable|total\s*payable|balance\s*(?:due|payable|amount)?|amount\s*paid|total\s*paid|paid\s*amount|advance\s*(?:paid|received|adjusted)?|deposit\s*(?:paid|received)?|refund\s*(?:amount)?|less\s*[:\-]?\s*discount|discount\s*(?:allowed|given|amount|total)?|co[\s-]*pay(?:ment)?|patient\s*(?:share|liability|payable)|round(?:ing)?\s*off|taxable\s*(?:value|amount)|vat|service\s*tax|amount\s*in\s*words|rupees\s+.+\s+only|authorized\s*signatory|authorised\s*signatory|for\s+hospital|cashier\s*signature|patient\s*signature|thank\s*you|thanks\s*for\s*visiting|page\s+\d+\s+of\s+\d+|printed\s*(?:on|by|date))\b|(?:c|s|i|ut)?gst\b(?:\s*[@:\-]|\s*\d|\s*(?:amount|total)\b|\s*$)|e\.?\s*&?\s*o\.?\s*e\.?(?:\b|$))/i;
@@ -217,13 +218,14 @@ async function generateWithRetry(
   ai: GoogleGenAI,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>
 ) {
+  // Use only eligible free-tier Gemini models; stop immediately on 429 rate-limit without falling back to paid tiers
   const models: Array<{
     name: string;
     thinkingLevel?: ThinkingLevel;
     delays: number[];
   }> = [
-    { name: 'gemini-3.1-flash-lite', delays: [800] },
-    { name: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delays: [1200] },
+    { name: 'gemini-3.1-flash-lite', delays: [600] },
+    { name: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, delays: [] },
   ];
   let lastError: unknown;
 
@@ -245,11 +247,13 @@ async function generateWithRetry(
       } catch (err) {
         lastError = err;
         const status = extractErrorStatus(err);
+        if (status === 429) {
+          throw err; // Stop external AI immediately when free rate limit is reached
+        }
         if (status === 404) {
           break; // Try next fallback model without waiting
         }
         const isTransient =
-          status === 429 ||
           status === 503 ||
           status === 504 ||
           status === 408 ||
@@ -280,16 +284,21 @@ function mapRawItems(
     const rawQty = Number(it.qty);
     const qty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
     const rawNet = Number(it.netAmount ?? it.amount);
-    const netAmount = Number.isFinite(rawNet) ? Math.max(0, rawNet) : 0;
-    if (netAmount <= 0) continue;
+    const netAmount = Number.isFinite(rawNet) ? rawNet : 0;
+    if (netAmount === 0) continue;
 
     const rawDiscount = Number(it.discount);
     const discount = Number.isFinite(rawDiscount) && rawDiscount > 0 ? rawDiscount : 0;
     const rawAmount = Number(it.amount);
-    const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : netAmount + discount;
+    const amount =
+      Number.isFinite(rawAmount) && rawAmount !== 0
+        ? rawAmount
+        : netAmount < 0
+          ? netAmount
+          : netAmount + discount;
     const rawUnitRate = Number(it.unitRate);
     const unitRate =
-      Number.isFinite(rawUnitRate) && rawUnitRate > 0
+      Number.isFinite(rawUnitRate) && rawUnitRate !== 0
         ? rawUnitRate
         : qty > 0
           ? Number((amount / qty).toFixed(2))
@@ -301,7 +310,7 @@ function mapRawItems(
 
     mapped.push({
       billPage: pageNum,
-      date: String(it.date || '').trim(),
+      date: '',
       treatment,
       qty,
       unitRate,
@@ -513,159 +522,102 @@ export function createApp(options: CreateAppOptions = {}) {
         ocrRateWindow.set(rateKey, { count: 1, resetAt: now + 15 * 60 * 1000 });
       }
 
-      const { files, rawText, pageOffset } = req.body as {
+      const { files, rawText, anonymisedOnly } = req.body as {
         files?: UploadedFilePayload[];
         rawText?: string;
         pageOffset?: number;
+        anonymisedOnly?: boolean;
       };
 
-      if ((!files || files.length === 0) && (!rawText || !rawText.trim())) {
-        res.status(400).json({ error: 'No bill files or text provided.' });
+      // Privacy & Zero Paid API Guarantee: Never transmit raw medical bill images or PDFs to external AI APIs.
+      if (files && Array.isArray(files) && files.length > 0) {
+        res.status(403).json({
+          error:
+            'Primary OCR runs 100% locally in your browser (PDF.js + Tesseract.js). Original bill images and PDFs are never uploaded to external AI services.',
+        });
         return;
       }
 
-      if (files && (!Array.isArray(files) || files.length > 25)) {
-        res.status(400).json({ error: 'Maximum 25 bill files are allowed per extraction batch.' });
+      if (!rawText || !rawText.trim()) {
+        res.status(400).json({ error: 'No anonymised text provided for optional cleanup.' });
         return;
       }
 
-      if (rawText && String(rawText).length > 200_000) {
-        res.status(400).json({ error: 'Pasted bill text exceeds 200,000 characters limit.' });
-        return;
-      }
-
-      if (files && files.length > 0) {
-        for (const f of files) {
-          if (!f || typeof f.data !== 'string' || !f.data.trim()) {
-            res.status(400).json({ error: 'Each uploaded bill file must include valid base64 data.' });
+      // Check Administrator opt-in flag in Supabase when configured
+      const sbCtx = (req as { sbAuth?: { client?: { from: (t: string) => unknown } } }).sbAuth;
+      if (sbCtx?.client) {
+        try {
+          const cfgQuery = sbCtx.client.from('system_config') as {
+            select: (cols: string) => { eq: (k: string, v: number) => { maybeSingle: () => Promise<{ data?: { ai_assistance_enabled?: boolean } | null }> } };
+          };
+          const { data: cfgRow } = await cfgQuery.select('ai_assistance_enabled').eq('id', 1).maybeSingle();
+          if (!cfgRow || cfgRow.ai_assistance_enabled !== true) {
+            res.status(403).json({
+              error:
+                'Optional external AI assistance is disabled by Administrator settings. Local hybrid OCR handles extraction without external AI.',
+            });
             return;
           }
-          const { mimeType, base64 } = parseDataUrl(f.data, f.type);
-          const cleanMime = mimeType.toLowerCase();
-          if (!ALLOWED_OCR_MIMES.has(cleanMime)) {
-            res.status(400).json({ error: `Unsupported file type (${cleanMime}). Only JPEG, PNG, WEBP, or PDF are allowed.` });
-            return;
-          }
-          const approxBytes = Math.floor((base64.length * 3) / 4);
-          if (approxBytes <= 0 || approxBytes > 15 * 1024 * 1024) {
-            res.status(413).json({ error: 'Each bill file must be between 1 byte and 15 MB.' });
+        } catch {
+          // If column not yet migrated, require explicit client confirmation and continue safely on anonymised text only
+          if (anonymisedOnly !== true) {
+            res.status(403).json({
+              error: 'Optional external AI assistance is disabled by default.',
+            });
             return;
           }
         }
+      } else if (anonymisedOnly !== true) {
+        res.status(403).json({
+          error: 'Optional external AI assistance is disabled by default. Enable it in Admin Settings first.',
+        });
+        return;
       }
+
+      if (String(rawText).length > 80_000) {
+        res.status(400).json({ error: 'Anonymised text exceeds 80,000 characters limit.' });
+        return;
+      }
+
+      // Server-side PII scrubber before calling free-tier Gemini
+      const scrubbedText = String(rawText)
+        .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]')
+        .replace(/\b(?:\+?91[\s-]?)?[6-9]\d{9}\b/g, '[REDACTED_PHONE]')
+        .replace(/\b\d{9,16}\b/g, '[REDACTED_ID]')
+        .replace(/\b(?:ifsc|upi|a\/c|acct|account|uhid|mrn|gstin|pan)\s*[:\-]?\s*[A-Z0-9@/._-]+/gi, '[REDACTED_REF]')
+        .replace(/^\s*(?:patient\s*name|name\s*of\s*patient|employee\s*name|guardian|s\/o|w\/o|d\/o)\s*[:\-].*$/gim, '[REDACTED_PATIENT]');
 
       const ai = createGeminiClient();
       const allItems: ExtractedBillItem[] = [];
-
       const mergedMeta = {
         patientName: '',
+        patientRelationship: '',
         hospitalName: '',
         billNumber: '',
         billDate: '',
+        claimType: '',
+        treatmentPeriod: '',
       };
 
-      const mergeMeta = (meta?: Record<string, unknown>) => {
-        if (!meta) return;
-        if (!mergedMeta.patientName && typeof meta.patientName === 'string' && meta.patientName.trim()) {
-          mergedMeta.patientName = meta.patientName.trim();
-        }
-        if (!mergedMeta.hospitalName && typeof meta.hospitalName === 'string' && meta.hospitalName.trim()) {
-          mergedMeta.hospitalName = meta.hospitalName.trim();
-        }
-        if (!mergedMeta.billNumber && typeof meta.billNumber === 'string' && meta.billNumber.trim()) {
-          mergedMeta.billNumber = meta.billNumber.trim();
-        }
-        if (!mergedMeta.billDate && typeof meta.billDate === 'string' && meta.billDate.trim()) {
-          mergedMeta.billDate = meta.billDate.trim();
-        }
+      const response = await generateWithRetry(ai, {
+        contents: `Normalize and structure ONLY the clinical/billed line items from this anonymised bill text in exact serial order (no personal metadata exists or should be invented):\n\n${scrubbedText}`,
+        config: {
+          systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+          responseSchema: BILL_ITEM_SCHEMA,
+        },
+      });
+
+      const rawJson = (response.text ?? '{"items":[]}').trim();
+      const parsed = JSON.parse(rawJson) as {
+        items?: Array<Record<string, unknown>>;
       };
-
-      if (files && files.length > 0) {
-        const startPage = Math.max(1, Number(pageOffset) || 1);
-        const pageResults: Array<Omit<ExtractedBillItem, 'srNo'>[]> = new Array(files.length);
-        const pageMetas: Array<Record<string, unknown> | undefined> = new Array(files.length);
-        const concurrency = 3;
-        let nextIndex = 0;
-
-        const worker = async () => {
-          while (nextIndex < files.length) {
-            const idx = nextIndex++;
-            const file = files[idx];
-            const pageNum = startPage + idx;
-            const { mimeType, base64 } = parseDataUrl(file.data, file.type);
-
-            const response = await generateWithRetry(ai, {
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType,
-                      data: base64,
-                    },
-                  },
-                  {
-                    text: `Extract every billed line item and printed bill header metadata (only if clearly visible) from Page ${pageNum} (${file.name}) in exact top-to-bottom serial order.`,
-                  },
-                ],
-              },
-              config: {
-                systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
-                responseMimeType: 'application/json',
-                responseSchema: BILL_ITEM_SCHEMA,
-              },
-            });
-
-            const rawJson = (response.text ?? '{"items":[]}').trim();
-            const parsed = JSON.parse(rawJson) as {
-              billMeta?: Record<string, unknown>;
-              items?: Array<Record<string, unknown>>;
-            };
-            pageMetas[idx] = parsed.billMeta;
-            const pageItems = Array.isArray(parsed.items) ? parsed.items : [];
-            pageResults[idx] = mapRawItems(pageItems, pageNum);
-          }
-        };
-
-        await Promise.all(
-          Array.from({ length: Math.min(concurrency, files.length) }, () => worker())
-        );
-
-        for (const meta of pageMetas) {
-          mergeMeta(meta);
-        }
-
-        for (const pageItems of pageResults) {
-          if (!pageItems) continue;
-          for (const item of pageItems) {
-            allItems.push({
-              srNo: allItems.length + 1,
-              ...item,
-            });
-          }
-        }
-      } else if (rawText && rawText.trim()) {
-        const response = await generateWithRetry(ai, {
-          contents: `Extract every line item from this pasted medical bill text in exact serial order:\n\n${rawText}`,
-          config: {
-            systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
-            responseMimeType: 'application/json',
-            responseSchema: BILL_ITEM_SCHEMA,
-          },
+      const items = Array.isArray(parsed.items) ? parsed.items : [];
+      for (const item of mapRawItems(items, 1)) {
+        allItems.push({
+          srNo: allItems.length + 1,
+          ...item,
         });
-
-        const rawJson = (response.text ?? '{"items":[]}').trim();
-        const parsed = JSON.parse(rawJson) as {
-          billMeta?: Record<string, unknown>;
-          items?: Array<Record<string, unknown>>;
-        };
-        mergeMeta(parsed.billMeta);
-        const items = Array.isArray(parsed.items) ? parsed.items : [];
-        for (const item of mapRawItems(items, 1)) {
-          allItems.push({
-            srNo: allItems.length + 1,
-            ...item,
-          });
-        }
       }
 
       res.json({ items: allItems, billMeta: mergedMeta, elapsedMs: Date.now() - startedAt });

@@ -105,7 +105,7 @@ export interface CghsSuggestedMatch {
 export interface OtherChargeItem {
   id: string;
   billPage: number;
-  date: string;
+  date?: string;
   treatment: string;
   sectionName?: string;
   chargeNature: 'administrative' | 'billing_adjustment';
@@ -145,12 +145,27 @@ export interface SectionReconciliation {
   itemCount: number;
 }
 
+export type AuditClassification =
+  | 'CGHS_PROCEDURE'
+  | 'MEDICINE'
+  | 'VACCINE'
+  | 'CONSUMABLE'
+  | 'INCLUDED_IN_PACKAGE'
+  | 'NON_ADMISSIBLE'
+  | 'MANUAL_VERIFICATION'
+  | 'BILL_ADJUSTMENT';
+
 export type AuditEntryStatus =
   | 'Matched'
   | 'Not Found'
   | 'Pending'
   | 'Unlisted'
-  | 'Medicine Allowed';
+  | 'Medicine Allowed'
+  | 'Vaccine Allowed'
+  | 'Consumable Allowed'
+  | 'Included in Package'
+  | 'Non-Admissible'
+  | 'Bill Adjustment';
 
 export interface PreviousCghsMatchSnapshot {
   cghsCode: string;
@@ -164,11 +179,27 @@ export interface PreviousCghsMatchSnapshot {
   reviewReason?: string;
 }
 
+export type VerificationTier = 'verified' | 'review_required' | 'unreadable';
+
+export interface MedicalSynonym {
+  id: string;
+  originalDescription: string;
+  normalizedDescription: string;
+  cghsProcedureName: string;
+  cghsCode: string;
+  itemCategory: AuditClassification | 'CGHS';
+  verificationStatus: 'approved' | 'revoked';
+  approvedBy: string;
+  approvalTimestamp: string;
+}
+
 export interface AuditEntry {
   srNo: number;
   billPage?: number;
-  date: string;
+  date?: string;
+  dateMissing?: boolean;
   treatment: string;
+  rawTreatment?: string;
   cghsName: string;
   qty: number;
   billedRate: number;
@@ -180,9 +211,15 @@ export interface AuditEntry {
   confidence: string;
   ocrConfidence?: number;
   ocrUncertain?: boolean;
+  ocrVerificationStatus?: VerificationTier;
+  ocrVerificationReasons?: string[];
+  ocrMathMismatch?: boolean;
+  matchedViaSynonym?: boolean;
   status: AuditEntryStatus;
   remarks: string;
-  classification?: 'CGHS' | 'MEDICINE';
+  classification?: AuditClassification | 'CGHS';
+  packageCoveredBy?: string;
+  cghsOmReference?: string;
   is_medicine_allowed?: boolean;
   isMedicineAllowed?: boolean;
   medicine_approved_amount?: number;
@@ -208,20 +245,35 @@ export interface BillRecord {
   userId?: string;
   billRef: string;
   empName: string;
+  empRank?: string;
+  patientName?: string;
+  patientRelationship?: string;
   cisfNo: string;
   hospital: string;
+  hospitalBillNo?: string;
+  hospitalBillDate?: string;
+  treatmentPeriod?: string;
+  claimType?: 'IPD' | 'OPD' | '';
   city: string;
   cityClass: string;
   tier: string;
   facility: string;
   ward: string;
   basicPay: number;
+  cghsRateEffectiveDate?: string;
   entries: AuditEntry[];
+  grossBilledAmount?: number;
+  billAdjustmentsAmount?: number;
   totalBilled: number;
   totalPayable: number;
   totalDeduction: number;
   cghsMatchedAmount?: number;
   medicineAllowedAmount?: number;
+  consumablesAllowedAmount?: number;
+  includedInPackageAmount?: number;
+  nonAdmissibleAmount?: number;
+  pendingVerificationAmount?: number;
+  cghsCeilingDeduction?: number;
   totalAdmissibleAmount?: number;
   status: 'Finalized' | 'Draft';
   auditDate: string;
@@ -256,6 +308,8 @@ export interface ImportHistoryEntry {
 }
 
 export interface SystemConfig {
+  ocrMode?: 'local' | 'optional_ai';
+  aiAssistanceEnabled?: boolean;
   aiProvider?: 'gemini' | 'openai';
   openaiKey: string;
   openaiModel: string;

@@ -4,6 +4,7 @@ import {
   CghsRate,
   ImportHistoryEntry,
   LoginHistoryEntry,
+  MedicalSynonym,
   SystemConfig,
   User,
   UserRole,
@@ -12,6 +13,8 @@ import {
 import { hashPasswordSync } from './crypto';
 
 export const DEFAULT_CONFIG: SystemConfig = {
+  ocrMode: 'local',
+  aiAssistanceEnabled: false,
   aiProvider: 'gemini',
   openaiKey: '',
   openaiModel: 'gpt-4o',
@@ -44,6 +47,7 @@ export interface PersistedState {
   users: User[];
   bills: BillRecord[];
   cghsMaster: CghsRate[];
+  medicalSynonyms: MedicalSynonym[];
   config: SystemConfig;
   auditLog: AuditLogEntry[];
   loginHistory: LoginHistoryEntry[];
@@ -80,6 +84,7 @@ export function loadPersistedState(): PersistedState {
       users: [],
       bills: [],
       cghsMaster: [],
+      medicalSynonyms: [],
       config: { ...DEFAULT_CONFIG },
       auditLog: [],
       loginHistory: [],
@@ -181,6 +186,7 @@ export function loadPersistedState(): PersistedState {
     users,
     bills: safeParse<BillRecord[]>('cghs_bills', []),
     cghsMaster: safeParse<CghsRate[]>('cghs_master', []),
+    medicalSynonyms: safeParse<MedicalSynonym[]>('cghs_medicalSynonyms', []),
     config: sanitizedConfig,
     auditLog: safeParse<AuditLogEntry[]>('cghs_auditLog', []),
     loginHistory: safeParse<LoginHistoryEntry[]>('cghs_loginHistory', []),
@@ -203,6 +209,8 @@ export function savePersistedState(state: Partial<PersistedState>): void {
     }
     if (state.cghsMaster !== undefined)
       localStorage.setItem('cghs_master', JSON.stringify(state.cghsMaster));
+    if (state.medicalSynonyms !== undefined)
+      localStorage.setItem('cghs_medicalSynonyms', JSON.stringify(state.medicalSynonyms));
     if (state.config !== undefined) localStorage.setItem('cghs_config', JSON.stringify(state.config));
     if (state.auditLog !== undefined)
       localStorage.setItem('cghs_auditLog', JSON.stringify(state.auditLog));

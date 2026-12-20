@@ -11,6 +11,7 @@ import type {
 import {
   DATE_TOKEN_RE,
   evaluateLineRelevance,
+  normalizeBillDate,
   parseRawBillTextToStructured,
   structureAndValidateExtractedRows,
   type CandidateExtractedRow,
@@ -30,9 +31,12 @@ export type OcrStageLabel =
 
 export interface LocalBillMeta {
   patientName?: string;
+  patientRelationship?: string;
   hospitalName?: string;
   billNumber?: string;
   billDate?: string;
+  claimType?: 'IPD' | 'OPD' | '';
+  treatmentPeriod?: string;
 }
 
 export interface DetectedTableRegion {
@@ -42,6 +46,14 @@ export interface DetectedTableRegion {
   headerRowText?: string;
   columnsDetected: string[];
   skewCorrectedDeg?: number;
+}
+
+export interface PageQualityInfo {
+  page: number;
+  blurVariance: number;
+  isBlurry: boolean;
+  rotatedDeg: number;
+  skewAngleDeg: number;
 }
 
 export interface LocalOcrResult {
@@ -57,6 +69,7 @@ export interface LocalOcrResult {
   rawText: string;
   languagesUsed: string;
   uncertainCount: number;
+  pageQuality?: PageQualityInfo[];
 }
 
 export interface PositionedWord {
@@ -474,9 +487,203 @@ async function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
+/**
+ * Computes discrete Laplacian variance on grayscale pixels to detect blurry camera captures.
+ */
+export function computeGrayBlurVariance(
+  gray: Uint8Array,
+  width: number,
+  height: number
+): { blurVariance: number; isBlurry: boolean } {
+  const step = Math.max(1, Math.floor(Math.max(width, height) / 480));
+  const w = Math.max(16, Math.floor(width / step));
+  const h = Math.max(16, Math.floor(height / step));
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let y = 1; y < h - 1; y++) {
+    const sy = y * step;
+    for (let x = 1; x < w - 1; x++) {
+      const sx = x * step;
+      const idx = sy * width + sx;
+      const lap =
+        gray[idx - step * width] +
+        gray[idx + step * width] +
+        gray[idx - step] +
+        gray[idx + step] -
+        4 * gray[idx];
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (count === 0) return { blurVariance: 100, isBlurry: false };
+  const mean = sum / count;
+  const variance = Math.max(0, sumSq / count - mean * mean);
+  return {
+    blurVariance: Number(variance.toFixed(1)),
+    isBlurry: variance < 28,
+  };
+}
+
+/**
+ * Compares horizontal vs vertical dark-ink projection energy to detect 90°/270° rotated phone scans.
+ */
+function hasStrongVerticalTextOrientation(
+  gray: Uint8Array,
+  width: number,
+  height: number
+): boolean {
+  const step = Math.max(2, Math.floor(Math.max(width, height) / 360));
+  const dw = Math.floor(width / step);
+  const dh = Math.floor(height / step);
+  if (dw < 24 || dh < 24) return false;
+
+  const rowInk = new Float64Array(dh);
+  const colInk = new Float64Array(dw);
+  for (let y = 0; y < dh; y++) {
+    const sy = y * step;
+    for (let x = 0; x < dw; x++) {
+      if (gray[sy * width + x * step] < 165) {
+        rowInk[y] += 1;
+        colInk[x] += 1;
+      }
+    }
+  }
+
+  const variance = (arr: Float64Array) => {
+    let s = 0;
+    for (let i = 0; i < arr.length; i++) s += arr[i];
+    const m = s / arr.length;
+    let v = 0;
+    for (let i = 0; i < arr.length; i++) v += (arr[i] - m) * (arr[i] - m);
+    return v / arr.length;
+  };
+
+  const hVar = variance(rowInk);
+  const vVar = variance(colInk);
+  return vVar > hVar * 1.35;
+}
+
+function rotateCanvasQuarterTurns(
+  src: HTMLCanvasElement,
+  angleDeg: 0 | 90 | 180 | 270
+): HTMLCanvasElement {
+  if (angleDeg === 0) return src;
+  const turns = Math.round(angleDeg / 90) % 4;
+  const out = document.createElement('canvas');
+  out.width = turns % 2 === 1 ? src.height : src.width;
+  out.height = turns % 2 === 1 ? src.width : src.height;
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return src;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.save();
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate((turns * Math.PI) / 2);
+  ctx.drawImage(src, -src.width / 2, -src.height / 2);
+  ctx.restore();
+  return out;
+}
+
+function makeDownscaledProbeCanvas(
+  src: HTMLCanvasElement,
+  angleDeg: 0 | 90 | 180 | 270,
+  maxDim = 860
+): HTMLCanvasElement {
+  const turns = Math.round(angleDeg / 90) % 4;
+  const rotW = turns % 2 === 1 ? src.height : src.width;
+  const rotH = turns % 2 === 1 ? src.width : src.height;
+  const scale = Math.min(1, maxDim / Math.max(rotW, rotH));
+  const outW = Math.max(80, Math.round(rotW * scale));
+  const outH = Math.max(80, Math.round(rotH * scale));
+  const c = document.createElement('canvas');
+  c.width = outW;
+  c.height = outH;
+  const ctx = c.getContext('2d');
+  if (!ctx) return c;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.save();
+  ctx.translate(outW / 2, outH / 2);
+  ctx.rotate((turns * Math.PI) / 2);
+  ctx.drawImage(src, -(src.width * scale) / 2, -(src.height * scale) / 2, src.width * scale, src.height * scale);
+  ctx.restore();
+  return c;
+}
+
+function scoreRecognizedProbeText(page: Page): number {
+  const words = collectWordsFromPage(page);
+  if (words.length === 0) return 0;
+  let score = 0;
+  for (const w of words) {
+    const clean = w.text.replace(/[^a-zA-Z0-9.]/g, '');
+    if (clean.length >= 2 && w.confidence >= 45) {
+      score += w.confidence * (/[a-zA-Z]{2,}/.test(clean) ? 1.4 : 1.0);
+    }
+  }
+  return score;
+}
+
+async function detectAndRotateCanvasIfNeeded(
+  canvas: HTMLCanvasElement,
+  worker: Worker
+): Promise<{ canvas: HTMLCanvasElement; rotatedDeg: 0 | 90 | 180 | 270 }> {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { canvas, rotatedDeg: 0 };
+  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const gray = toGrayscale(imgData.data, canvas.width, canvas.height);
+  const verticalDominant = hasStrongVerticalTextOrientation(gray, canvas.width, canvas.height);
+
+  const candidates: Array<0 | 90 | 180 | 270> = verticalDominant ? [90, 270] : [0, 180];
+
+  // Fast exit: test primary orientation first; if strong upright text is recognized cleanly, skip second probe
+  const firstProbe = makeDownscaledProbeCanvas(canvas, candidates[0]);
+  let firstScore = 0;
+  try {
+    const res0 = await worker.recognize(firstProbe, {}, { blocks: true, text: false });
+    firstScore = scoreRecognizedProbeText(res0.data);
+    const words0 = collectWordsFromPage(res0.data);
+    const meanConf0 =
+      words0.length > 0 ? words0.reduce((s, w) => s + w.confidence, 0) / words0.length : 0;
+    if (!verticalDominant && words0.length >= 12 && meanConf0 >= 76) {
+      return { canvas, rotatedDeg: 0 };
+    }
+  } finally {
+    releaseCanvas(firstProbe);
+  }
+
+  let bestAngle: 0 | 90 | 180 | 270 = candidates[0];
+  let bestScore = firstScore;
+
+  const secondProbe = makeDownscaledProbeCanvas(canvas, candidates[1]);
+  try {
+    const res1 = await worker.recognize(secondProbe, {}, { blocks: true, text: false });
+    const secondScore = scoreRecognizedProbeText(res1.data);
+    if (secondScore > bestScore * 1.15) {
+      bestScore = secondScore;
+      bestAngle = candidates[1];
+    }
+  } finally {
+    releaseCanvas(secondProbe);
+  }
+
+  if (bestAngle === 0) return { canvas, rotatedDeg: 0 };
+  const rotated = rotateCanvasQuarterTurns(canvas, bestAngle);
+  if (rotated !== canvas) releaseCanvas(canvas);
+  return { canvas: rotated, rotatedDeg: bestAngle };
+}
+
 async function renderOcrEnhancedCanvas(
-  file: UploadedBillFile
-): Promise<{ canvas: HTMLCanvasElement; skewAngleDeg: number }> {
+  file: UploadedBillFile,
+  worker?: Worker | null
+): Promise<{
+  canvas: HTMLCanvasElement;
+  skewAngleDeg: number;
+  rotatedDeg: number;
+  blurVariance: number;
+  isBlurry: boolean;
+}> {
   const img = await loadImageElement(file.data);
   const srcW = img.naturalWidth || img.width || 1200;
   const srcH = img.naturalHeight || img.height || 1600;
@@ -494,7 +701,7 @@ async function renderOcrEnhancedCanvas(
   const outW = Math.max(120, Math.round(srcW * scale));
   const outH = Math.max(120, Math.round(srcH * scale));
 
-  const canvas = document.createElement('canvas');
+  let canvas = document.createElement('canvas');
   canvas.width = outW;
   canvas.height = outH;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -506,14 +713,33 @@ async function renderOcrEnhancedCanvas(
   ctx.fillRect(0, 0, outW, outH);
   ctx.drawImage(img, 0, 0, outW, outH);
 
-  const imgData = ctx.getImageData(0, 0, outW, outH);
+  // Measure blur on original image before enhancement
+  const rawImgData = ctx.getImageData(0, 0, outW, outH);
+  const rawGray = toGrayscale(rawImgData.data, outW, outH);
+  const blurMetrics = computeGrayBlurVariance(rawGray, outW, outH);
+
+  // Auto-detect coarse orientation (0/90/180/270) before skew correction & OCR
+  let rotatedDeg = 0;
+  if (worker) {
+    const orient = await detectAndRotateCanvasIfNeeded(canvas, worker);
+    canvas = orient.canvas;
+    rotatedDeg = orient.rotatedDeg;
+  }
+
+  const curCtx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!curCtx) {
+    return { canvas, skewAngleDeg: 0, rotatedDeg, ...blurMetrics };
+  }
+  const cw = canvas.width;
+  const ch = canvas.height;
+  const imgData = curCtx.getImageData(0, 0, cw, ch);
   const { buffer, skewAngleDeg } = preprocessDocumentBuffer(
-    { width: outW, height: outH, data: imgData.data },
+    { width: cw, height: ch, data: imgData.data },
     { deskew: true, adaptiveBinary: false }
   );
   imgData.data.set(buffer.data);
-  ctx.putImageData(imgData, 0, 0);
-  return { canvas, skewAngleDeg };
+  curCtx.putImageData(imgData, 0, 0);
+  return { canvas, skewAngleDeg, rotatedDeg, ...blurMetrics };
 }
 
 function cropAndThresholdCanvasRegion(
@@ -785,14 +1011,26 @@ function normalizeNumericToken(raw: string): string {
 }
 
 function extractNumericToken(raw: string): number | null {
-  const normalized = normalizeNumericToken(raw);
+  let s = String(raw || '').trim();
+  if (!s) return null;
+  let isNeg = false;
+  if (/^\((.+)\)$/.test(s)) {
+    isNeg = true;
+    s = s.slice(1, -1).trim();
+  }
+  if (s.startsWith('-')) {
+    isNeg = true;
+    s = s.slice(1).trim();
+  }
+  const normalized = normalizeNumericToken(s);
   const cleaned = normalized
     .replace(/[₹Rs.\s]/gi, (m) => (m === '.' ? '.' : ''))
     .replace(/,(?=\d{2,3}(?:,|\b|\.))/g, '')
     .replace(/,/g, '');
   if (!/^\d+(?:\.\d{1,2})?$/.test(cleaned)) return null;
   const val = parseFloat(cleaned);
-  return Number.isFinite(val) ? val : null;
+  if (!Number.isFinite(val)) return null;
+  return isNeg ? -val : val;
 }
 
 function extractDateToken(raw: string, inDateColumn = false): string | null {
@@ -834,7 +1072,9 @@ function extractDateToken(raw: string, inDateColumn = false): string | null {
 
 function extractBillHeaderMeta(lines: ReconstructedLine[]): LocalBillMeta {
   const meta: LocalBillMeta = {};
-  const topLines = lines.slice(0, Math.min(28, lines.length));
+  const topLines = lines.slice(0, Math.min(30, lines.length));
+  let doa = '';
+  let dod = '';
 
   for (const line of topLines) {
     const t = line.text;
@@ -859,6 +1099,12 @@ function extractBillHeaderMeta(lines: ReconstructedLine[]): LocalBillMeta {
           .trim();
       }
     }
+    if (!meta.patientRelationship) {
+      const relM = t.match(/\b(?:relationship|relation)\s*[:\-–]\s*(Self|Wife|Husband|Spouse|Son|Daughter|Father|Mother|Dependent)\b/i);
+      if (relM) {
+        meta.patientRelationship = relM[1];
+      }
+    }
     if (!meta.billNumber) {
       const m = t.match(
         /\b(?:bill|invoice|receipt)\s*(?:no|number|#)\.?\s*[:\-–]?\s*([A-Za-z0-9/-]{3,35})/i
@@ -869,12 +1115,32 @@ function extractBillHeaderMeta(lines: ReconstructedLine[]): LocalBillMeta {
     }
     if (!meta.billDate) {
       const m = t.match(
-        /\b(?:bill\s*date|date|dt)\s*[:\-–]?\s*(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2})/i
+        /\b(?:bill\s*date|date|dt)\s*[:\-–]?\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i
       );
       if (m) {
-        meta.billDate = m[1].trim();
+        meta.billDate = normalizeBillDate(m[1].trim(), '');
       }
     }
+    if (!meta.claimType) {
+      if (/\b(?:ipd|inpatient|admission\s*date|date\s*of\s*admission|room\s*rent)\b/i.test(t)) {
+        meta.claimType = 'IPD';
+      } else if (/\b(?:opd|outpatient)\b/i.test(t)) {
+        meta.claimType = 'OPD';
+      }
+    }
+    if (!doa) {
+      const dm = t.match(/\b(?:d\.?o\.?a|admission\s*date|date\s*of\s*admission)\s*[:\-–]?\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i);
+      if (dm) doa = normalizeBillDate(dm[1], '');
+    }
+    if (!dod) {
+      const dm = t.match(/\b(?:d\.?o\.?d|discharge\s*date|date\s*of\s*discharge)\s*[:\-–]?\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})/i);
+      if (dm) dod = normalizeBillDate(dm[1], '');
+    }
+  }
+  if (doa && dod) {
+    meta.treatmentPeriod = `${doa} to ${dod}`;
+  } else if (doa) {
+    meta.treatmentPeriod = doa;
   }
   return meta;
 }
@@ -1357,7 +1623,7 @@ export function buildCandidatesFromTableRows(
         const item = parsed.medicalEntries[0] || parsed.otherCharges[0];
         candidates.push({
           billPage: pageNumber,
-          date: rowDate || item.date,
+          date: '',
           treatment: cleanDescriptionPrefix(item.treatment),
           rawText: rowText,
           explicitQty: item.qty,
@@ -1521,14 +1787,15 @@ export function buildCandidatesFromTableRows(
       }
     }
 
-    if (!description || !hasMeaningfulDescWord || amountVal === null || amountVal <= 0) {
+    const isNegAdjustmentRow = amountVal !== null && amountVal < 0;
+    if (!description || !hasMeaningfulDescWord || amountVal === null || (amountVal <= 0 && !isNegAdjustmentRow)) {
       // Discard stray 2-letter stamp specks that carry no genuine item name
       if (!hasMeaningfulDescWord && !rowDate) {
         continue;
       }
       candidates.push({
         billPage: pageNumber,
-        date: rowDate,
+        date: '',
         treatment: description || rowText,
         rawText: rowText,
         billedAmount: amountVal ?? 0,
@@ -1599,7 +1866,7 @@ export function buildCandidatesFromTableRows(
 
     candidates.push({
       billPage: pageNumber,
-      date: rowDate,
+      date: '',
       treatment: description,
       rawText: rowText,
       explicitQty: explicitQtyVal,
@@ -1855,7 +2122,7 @@ export function parseRowIntoAuditEntry(
   return {
     srNo: 1,
     billPage: pageNumber,
-    date: itemDate,
+    date: '',
     treatment,
     cghsName: '',
     qty: qty > 0 ? qty : 1,
@@ -1876,9 +2143,185 @@ export function parseRowIntoAuditEntry(
 // 3. BROWSER-LOCAL TESSERACT OCR + MISSING SECTION RECOVERY
 // ---------------------------------------------------------------------------
 
+export async function createLocalOcrWorker(): Promise<Worker> {
+  const workerOpts = {
+    workerPath: '/tesseract/worker.min.js',
+    corePath: '/tesseract',
+    langPath: '/tesseract',
+    gzip: true,
+  };
+  const worker = await createWorker('eng', undefined, workerOpts);
+  await worker.setParameters({
+    tessedit_pageseg_mode: PSM.AUTO,
+    preserve_interword_spaces: '1',
+  });
+  return worker;
+}
+
+export interface SingleCanvasOcrOutput {
+  candidates: CandidateExtractedRow[];
+  printedSectionTotals: PrintedSectionTotal[];
+  region: DetectedTableRegion;
+  meta: LocalBillMeta;
+  rawText: string;
+}
+
+/**
+ * Recognizes a preprocessed or rendered HTMLCanvasElement using an existing local Tesseract Web Worker,
+ * applies coordinate-based visual row/column reconstruction, and re-OCRs mismatched sections adaptively.
+ */
+export async function ocrCanvasWithWorker(
+  worker: Worker,
+  canvas: HTMLCanvasElement,
+  pageNum: number,
+  skewAngleDeg = 0,
+  options: {
+    signal?: AbortSignal;
+    onProgress?: (stage: OcrStageLabel, detail?: string) => void;
+  } = {}
+): Promise<SingleCanvasOcrOutput> {
+  const { signal, onProgress } = options;
+  if (signal?.aborted) {
+    throw new DOMException('Scan cancelled', 'AbortError');
+  }
+
+  const canvasWidth = canvas.width || 1800;
+  const canvasHeight = canvas.height || 2400;
+
+  onProgress?.('Recognizing Text', `Extracting bounding boxes on Page ${pageNum}...`);
+  const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true, tsv: true });
+
+  onProgress?.('Structuring Bill Items', `Detecting table & columns on Page ${pageNum}...`);
+  const parsedPage = parseStructuredOcrPage(
+    data,
+    pageNum,
+    canvasWidth,
+    canvasHeight,
+    skewAngleDeg
+  );
+
+  const preCheck = structureAndValidateExtractedRows({
+    candidates: parsedPage.candidates,
+    printedSectionTotals: parsedPage.printedSectionTotals,
+    rawPageTexts: [data.text || ''],
+    pageCount: 1,
+  });
+
+  let finalCandidates = parsedPage.candidates;
+  let finalSectionTotals = parsedPage.printedSectionTotals;
+
+  const incompleteSections = preCheck.sectionReconciliations.filter((s) => !s.matched);
+  if (incompleteSections.length > 0 && canvas) {
+    onProgress?.(
+      'Recovering Missing Rows',
+      `Re-scanning ${incompleteSections.length} section(s) on Page ${pageNum} with adaptive thresholding...`
+    );
+
+    for (const secRec of incompleteSections) {
+      if (signal?.aborted) {
+        throw new DOMException('Scan cancelled', 'AbortError');
+      }
+      const secNameUpper = secRec.sectionName.toUpperCase();
+      const secHeaderRow = parsedPage.tableRows.find(
+        (r) => r.text.toUpperCase().includes(secNameUpper)
+      );
+      if (!secHeaderRow) continue;
+      const secHeaderIdx = parsedPage.tableRows.indexOf(secHeaderRow);
+      let nextBoundaryRow: ReconstructedLine | undefined;
+      for (let k = secHeaderIdx + 1; k < parsedPage.tableRows.length; k++) {
+        const rel = evaluateLineRelevance(parsedPage.tableRows[k].text);
+        if (rel.isSectionTotal || rel.sectionHeading) {
+          nextBoundaryRow = parsedPage.tableRows[k];
+          if (rel.isSectionTotal) break;
+        }
+      }
+      const stripY0 = Math.max(0, secHeaderRow.y0 - 20);
+      const stripY1 = Math.min(
+        canvasHeight,
+        (nextBoundaryRow ? nextBoundaryRow.y1 : parsedPage.region.endY) + 25
+      );
+
+      let stripCanvas: HTMLCanvasElement | null = null;
+      try {
+        stripCanvas = cropAndThresholdCanvasRegion(canvas, stripY0, stripY1);
+        await worker.setParameters({
+          tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+          preserve_interword_spaces: '1',
+        });
+        const stripRes = await worker.recognize(stripCanvas, {}, { blocks: true, text: true });
+        const stripRows = reconstructVisualRows(stripRes.data);
+        const scaleUsed = (stripCanvas.width || canvasWidth) / Math.max(1, canvasWidth);
+        const mappedRows = stripRows.map((sr) => ({
+          ...sr,
+          y0: sr.y0 / scaleUsed + stripY0,
+          y1: sr.y1 / scaleUsed + stripY0,
+          cy: sr.cy / scaleUsed + stripY0,
+          words: sr.words.map((w) => ({
+            ...w,
+            x0: w.x0 / scaleUsed,
+            x1: w.x1 / scaleUsed,
+            cx: w.cx / scaleUsed,
+            y0: w.y0 / scaleUsed + stripY0,
+            y1: w.y1 / scaleUsed + stripY0,
+            cy: w.cy / scaleUsed + stripY0,
+          })),
+        }));
+        const recovered = buildCandidatesFromTableRows(
+          mappedRows,
+          parsedPage.layout,
+          pageNum,
+          canvasWidth
+        );
+        const recCheck = structureAndValidateExtractedRows({
+          candidates: recovered.candidates,
+          printedSectionTotals: recovered.printedSectionTotals,
+          rawPageTexts: [stripRes.data.text || ''],
+        });
+        const recoveredSecSum =
+          recCheck.medicalEntries.reduce((acc, item) => acc + (Number(item.billedAmount) || 0), 0) +
+          recCheck.otherCharges.reduce((acc, item) => acc + (Number(item.billedAmount) || 0), 0);
+
+        if (Math.abs(secRec.printedTotal - recoveredSecSum) < Math.abs(secRec.difference)) {
+          const before = finalCandidates.filter(
+            (c) => (c.sectionName || '').toUpperCase() !== secNameUpper
+          );
+          const recoveredTagged = recovered.candidates.map((c) => ({
+            ...c,
+            sectionName: secRec.sectionName,
+          }));
+          finalCandidates = [...before, ...recoveredTagged].sort(
+            (a, b) => (a.sourceCoords?.y0 ?? 0) - (b.sourceCoords?.y0 ?? 0)
+          );
+          if (recovered.printedSectionTotals.length > 0) {
+            finalSectionTotals = finalSectionTotals.filter(
+              (st) => st.sectionName.toUpperCase() !== secNameUpper
+            );
+            finalSectionTotals.push(...recovered.printedSectionTotals);
+          }
+        }
+      } finally {
+        releaseCanvas(stripCanvas);
+        stripCanvas = null;
+        await worker.setParameters({
+          tessedit_pageseg_mode: PSM.AUTO,
+          preserve_interword_spaces: '1',
+        });
+      }
+    }
+  }
+
+  return {
+    candidates: finalCandidates,
+    printedSectionTotals: finalSectionTotals,
+    region: parsedPage.region,
+    meta: parsedPage.meta,
+    rawText: data.text || '',
+  };
+}
+
 /**
  * Runs 100% browser-local OCR using Tesseract.js v7 WASM + Web Worker.
- * Uses deskewing + illumination/watermark suppression + coordinate-based column parsing
+ * Uses auto-orientation + deskewing + illumination/watermark suppression + coordinate-based column parsing
  * + section total reconciliation & targeted region re-OCR recovery.
  * Strictly zero image data leaves the browser.
  */
@@ -1896,30 +2339,20 @@ export async function runLocalOcrOnFiles(
     throw new Error('No camera/bill image pages available for local browser OCR.');
   }
 
-  onProgress?.('Preparing Image', 'Initializing structured browser OCR engine...');
+  onProgress?.('Preparing Image', 'Loading local browser OCR engine (offline WASM)...');
 
   let worker: Worker | null = null;
-  // Use clean English model by default to prevent Devanagari hallucination over watermarks/stamps
   const languagesUsed = 'eng';
 
-  const workerOpts = {
-    workerPath: '/tesseract/worker.min.js',
-    corePath: '/tesseract',
-    gzip: true,
-  };
-
   try {
-    worker = await createWorker('eng', undefined, workerOpts);
-    await worker.setParameters({
-      tessedit_pageseg_mode: PSM.AUTO,
-      preserve_interword_spaces: '1',
-    });
+    worker = await createLocalOcrWorker();
 
     const allCandidates: CandidateExtractedRow[] = [];
     const allSectionTotals: PrintedSectionTotal[] = [];
     const detectedRegions: DetectedTableRegion[] = [];
     const combinedMeta: LocalBillMeta = {};
     const pageTexts: string[] = [];
+    const pageQuality: PageQualityInfo[] = [];
 
     for (let i = 0; i < imageFiles.length; i++) {
       if (signal?.aborted) {
@@ -1931,166 +2364,46 @@ export async function runLocalOcrOnFiles(
       try {
         onProgress?.(
           'Enhancing Document',
-          `Deskewing & clearing shadows/watermarks on Page ${i + 1} of ${imageFiles.length}...`
+          `Auto-orienting, deskewing & enhancing Page ${i + 1} of ${imageFiles.length}...`
         );
-        const rendered = await renderOcrEnhancedCanvas(imageFiles[i]);
+        const rendered = await renderOcrEnhancedCanvas(imageFiles[i], worker);
         canvas = rendered.canvas;
-        const canvasWidth = canvas.width || 1800;
-        const canvasHeight = canvas.height || 2400;
 
-        if (signal?.aborted) {
-          throw new DOMException('Scan cancelled', 'AbortError');
-        }
+        pageQuality.push({
+          page: pageNum,
+          blurVariance: rendered.blurVariance,
+          isBlurry: rendered.isBlurry,
+          rotatedDeg: rendered.rotatedDeg,
+          skewAngleDeg: rendered.skewAngleDeg,
+        });
 
         onProgress?.(
           `Extracting Page ${i + 1} of ${imageFiles.length}`,
-          `Running position-aware OCR (${languagesUsed.toUpperCase()})...`
+          `Running local OCR (${languagesUsed.toUpperCase()})...`
         );
-        onProgress?.('Recognizing Text', `Extracting bounding boxes on Page ${i + 1}...`);
 
-        const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true, tsv: true });
-        pageTexts.push(data.text || '');
-
-        onProgress?.('Structuring Bill Items', `Detecting table & columns on Page ${i + 1}...`);
-        const parsedPage = parseStructuredOcrPage(
-          data,
-          pageNum,
-          canvasWidth,
-          canvasHeight,
-          rendered.skewAngleDeg
-        );
-        detectedRegions.push(parsedPage.region);
-
-        if (!combinedMeta.hospitalName && parsedPage.meta.hospitalName) {
-          combinedMeta.hospitalName = parsedPage.meta.hospitalName;
-        }
-        if (!combinedMeta.patientName && parsedPage.meta.patientName) {
-          combinedMeta.patientName = parsedPage.meta.patientName;
-        }
-        if (!combinedMeta.billNumber && parsedPage.meta.billNumber) {
-          combinedMeta.billNumber = parsedPage.meta.billNumber;
-        }
-        if (!combinedMeta.billDate && parsedPage.meta.billDate) {
-          combinedMeta.billDate = parsedPage.meta.billDate;
-        }
-
-        // Check section totals on this page; if any section has mismatch, re-OCR that exact vertical strip
-        const preCheck = structureAndValidateExtractedRows({
-          candidates: parsedPage.candidates,
-          printedSectionTotals: parsedPage.printedSectionTotals,
-          rawPageTexts: [data.text || ''],
-          pageCount: 1,
+        const pageOut = await ocrCanvasWithWorker(worker, canvas, pageNum, rendered.skewAngleDeg, {
+          signal,
+          onProgress,
         });
+        pageTexts.push(pageOut.rawText);
+        detectedRegions.push(pageOut.region);
 
-        let finalCandidates = parsedPage.candidates;
-        let finalSectionTotals = parsedPage.printedSectionTotals;
-
-        const incompleteSections = preCheck.sectionReconciliations.filter((s) => !s.matched);
-        if (incompleteSections.length > 0 && canvas) {
-          onProgress?.(
-            'Recovering Missing Rows',
-            `Re-scanning ${incompleteSections.length} section(s) with adaptive thresholding...`
-          );
-
-          for (const secRec of incompleteSections) {
-            const secNameUpper = secRec.sectionName.toUpperCase();
-            // Find Y-band of this section inside tableRows
-            const secHeaderRow = parsedPage.tableRows.find(
-              (r) => r.text.toUpperCase().includes(secNameUpper)
-            );
-            if (!secHeaderRow) continue;
-            const secHeaderIdx = parsedPage.tableRows.indexOf(secHeaderRow);
-            let nextBoundaryRow: ReconstructedLine | undefined;
-            for (let k = secHeaderIdx + 1; k < parsedPage.tableRows.length; k++) {
-              const rel = evaluateLineRelevance(parsedPage.tableRows[k].text);
-              if (rel.isSectionTotal || rel.sectionHeading) {
-                nextBoundaryRow = parsedPage.tableRows[k];
-                if (rel.isSectionTotal) break;
-              }
-            }
-            const stripY0 = Math.max(0, secHeaderRow.y0 - 20);
-            const stripY1 = Math.min(
-              canvasHeight,
-              (nextBoundaryRow ? nextBoundaryRow.y1 : parsedPage.region.endY) + 25
-            );
-
-            let stripCanvas: HTMLCanvasElement | null = null;
-            try {
-              stripCanvas = cropAndThresholdCanvasRegion(canvas, stripY0, stripY1);
-              await worker.setParameters({
-                tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
-                preserve_interword_spaces: '1',
-              });
-              const stripRes = await worker.recognize(stripCanvas, {}, { blocks: true, text: true });
-              const stripRows = reconstructVisualRows(stripRes.data);
-              const scaleUsed = (stripCanvas.width || canvasWidth) / Math.max(1, canvasWidth);
-              // Map recovered coordinates back into page coordinates
-              const mappedRows = stripRows.map((sr) => ({
-                ...sr,
-                y0: sr.y0 / scaleUsed + stripY0,
-                y1: sr.y1 / scaleUsed + stripY0,
-                cy: sr.cy / scaleUsed + stripY0,
-                words: sr.words.map((w) => ({
-                  ...w,
-                  x0: w.x0 / scaleUsed,
-                  x1: w.x1 / scaleUsed,
-                  cx: w.cx / scaleUsed,
-                  y0: w.y0 / scaleUsed + stripY0,
-                  y1: w.y1 / scaleUsed + stripY0,
-                  cy: w.cy / scaleUsed + stripY0,
-                })),
-              }));
-              const recovered = buildCandidatesFromTableRows(
-                mappedRows,
-                parsedPage.layout,
-                pageNum,
-                canvasWidth
-              );
-              const recCheck = structureAndValidateExtractedRows({
-                candidates: recovered.candidates,
-                printedSectionTotals: recovered.printedSectionTotals,
-                rawPageTexts: [stripRes.data.text || ''],
-              });
-              const recoveredSecSum =
-                recCheck.medicalEntries.reduce((acc, item) => acc + (Number(item.billedAmount) || 0), 0) +
-                recCheck.otherCharges.reduce((acc, item) => acc + (Number(item.billedAmount) || 0), 0);
-
-              if (
-                Math.abs(secRec.printedTotal - recoveredSecSum) <
-                Math.abs(secRec.difference)
-              ) {
-                // Replace only this section's slice of candidates cleanly
-                const before = finalCandidates.filter(
-                  (c) => (c.sectionName || '').toUpperCase() !== secNameUpper
-                );
-                const recoveredTagged = recovered.candidates.map((c) => ({
-                  ...c,
-                  sectionName: secRec.sectionName,
-                }));
-                // Re-sort all candidates on this page vertically by y0 to preserve printed serial order
-                finalCandidates = [...before, ...recoveredTagged].sort(
-                  (a, b) => (a.sourceCoords?.y0 ?? 0) - (b.sourceCoords?.y0 ?? 0)
-                );
-                if (recovered.printedSectionTotals.length > 0) {
-                  finalSectionTotals = finalSectionTotals.filter(
-                    (st) => st.sectionName.toUpperCase() !== secNameUpper
-                  );
-                  finalSectionTotals.push(...recovered.printedSectionTotals);
-                }
-              }
-            } finally {
-              releaseCanvas(stripCanvas);
-              stripCanvas = null;
-              await worker.setParameters({
-                tessedit_pageseg_mode: PSM.AUTO,
-                preserve_interword_spaces: '1',
-              });
-            }
-          }
+        if (!combinedMeta.hospitalName && pageOut.meta.hospitalName) {
+          combinedMeta.hospitalName = pageOut.meta.hospitalName;
+        }
+        if (!combinedMeta.patientName && pageOut.meta.patientName) {
+          combinedMeta.patientName = pageOut.meta.patientName;
+        }
+        if (!combinedMeta.billNumber && pageOut.meta.billNumber) {
+          combinedMeta.billNumber = pageOut.meta.billNumber;
+        }
+        if (!combinedMeta.billDate && pageOut.meta.billDate) {
+          combinedMeta.billDate = pageOut.meta.billDate;
         }
 
-        allCandidates.push(...finalCandidates);
-        allSectionTotals.push(...finalSectionTotals);
+        allCandidates.push(...pageOut.candidates);
+        allSectionTotals.push(...pageOut.printedSectionTotals);
       } finally {
         releaseCanvas(canvas);
         canvas = null;
@@ -2102,7 +2415,7 @@ export async function runLocalOcrOnFiles(
       printedSectionTotals: allSectionTotals,
       rawPageTexts: pageTexts,
       pageCount: imageFiles.length,
-      defaultDate: combinedMeta.billDate || '',
+      defaultDate: '',
       sourceLabel: 'Client Browser OCR',
     });
 
@@ -2120,6 +2433,7 @@ export async function runLocalOcrOnFiles(
       rawText: pageTexts.join('\n\n--- PAGE BREAK ---\n\n'),
       languagesUsed,
       uncertainCount,
+      pageQuality,
     };
   } finally {
     if (worker) {

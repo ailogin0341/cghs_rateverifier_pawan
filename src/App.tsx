@@ -115,6 +115,7 @@ import {
   CoyName,
   ImportHistoryEntry,
   LoginHistoryEntry,
+  MedicalSynonym,
   SystemConfig,
   ToastMessage,
   ToastType,
@@ -166,11 +167,19 @@ function notifyWriterContactsUpdated() {
 
 const INITIAL_DRAFT: AuditDraft = {
   empName: '',
+  empRank: '',
   cisfNo: '',
   billRef: '',
+  patientName: '',
+  patientRelationship: '',
   basicPay: '',
   wardOverride: '',
   hospital: '',
+  hospitalBillNo: '',
+  hospitalBillDate: '',
+  treatmentPeriod: '',
+  claimType: '',
+  cghsRateEffectiveDate: '',
   city: '',
   cityClass: 'Y-City',
   tier: 'TIER II',
@@ -724,6 +733,7 @@ export default function App() {
         };
         bills?: BillRecord[];
         cghsMaster?: CghsRate[];
+        medicalSynonyms?: MedicalSynonym[];
         ratesSkipped?: boolean;
         config?: Partial<SystemConfig> | null;
         importHistory?: ImportHistoryEntry[];
@@ -765,6 +775,9 @@ export default function App() {
           !boot.ratesSkipped && Array.isArray(boot.cghsMaster)
             ? boot.cghsMaster
             : prev.cghsMaster,
+        medicalSynonyms: Array.isArray(boot.medicalSynonyms)
+          ? boot.medicalSynonyms
+          : prev.medicalSynonyms,
         config: boot.config ? { ...prev.config, ...boot.config } : prev.config,
         importHistory: Array.isArray(boot.importHistory) ? boot.importHistory : [],
         users: Array.isArray(boot.users)
@@ -2852,11 +2865,19 @@ export default function App() {
       originalAuditDate: bill.auditDate,
       originalAuditedBy: bill.auditedBy,
       empName: bill.empName,
+      empRank: bill.empRank || '',
       cisfNo: bill.cisfNo,
       billRef: bill.billRef,
+      patientName: bill.patientName || '',
+      patientRelationship: bill.patientRelationship || '',
       basicPay: String(bill.basicPay || ''),
       wardOverride: bill.ward || '',
       hospital: bill.hospital,
+      hospitalBillNo: bill.hospitalBillNo || '',
+      hospitalBillDate: bill.hospitalBillDate || '',
+      treatmentPeriod: bill.treatmentPeriod || '',
+      claimType: bill.claimType || '',
+      cghsRateEffectiveDate: bill.cghsRateEffectiveDate || '',
       city: bill.city,
       cityClass: bill.cityClass,
       tier: bill.tier,
@@ -2991,6 +3012,102 @@ export default function App() {
     addToast(message, 'success');
   };
 
+  const handleSaveMedicalSynonym = useCallback(
+    async (synonymInput: Omit<MedicalSynonym, 'id' | 'approvedBy' | 'approvalTimestamp'> & { id?: string }): Promise<boolean> => {
+      const normalized = String(synonymInput.normalizedDescription || synonymInput.originalDescription || '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!normalized || normalized.length < 2) {
+        addToast('Cannot save empty medical description to dictionary.', 'error');
+        return false;
+      }
+      if (/\b\d{9,16}\b|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(synonymInput.originalDescription)) {
+        addToast('Patient identifiers or phone/account numbers cannot be saved to the dictionary.', 'error');
+        return false;
+      }
+
+      const localRecord: MedicalSynonym = {
+        id: synonymInput.id || `ms_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        originalDescription: synonymInput.originalDescription.trim(),
+        normalizedDescription: normalized,
+        cghsProcedureName: synonymInput.cghsProcedureName.trim(),
+        cghsCode: synonymInput.cghsCode.trim().toUpperCase(),
+        itemCategory: synonymInput.itemCategory || 'CGHS_PROCEDURE',
+        verificationStatus: synonymInput.verificationStatus || 'approved',
+        approvedBy: currentUser?.username || 'staff',
+        approvalTimestamp: new Date().toISOString(),
+      };
+
+      if (supabaseEnabled) {
+        try {
+          const resp = await sbFetch('/api/supabase/medical-synonyms', {
+            method: 'POST',
+            body: JSON.stringify(localRecord),
+          });
+          const { data } = await safeParseJsonResponse<{ ok?: boolean; synonym?: MedicalSynonym; error?: string }>(resp);
+          if (!resp.ok || !data?.synonym) {
+            addToast(data?.error || 'Failed to save dictionary mapping.', 'error');
+            return false;
+          }
+          const savedSyn = data.synonym;
+          setPersisted((prev) => ({
+            ...prev,
+            medicalSynonyms: [savedSyn, ...prev.medicalSynonyms.filter((s) => s.id !== savedSyn.id && s.normalizedDescription !== savedSyn.normalizedDescription)],
+          }));
+          appendAudit('DICTIONARY_SAVE', `Saved verified mapping: ${savedSyn.normalizedDescription} -> ${savedSyn.cghsCode || savedSyn.itemCategory}`);
+          addToast('Verified mapping saved to Self-Learning Medical Dictionary.', 'success');
+          return true;
+        } catch {
+          addToast('Network error saving verified mapping.', 'error');
+          return false;
+        }
+      }
+
+      setPersisted((prev) => {
+        const nextSynonyms = [
+          localRecord,
+          ...prev.medicalSynonyms.filter((s) => s.id !== localRecord.id && s.normalizedDescription !== localRecord.normalizedDescription),
+        ];
+        savePersistedState({ medicalSynonyms: nextSynonyms });
+        return { ...prev, medicalSynonyms: nextSynonyms };
+      });
+      appendAudit('DICTIONARY_SAVE', `Saved verified mapping: ${localRecord.normalizedDescription} -> ${localRecord.cghsCode || localRecord.itemCategory}`);
+      addToast('Verified mapping saved to Self-Learning Medical Dictionary.', 'success');
+      return true;
+    },
+    [supabaseEnabled, sbFetch, currentUser?.username, appendAudit, addToast]
+  );
+
+  const handleDeleteMedicalSynonym = useCallback(
+    async (id: string): Promise<boolean> => {
+      if (supabaseEnabled) {
+        try {
+          const resp = await sbFetch(`/api/supabase/medical-synonyms/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+          });
+          if (!resp.ok) {
+            addToast('Failed to delete dictionary entry.', 'error');
+            return false;
+          }
+        } catch {
+          addToast('Network error deleting dictionary entry.', 'error');
+          return false;
+        }
+      }
+      setPersisted((prev) => {
+        const nextSynonyms = prev.medicalSynonyms.filter((s) => s.id !== id);
+        if (!supabaseEnabled) savePersistedState({ medicalSynonyms: nextSynonyms });
+        return { ...prev, medicalSynonyms: nextSynonyms };
+      });
+      appendAudit('DICTIONARY_DELETE', `Removed medical dictionary entry ${id}`);
+      addToast('Dictionary entry removed.', 'info');
+      return true;
+    },
+    [supabaseEnabled, sbFetch, appendAudit, addToast]
+  );
+
   const handleExportAllData = () => {
     const payload = {
       ...persisted,
@@ -3017,6 +3134,9 @@ export default function App() {
           ? data.bills.map((b) => ({ ...b, documents: [] }))
           : persisted.bills,
         cghsMaster: Array.isArray(data.cghsMaster) ? data.cghsMaster : persisted.cghsMaster,
+        medicalSynonyms: Array.isArray(data.medicalSynonyms)
+          ? data.medicalSynonyms
+          : persisted.medicalSynonyms,
         config: data.config ? { ...DEFAULT_CONFIG, ...data.config } : persisted.config,
         auditLog: Array.isArray(data.auditLog) ? data.auditLog : persisted.auditLog,
         loginHistory: Array.isArray(data.loginHistory)
@@ -4452,6 +4572,8 @@ export default function App() {
                   draftSessionId={draftSessionId}
                   onChangeDraft={setDraft}
                   cghsMaster={persisted.cghsMaster}
+                  medicalSynonyms={persisted.medicalSynonyms}
+                  onSaveMedicalSynonym={handleSaveMedicalSynonym}
                   config={persisted.config}
                   currentUser={currentUser}
                   supabaseEnabled={supabaseEnabled}
@@ -4555,6 +4677,8 @@ export default function App() {
                 <AdminSettingsPage
                   config={persisted.config}
                   cghsMaster={persisted.cghsMaster}
+                  medicalSynonyms={persisted.medicalSynonyms}
+                  onDeleteMedicalSynonym={handleDeleteMedicalSynonym}
                   supabaseEnabled={supabaseEnabled}
                   sbFetch={sbFetch}
                   onSaveConfig={handleSaveConfig}

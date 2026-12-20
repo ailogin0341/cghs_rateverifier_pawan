@@ -567,3 +567,118 @@ export async function buildMultiPagePdf(
     sizeBytes: bytes.byteLength,
   };
 }
+
+/**
+ * Estimates edge sharpness via discrete Laplacian variance on downscaled luminance.
+ * Very low variance (< 35) warns staff that a mobile photo may be out-of-focus / blurry.
+ */
+export function computeBlurVarianceFromRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): { variance: number; isBlurry: boolean } {
+  const step = Math.max(1, Math.floor(Math.max(width, height) / 480));
+  const w = Math.max(16, Math.floor(width / step));
+  const h = Math.max(16, Math.floor(height / step));
+  const lum = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const sy = Math.min(height - 1, y * step);
+    for (let x = 0; x < w; x++) {
+      const sx = Math.min(width - 1, x * step);
+      const p = (sy * width + sx) * 4;
+      lum[y * w + x] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+    }
+  }
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const idx = row + x;
+      const lap =
+        lum[idx - w] + lum[idx + w] + lum[idx - 1] + lum[idx + 1] - 4 * lum[idx];
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (count === 0) return { variance: 100, isBlurry: false };
+  const mean = sum / count;
+  const variance = Math.max(0, sumSq / count - mean * mean);
+  return {
+    variance: Number(variance.toFixed(1)),
+    isBlurry: variance < 32,
+  };
+}
+
+/**
+ * Rotates an image data URL by 90/180/270 degrees and optionally applies grayscale/bw document filter in RAM.
+ */
+export async function reprocessBillImageDataUrl(
+  sourceDataUrl: string,
+  options: {
+    rotateDeg?: number;
+    filterMode?: ScanFilterMode;
+    quad?: QuadCorners;
+  } = {}
+): Promise<string> {
+  const { rotateDeg = 0, filterMode = 'color', quad = FULL_QUAD } = options;
+  const normAngle = ((rotateDeg % 360) + 360) % 360;
+  if (
+    quad !== FULL_QUAD &&
+    quad !== DEFAULT_QUAD
+  ) {
+    return warpPerspectiveAndEnhance(sourceDataUrl, quad, {
+      filterMode,
+      rotationDeg: normAngle as 0 | 90 | 180 | 270,
+    });
+  }
+  if (normAngle === 0 && filterMode === 'color') {
+    return sourceDataUrl;
+  }
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      let canvas: HTMLCanvasElement | null = null;
+      try {
+        const srcW = img.naturalWidth || img.width || 1200;
+        const srcH = img.naturalHeight || img.height || 1600;
+        const quarterTurns = Math.round(normAngle / 90) % 4;
+        const outW = quarterTurns % 2 === 1 ? srcH : srcW;
+        const outH = quarterTurns % 2 === 1 ? srcW : srcH;
+
+        canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.save();
+        ctx.translate(outW / 2, outH / 2);
+        ctx.rotate((quarterTurns * Math.PI) / 2);
+        ctx.drawImage(img, -srcW / 2, -srcH / 2, srcW, srcH);
+        ctx.restore();
+
+        if (filterMode !== 'color') {
+          const imgData = ctx.getImageData(0, 0, outW, outH);
+          applyDocumentEnhancement(imgData, filterMode);
+          ctx.putImageData(imgData, 0, 0);
+        }
+        resolve(canvas.toDataURL('image/jpeg', 0.92));
+      } catch (err) {
+        reject(err);
+      } finally {
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      }
+    };
+    img.onerror = () => reject(new Error('Failed to load bill image for adjustment.'));
+    img.src = sourceDataUrl;
+  });
+}
+

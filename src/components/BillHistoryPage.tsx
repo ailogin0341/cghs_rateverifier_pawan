@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Edit2, Eye, FileDown, Search, Trash2 } from 'lucide-react';
 import { BillRecord, User } from '../types/cghs';
 import { exportBillPdf, inr } from '../utils/calculations';
+import { getAuditReconciliationReadiness, resolveCghsOmReference } from '../utils/medicineAudit';
 
 interface BillHistoryPageProps {
   mode: 'mine' | 'all';
@@ -67,16 +68,40 @@ export function BillHistoryPage({
     );
 
   const handleExportPdf = (bill: BillRecord) => {
+    const readiness = getAuditReconciliationReadiness(bill.entries);
+    const isDraft = !readiness.canExportFinalPdf;
     exportBillPdf(bill.entries, {
       billRef: bill.billRef,
       empName: bill.empName,
+      empRank: bill.empRank,
       cisfNo: bill.cisfNo,
+      patientName: bill.patientName,
+      patientRelationship: bill.patientRelationship,
       hospital: bill.hospital,
+      hospitalBillNo: bill.hospitalBillNo,
+      hospitalBillDate: bill.hospitalBillDate,
+      treatmentPeriod: bill.treatmentPeriod,
+      claimType: bill.claimType,
       ward: bill.ward,
+      tier: bill.tier,
+      facility: bill.facility,
+      city: bill.city,
+      cghsRateEffectiveDate:
+        bill.cghsRateEffectiveDate ||
+        resolveCghsOmReference(bill.treatmentPeriod, bill.hospitalBillDate, bill.entries),
       auditedBy: bill.auditedBy,
+      isDraft,
     });
-    onLogAudit('EXPORT_PDF', `Exported PDF for bill ${bill.billRef}`);
-    onToast('PDF report exported.', 'success');
+    onLogAudit(
+      isDraft ? 'EXPORT_DRAFT_PDF' : 'EXPORT_FINAL_PDF',
+      `Exported ${isDraft ? 'Draft' : 'Final'} PDF for bill ${bill.billRef}`
+    );
+    onToast(
+      isDraft
+        ? `Exported Provisional Draft PDF (${readiness.blockers[0] || 'unresolved checks remain'}).`
+        : 'Final Scrutiny Sheet PDF exported.',
+      isDraft ? 'info' : 'success'
+    );
   };
 
   return (
@@ -211,14 +236,27 @@ export function BillHistoryPage({
                             <Edit2 className="w-4 h-4" />
                           )}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => handleExportPdf(b)}
-                          title="Export PDF"
-                          className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded"
-                        >
-                          <FileDown className="w-4 h-4" />
-                        </button>
+                        {(() => {
+                          const billReadiness = getAuditReconciliationReadiness(b.entries);
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => handleExportPdf(b)}
+                              title={
+                                billReadiness.canExportFinalPdf
+                                  ? 'Export Final Scrutiny Sheet PDF'
+                                  : `Export Provisional Draft PDF (${billReadiness.blockers.join(' | ')})`
+                              }
+                              className={`p-1.5 rounded ${
+                                billReadiness.canExportFinalPdf
+                                  ? 'text-emerald-700 hover:bg-emerald-50'
+                                  : 'text-amber-700 hover:bg-amber-50'
+                              }`}
+                            >
+                              <FileDown className="w-4 h-4" />
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => onDeleteBill(b.id)}

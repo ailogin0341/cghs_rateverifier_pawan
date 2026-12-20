@@ -24,6 +24,8 @@ import {
   computeEntryDeduction,
   computeEntryPayable,
   isEntryMedicineAllowed,
+  resolveCghsOmReference,
+  resolveEntryClassification,
   summarizeAuditEntries,
   validateAndNormalizeBillEntriesServer,
 } from './src/utils/medicineAudit.ts';
@@ -3696,6 +3698,8 @@ export function attachSupabaseServer(app: Express) {
         importRes,
         adminData,
         writerData,
+        billWorkRes,
+        synonymsRes,
       ] = await Promise.all([
         skipRates ? Promise.resolve<Array<Record<string, unknown>> | null>(null) : fetchAllCghsRates(client),
         client.from('bills').select('*').order('audit_date', { ascending: false }),
@@ -3720,22 +3724,53 @@ export function attachSupabaseServer(app: Express) {
               loadWriterMetaMap(adminClient),
             ])
           : Promise.resolve(null),
+        Promise.resolve(
+          client.from('user_work').select('id, content').like('id', 'bill-%')
+        ).catch(() => ({ data: null })),
+        Promise.resolve(
+          client.from('medical_synonyms').select('*').order('approval_timestamp', { ascending: false }).limit(2000)
+        ).catch(() => ({ data: null })),
       ]);
 
       if (billsRes.error) throw billsRes.error;
       if (cfgRes.error) throw cfgRes.error;
 
+      const billMetaById = new Map<string, Record<string, unknown>>();
+      const workRows = (billWorkRes as { data?: Array<{ id?: string; content?: Record<string, unknown> }> } | null)?.data || [];
+      for (const wr of workRows) {
+        if (wr.id && wr.content && typeof wr.content === 'object') {
+          billMetaById.set(String(wr.id).replace(/^bill-/, ''), wr.content);
+        }
+      }
+
       const bills = (billsRes.data || []).map((b: Record<string, unknown>) => {
         const billId = String(b.id);
         const entries = Array.isArray(b.entries) ? b.entries : [];
         const computedSummary = summarizeAuditEntries(entries);
+        const workMeta = billMetaById.get(billId) || {};
         return {
           id: billId,
           userId: String(b.user_id || ''),
           billRef: String(b.bill_ref || ''),
           empName: String(b.emp_name || ''),
+          empRank: String(b.emp_rank ?? workMeta.empRank ?? ''),
           cisfNo: String(b.cisf_no || ''),
+          patientName: String(b.patient_name ?? workMeta.patientName ?? ''),
+          patientRelationship: String(b.patient_relationship ?? workMeta.patientRelationship ?? ''),
           hospital: String(b.hospital || ''),
+          hospitalBillNo: String(b.hospital_bill_no ?? workMeta.hospitalBillNo ?? ''),
+          hospitalBillDate: String(b.hospital_bill_date ?? workMeta.hospitalBillDate ?? ''),
+          treatmentPeriod: String(b.treatment_period ?? workMeta.treatmentPeriod ?? ''),
+          claimType: String(b.claim_type ?? workMeta.claimType ?? '') as 'IPD' | 'OPD' | '',
+          cghsRateEffectiveDate: String(
+            b.cghs_rate_effective_date ??
+              workMeta.cghsRateEffectiveDate ??
+              resolveCghsOmReference(
+                String(b.treatment_period ?? workMeta.treatmentPeriod ?? ''),
+                String(workMeta.hospitalBillDate ?? ''),
+                entries
+              )
+          ),
           city: String(b.city || ''),
           cityClass: String(b.city_class || 'Y-City'),
           tier: String(b.tier || 'TIER II'),
@@ -3743,21 +3778,19 @@ export function attachSupabaseServer(app: Express) {
           ward: String(b.ward || 'GENERAL WARD'),
           basicPay: Number(b.basic_pay) || 0,
           entries,
-          totalBilled: Number(b.total_billed) || computedSummary.billed,
-          totalPayable: Number(b.total_payable) || computedSummary.payable,
-          totalDeduction: Number(b.total_deduction) || computedSummary.deduction,
-          cghsMatchedAmount:
-            b.cghs_matched_amount !== undefined && b.cghs_matched_amount !== null
-              ? Number(b.cghs_matched_amount)
-              : computedSummary.cghsMatchedAmount,
-          medicineAllowedAmount:
-            b.medicine_allowed_amount !== undefined && b.medicine_allowed_amount !== null
-              ? Number(b.medicine_allowed_amount)
-              : computedSummary.medicineAllowedAmount,
-          totalAdmissibleAmount:
-            b.total_admissible_amount !== undefined && b.total_admissible_amount !== null
-              ? Number(b.total_admissible_amount)
-              : computedSummary.totalAdmissibleAmount,
+          totalBilled: computedSummary.billed,
+          grossBilledAmount: computedSummary.grossBilled,
+          billAdjustmentsAmount: computedSummary.billAdjustments,
+          totalPayable: computedSummary.payable,
+          totalDeduction: computedSummary.deduction,
+          cghsMatchedAmount: computedSummary.cghsMatchedAmount,
+          medicineAllowedAmount: computedSummary.medicineAllowedAmount,
+          consumablesAllowedAmount: computedSummary.consumablesAllowedAmount,
+          cghsCeilingDeduction: computedSummary.cghsCeilingDeduction,
+          nonAdmissibleAmount: computedSummary.nonAdmissibleAmount,
+          includedInPackageAmount: computedSummary.includedInPackageAmount,
+          pendingVerificationAmount: computedSummary.pendingVerificationAmount,
+          totalAdmissibleAmount: computedSummary.totalAdmissibleAmount,
           status: b.status === 'Draft' ? 'Draft' : 'Finalized',
           auditDate: String(b.audit_date || new Date().toISOString()),
           auditedBy: String(b.audited_by || ''),
@@ -3770,6 +3803,8 @@ export function attachSupabaseServer(app: Express) {
       const configRow = cfgRes.data as Record<string, unknown> | null;
       const config = configRow
         ? {
+            ocrMode: configRow.ocr_mode === 'optional_ai' ? 'optional_ai' : 'local',
+            aiAssistanceEnabled: Boolean(configRow.ai_assistance_enabled),
             slab1: Number(configRow.slab1) || 47600,
             slab2: Number(configRow.slab2) || 63100,
             sessionTimeout: Number(configRow.session_timeout) || 30,
@@ -3893,10 +3928,26 @@ export function attachSupabaseServer(app: Express) {
         savedDraft = { ...savedDraft, files: [] };
       }
 
+      const synonymRows = (synonymsRes as { data?: Array<Record<string, unknown>> } | null)?.data;
+      const medicalSynonyms = Array.isArray(synonymRows)
+        ? synonymRows.map((s) => ({
+            id: String(s.id || ''),
+            originalDescription: String(s.original_description || ''),
+            normalizedDescription: String(s.normalized_description || ''),
+            cghsProcedureName: String(s.cghs_procedure_name || ''),
+            cghsCode: String(s.cghs_code || ''),
+            itemCategory: String(s.item_category || 'CGHS_PROCEDURE'),
+            verificationStatus: s.verification_status === 'revoked' ? 'revoked' : 'approved',
+            approvedBy: String(s.approved_by || ''),
+            approvalTimestamp: String(s.approval_timestamp || s.created_at || new Date().toISOString()),
+          }))
+        : [];
+
       res.json({
         profile: auth.profile,
         bills,
         ...(skipRates ? { ratesSkipped: true } : { cghsMaster: cghsMaster || [] }),
+        medicalSynonyms,
         config,
         importHistory,
         users,
@@ -4108,14 +4159,34 @@ export function attachSupabaseServer(app: Express) {
       }
       if (error) throw error;
 
-      // Sync normalized line items (including Medicine approval fields) non-fatally if bill_entries is migrated
+      const extraMeta = {
+        empRank: String(bill.empRank || ''),
+        patientName: String(bill.patientName || ''),
+        patientRelationship: String(bill.patientRelationship || ''),
+        hospitalBillNo: String(bill.hospitalBillNo || ''),
+        hospitalBillDate: String(bill.hospitalBillDate || ''),
+        treatmentPeriod: String(bill.treatmentPeriod || ''),
+        claimType: String(bill.claimType || '') as 'IPD' | 'OPD' | '',
+        cghsRateEffectiveDate: String(
+          bill.cghsRateEffectiveDate ||
+            resolveCghsOmReference(
+              String(bill.treatmentPeriod || ''),
+              String(bill.hospitalBillDate || ''),
+              validated.entries
+            )
+        ),
+      };
+
+      // Sync normalized line items (including all 8 classification fields) non-fatally if bill_entries is migrated
       try {
         const entryWriter =
           ownerUid === auth.uid ? auth.client : adminClient || auth.client;
         await entryWriter.from('bill_entries').delete().eq('bill_id', billId);
         if (validated.entries.length > 0) {
           const entryRows = validated.entries.map((entry, idx) => {
+            const cls = resolveEntryClassification(entry);
             const isMed = isEntryMedicineAllowed(entry);
+            const isSpecial = cls !== 'CGHS_PROCEDURE' && cls !== 'MANUAL_VERIFICATION';
             const ceiling = computeEntryCeiling(entry);
             const payable = computeEntryPayable(entry, ceiling);
             const deduction = computeEntryDeduction(entry, ceiling);
@@ -4129,28 +4200,40 @@ export function attachSupabaseServer(app: Express) {
               cghs_name: entry.cghsName || '',
               qty: Number(entry.qty) || 1,
               billed_amount: Number(entry.billedAmount) || 0,
-              cghs_code: isMed ? 'N/A' : entry.cghsCode || '',
-              cghs_rate: isMed
-                ? 'N/A'
+              cghs_code: isSpecial ? 'N/A' : entry.cghsCode || '',
+              cghs_rate: isSpecial
+                ? cls === 'INCLUDED_IN_PACKAGE' || cls === 'NON_ADMISSIBLE'
+                  ? '0'
+                  : 'N/A'
                 : entry.cghsRate === null || entry.cghsRate === undefined
                   ? null
                   : String(entry.cghsRate),
-              classification: isMed ? 'MEDICINE' : 'CGHS',
+              classification: cls,
               ceiling_amount: ceiling,
               deduction_amount: deduction,
               payable_amount: payable,
-              status: isMed ? 'Medicine Allowed' : entry.status,
+              status: entry.status,
               remarks: entry.remarks || '',
               is_medicine_allowed: isMed,
-              medicine_approved_amount: isMed ? Number(entry.medicine_approved_amount) || 0 : 0,
-              medicine_approved_by: isMed ? entry.medicine_approved_by || auth.profile.username : null,
-              medicine_approved_at: isMed ? entry.medicine_approved_at || nowIso : null,
-              medicine_approval_remarks: isMed ? entry.medicine_approval_remarks || '' : '',
+              medicine_approved_amount:
+                isMed || cls === 'CONSUMABLE' ? Number(entry.medicine_approved_amount) || 0 : 0,
+              medicine_approved_by: isSpecial
+                ? entry.medicine_approved_by || auth.profile.username
+                : null,
+              medicine_approved_at: isSpecial ? entry.medicine_approved_at || nowIso : null,
+              medicine_approval_remarks: isSpecial ? entry.medicine_approval_remarks || '' : '',
               previous_cghs_match: entry.previousCghsMatch ?? entry.previous_cghs_match ?? null,
               updated_at: nowIso,
             };
           });
-          await entryWriter.from('bill_entries').insert(entryRows);
+          const { error: entryInsErr } = await entryWriter.from('bill_entries').insert(entryRows);
+          if (entryInsErr && /classification|check/i.test(String(entryInsErr.message || ''))) {
+            const legacyRows = entryRows.map((r) => ({
+              ...r,
+              classification: r.is_medicine_allowed ? 'MEDICINE' : 'CGHS',
+            }));
+            await entryWriter.from('bill_entries').insert(legacyRows);
+          }
         }
       } catch {
         // non-fatal if bill_entries table has not been migrated yet
@@ -4165,7 +4248,7 @@ export function attachSupabaseServer(app: Express) {
             id: `bill-${row.id}`,
             user_id: ownerUid,
             title: `${row.bill_ref} · ${row.emp_name}`,
-            content: { ...row, documents: [] },
+            content: { ...row, ...extraMeta, documents: [] },
             updated_at: nowIso,
           },
           { onConflict: 'id' }
@@ -4185,8 +4268,16 @@ export function attachSupabaseServer(app: Express) {
           userId: row.user_id,
           billRef: row.bill_ref,
           empName: row.emp_name,
+          empRank: extraMeta.empRank,
           cisfNo: row.cisf_no,
+          patientName: extraMeta.patientName,
+          patientRelationship: extraMeta.patientRelationship,
           hospital: row.hospital,
+          hospitalBillNo: extraMeta.hospitalBillNo,
+          hospitalBillDate: extraMeta.hospitalBillDate,
+          treatmentPeriod: extraMeta.treatmentPeriod,
+          claimType: extraMeta.claimType,
+          cghsRateEffectiveDate: extraMeta.cghsRateEffectiveDate,
           city: row.city,
           cityClass: row.city_class,
           tier: row.tier,
@@ -4194,11 +4285,18 @@ export function attachSupabaseServer(app: Express) {
           ward: row.ward,
           basicPay: row.basic_pay,
           entries: row.entries,
-          totalBilled: row.total_billed,
-          totalPayable: row.total_payable,
-          totalDeduction: row.total_deduction,
+          totalBilled: computed.billed,
+          grossBilledAmount: computed.grossBilled,
+          billAdjustmentsAmount: computed.billAdjustments,
+          totalPayable: computed.payable,
+          totalDeduction: computed.deduction,
           cghsMatchedAmount: computed.cghsMatchedAmount,
           medicineAllowedAmount: computed.medicineAllowedAmount,
+          consumablesAllowedAmount: computed.consumablesAllowedAmount,
+          cghsCeilingDeduction: computed.cghsCeilingDeduction,
+          nonAdmissibleAmount: computed.nonAdmissibleAmount,
+          includedInPackageAmount: computed.includedInPackageAmount,
+          pendingVerificationAmount: computed.pendingVerificationAmount,
           totalAdmissibleAmount: computed.totalAdmissibleAmount,
           status: row.status,
           auditDate: row.audit_date,
@@ -4313,26 +4411,208 @@ export function attachSupabaseServer(app: Express) {
       res.status(400).json({ error: 'Missing config payload.' });
       return;
     }
+    const aiAssistanceEnabled = Boolean(config.aiAssistanceEnabled);
+    const ocrMode = aiAssistanceEnabled && config.ocrMode === 'optional_ai' ? 'optional_ai' : 'local';
+    const basePayload = {
+      id: 1,
+      slab1: Number(config.slab1) || 47600,
+      slab2: Number(config.slab2) || 63100,
+      session_timeout: Number(config.sessionTimeout) || 30,
+      max_attempts: Number(config.maxAttempts) || 5,
+      lockout_duration: Number(config.lockoutDuration) || 15,
+      require_registration_approval: Boolean(config.requireRegistrationApproval),
+      updated_at: new Date().toISOString(),
+    };
     try {
       const { error } = await req.sbAuth!.client
         .from('system_config')
         .upsert(
           {
-            id: 1,
-            slab1: Number(config.slab1) || 47600,
-            slab2: Number(config.slab2) || 63100,
-            session_timeout: Number(config.sessionTimeout) || 30,
-            max_attempts: Number(config.maxAttempts) || 5,
-            lockout_duration: Number(config.lockoutDuration) || 15,
-            require_registration_approval: Boolean(config.requireRegistrationApproval),
-            updated_at: new Date().toISOString(),
+            ...basePayload,
+            ocr_mode: ocrMode,
+            ai_assistance_enabled: aiAssistanceEnabled,
           },
           { onConflict: 'id' }
         );
-      if (error) throw error;
+      if (error) {
+        if (isSchemaFallbackError(error)) {
+          const { error: fallbackErr } = await req.sbAuth!.client
+            .from('system_config')
+            .upsert(basePayload, { onConflict: 'id' });
+          if (fallbackErr) throw fallbackErr;
+        } else {
+          throw error;
+        }
+      }
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: 'Failed to update system configuration.' });
+    }
+  });
+
+  // ---------- SELF-LEARNING VERIFIED MEDICAL DICTIONARY ----------
+  const SYNONYM_WORK_PREFIX = '__med_synonym__::';
+  const containsPotentialPii = (text: string): boolean => {
+    const clean = String(text || '').trim();
+    if (!clean) return false;
+    if (/\b\d{9,16}\b/.test(clean)) return true; // CISF no, phone, bank account
+    if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(clean)) return true;
+    if (/\b(?:uhid|mrn|ipd\s*no|opd\s*no|patient\s*name|s\/o|w\/o|d\/o)\b/i.test(clean)) return true;
+    return false;
+  };
+  const normalizeDictionaryKey = (text: string): string =>
+    String(text || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  app.get('/api/supabase/medical-synonyms', requireSupabaseAuth, rejectWriterRole, async (req: AuthedRequest, res: Response) => {
+    const client = req.sbAuth!.client;
+    try {
+      const { data, error } = await client
+        .from('medical_synonyms')
+        .select('*')
+        .order('approval_timestamp', { ascending: false })
+        .limit(2000);
+      if (!error && Array.isArray(data)) {
+        res.json({
+          ok: true,
+          synonyms: data.map((s: Record<string, unknown>) => ({
+            id: String(s.id || ''),
+            originalDescription: String(s.original_description || ''),
+            normalizedDescription: String(s.normalized_description || ''),
+            cghsProcedureName: String(s.cghs_procedure_name || ''),
+            cghsCode: String(s.cghs_code || ''),
+            itemCategory: String(s.item_category || 'CGHS_PROCEDURE'),
+            verificationStatus: s.verification_status === 'revoked' ? 'revoked' : 'approved',
+            approvedBy: String(s.approved_by || ''),
+            approvalTimestamp: String(s.approval_timestamp || s.created_at || new Date().toISOString()),
+          })),
+        });
+        return;
+      }
+      if (error && !isSchemaFallbackError(error)) throw error;
+
+      // Fallback via user_work if SQL migration hasn't been applied yet
+      const { url, serviceRoleKey } = getSupabaseEnv();
+      const reader = createAdminClient(url, serviceRoleKey) || client;
+      const { data: workRows } = await reader
+        .from('user_work')
+        .select('id, content')
+        .like('id', `${SYNONYM_WORK_PREFIX}%`);
+      const synonyms = (workRows || [])
+        .map((r) => r.content as Record<string, unknown>)
+        .filter((c) => c && typeof c === 'object');
+      res.json({ ok: true, synonyms });
+    } catch {
+      res.status(500).json({ error: 'Failed to load verified medical dictionary.' });
+    }
+  });
+
+  app.post('/api/supabase/medical-synonyms', requireSupabaseAuth, rejectWriterRole, async (req: AuthedRequest, res: Response) => {
+    const auth = req.sbAuth!;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const originalDescription = String(body.originalDescription || '').replace(/\s+/g, ' ').trim();
+    const normalizedDescription = normalizeDictionaryKey(
+      String(body.normalizedDescription || originalDescription)
+    );
+    const cghsProcedureName = String(body.cghsProcedureName || '').replace(/\s+/g, ' ').trim();
+    const cghsCode = String(body.cghsCode || '').trim().toUpperCase();
+    const itemCategory = String(body.itemCategory || 'CGHS_PROCEDURE').trim();
+    const verificationStatus = body.verificationStatus === 'revoked' ? 'revoked' : 'approved';
+
+    if (!originalDescription || !normalizedDescription || normalizedDescription.length < 2) {
+      res.status(400).json({ error: 'Valid medical item description is required.' });
+      return;
+    }
+    if (containsPotentialPii(originalDescription) || containsPotentialPii(cghsProcedureName)) {
+      res.status(400).json({
+        error: 'Medical dictionary rejects patient identifiers, phone numbers, emails, or account numbers.',
+      });
+      return;
+    }
+
+    const allowedCategories = new Set([
+      'CGHS_PROCEDURE',
+      'CGHS',
+      'MEDICINE',
+      'VACCINE',
+      'CONSUMABLE',
+      'INCLUDED_IN_PACKAGE',
+      'NON_ADMISSIBLE',
+      'MANUAL_VERIFICATION',
+      'BILL_ADJUSTMENT',
+    ]);
+    const safeCategory = allowedCategories.has(itemCategory) ? itemCategory : 'CGHS_PROCEDURE';
+    const id = String(
+      body.id ||
+        `ms_${crypto.createHash('sha256').update(`${normalizedDescription}::${cghsCode}`).digest('hex').slice(0, 16)}`
+    );
+    const nowIso = new Date().toISOString();
+
+    const record = {
+      id,
+      originalDescription,
+      normalizedDescription,
+      cghsProcedureName,
+      cghsCode,
+      itemCategory: safeCategory,
+      verificationStatus,
+      approvedBy: auth.profile.username,
+      approvalTimestamp: nowIso,
+    };
+
+    try {
+      const { error } = await auth.client.from('medical_synonyms').upsert(
+        {
+          id: record.id,
+          original_description: record.originalDescription,
+          normalized_description: record.normalizedDescription,
+          cghs_procedure_name: record.cghsProcedureName,
+          cghs_code: record.cghsCode,
+          item_category: record.itemCategory,
+          verification_status: record.verificationStatus,
+          approved_by: record.approvedBy,
+          approval_timestamp: record.approvalTimestamp,
+        },
+        { onConflict: 'id' }
+      );
+      if (error) {
+        if (isSchemaFallbackError(error)) {
+          await auth.client.from('user_work').upsert(
+            {
+              id: `${SYNONYM_WORK_PREFIX}${record.id}`,
+              user_id: auth.uid,
+              content: record,
+            },
+            { onConflict: 'id' }
+          );
+        } else {
+          throw error;
+        }
+      }
+      res.json({ ok: true, synonym: record });
+    } catch {
+      res.status(500).json({ error: 'Failed to save verified medical dictionary mapping.' });
+    }
+  });
+
+  app.delete('/api/supabase/medical-synonyms/:id', requireSupabaseAuth, requireAdminRole, async (req: AuthedRequest, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Synonym ID is required.' });
+      return;
+    }
+    try {
+      const { error } = await req.sbAuth!.client.from('medical_synonyms').delete().eq('id', id);
+      if (error && !isSchemaFallbackError(error)) throw error;
+      if (error && isSchemaFallbackError(error)) {
+        await req.sbAuth!.client.from('user_work').delete().eq('id', `${SYNONYM_WORK_PREFIX}${id}`);
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete dictionary mapping.' });
     }
   });
 
