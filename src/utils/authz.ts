@@ -1,4 +1,4 @@
-import { AppPage, User } from '../types/cghs';
+import type { AppPage, User } from '../types/cghs.ts';
 
 export type PortalLoginMode = 'admin' | 'user' | 'writer';
 

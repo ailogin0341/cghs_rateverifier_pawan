@@ -3,9 +3,9 @@ import type {
   MedicalClaimStatus,
   MedicalClaimSummary,
   PendingBillStatus,
-} from '../types/cghs';
+} from '../types/cghs.ts';
 
-import { paiseToRupees, toPaise } from './currency';
+import { paiseToRupees, toPaise } from './currency.ts';
 
 export type DerivedClaimStatus = MedicalClaimStatus;
 
