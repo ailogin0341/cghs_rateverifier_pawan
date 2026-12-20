@@ -1678,7 +1678,7 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                           </tbody>
                           <tfoot>
                             <tr className="bg-[#F0F6FC] border-t-2 border-blue-200 font-extrabold text-[#082653]">
-                              <td className="px-2.5 sm:px-4 py-2.5">Grand Total{rejectedCount > 0 && <div className="text-[10px] font-normal text-slate-500">Amount excludes rejected</div>}</td>
+                              <td className="px-2.5 sm:px-4 py-2.5" title={rejectedCount > 0 ? 'Amount excludes rejected entries' : undefined}>Grand Total</td>
                               <td className="px-2 sm:px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
                                 {totalRegisterEntries.toLocaleString('en-IN')}
                               </td>
@@ -1693,17 +1693,6 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                         </table>
                       </div>
 
-                      <div className="px-3.5 sm:px-4 py-2 bg-slate-50/80 border-t border-slate-100 text-[11px] text-slate-500 flex items-center justify-between gap-2 flex-wrap">
-                        <span>
-                          Click <strong className="text-[#0759C7]">Pending with Management</strong> arrow for IPD/OPD split
-                        </span>
-                        {rejectedCount > 0 && <span>Rejected entries need correction before being included in claimed, passed or pending financial totals.</span>}
-                        <span className="text-slate-500">
-                          {typeof summary.returnedCount === 'number' && summary.returnedCount > 0
-                            ? `${summary.returnedCount.toLocaleString('en-IN')} Returned / Objection (${formatInrFull(summary.returnedAmount || 0)}) excluded from Claimed & Pending KPIs`
-                            : 'Returned / Objection excluded from Claimed & Pending KPIs'}
-                        </span>
-                      </div>
                     </div>
 
                     {/* BELOW THE TABLE: Coy Writer Claims – Not Yet Received in Unit */}
