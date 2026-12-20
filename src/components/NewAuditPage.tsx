@@ -39,6 +39,7 @@ import {
   BillRecord,
   CghsRate,
   ExcludedMetadataItem,
+  MedicalSynonym,
   OtherChargeItem,
   SectionReconciliation,
   SystemConfig,
@@ -118,6 +119,10 @@ interface NewAuditPageProps {
   draftSessionId?: number;
   onChangeDraft: React.Dispatch<React.SetStateAction<AuditDraft>>;
   cghsMaster: CghsRate[];
+  medicalSynonyms?: MedicalSynonym[];
+  onSaveMedicalSynonym?: (
+    synonymInput: Omit<MedicalSynonym, 'id' | 'approvedBy' | 'approvalTimestamp'> & { id?: string }
+  ) => Promise<boolean>;
   config: SystemConfig;
   currentUser: User;
   supabaseEnabled?: boolean;

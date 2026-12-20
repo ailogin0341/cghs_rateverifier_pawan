@@ -124,19 +124,19 @@ export function ClaimRegisterReconciliationAlert({
     <section
       aria-label="Medical Claim Register Reconciliation Review"
       role="status"
-      className="rounded-xl border border-amber-300 bg-amber-50 p-4 shadow-2xs"
+      className="rounded-xl border border-red-400 bg-red-50 p-4 shadow-2xs"
     >
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
         <div className="flex items-start gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-lg bg-amber-100 border border-amber-300 text-amber-800 flex items-center justify-center shrink-0 mt-0.5">
+          <div className="w-9 h-9 rounded-lg bg-red-100 border border-red-300 text-red-700 flex items-center justify-center shrink-0 mt-0.5">
             <AlertTriangle className="w-5 h-5" />
           </div>
           <div className="min-w-0 space-y-1">
-            <h4 className="font-display text-sm font-bold text-amber-950">
+            <h4 className="font-display text-sm font-bold text-red-950">
               {reconciliation.reconciliationMessage ||
-                'Data Reconciliation Required — Medical Register and Portal figures do not match.'}
+                'RECONCILIATION FAILED — DIFFERENCE DETECTED'}
             </h4>
-            <p className="text-xs text-amber-900 leading-relaxed">
+            <p className="text-xs text-red-900 leading-relaxed">
               {count > 0 ? (
                 <>
                   <strong className="tabular-nums">{count.toLocaleString('en-IN')}</strong> Medical
@@ -182,13 +182,12 @@ export function ClaimRegisterReconciliationAlert({
                         reconciliation.partialPassedPendingAmount
                     )}
                   </strong>
-                  ) and overall Medical Register totals. Please verify the uploaded Medical Register
-                  entries.
+                  ) and overall Medical Register totals. Open Claim Register Upload to reconcile against the verified Excel sheet.
                 </>
               )}
             </p>
             {failedChecks.length > 0 && (
-              <ul className="text-[11px] text-amber-900/90 list-disc pl-4 space-y-0.5 pt-0.5">
+              <ul className="text-[11px] text-red-900 list-disc pl-4 space-y-0.5 pt-0.5">
                 {failedChecks.slice(0, 3).map((chk) => (
                   <li key={chk.id}>
                     <strong>{chk.label}:</strong> {chk.detail}
@@ -205,7 +204,7 @@ export function ClaimRegisterReconciliationAlert({
             onClick={() => void loadReconciliation()}
             disabled={refreshing}
             aria-label="Refresh reconciliation check"
-            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-white hover:bg-amber-100/70 border border-amber-300 text-amber-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-white hover:bg-red-100/70 border border-red-300 text-red-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             <span>Recheck</span>
@@ -213,7 +212,7 @@ export function ClaimRegisterReconciliationAlert({
           <button
             type="button"
             onClick={() => onNavigate('claimUpload')}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
           >
             <span>Open Claim Register Upload</span>
             <ArrowRight className="w-3.5 h-3.5" />

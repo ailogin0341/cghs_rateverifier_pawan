@@ -30,6 +30,7 @@ import {
   ClaimUnlockAuditEntry,
   CoyName,
   LoginHistoryEntry,
+  MedicalSynonym,
   PublicClaimSecuritySettings,
   SystemConfig,
   User,
@@ -52,6 +53,8 @@ const DEFAULT_CLAIM_SECURITY_SETTINGS: PublicClaimSecuritySettings = {
 interface AdminSettingsPageProps {
   config: SystemConfig;
   cghsMaster: CghsRate[];
+  medicalSynonyms?: MedicalSynonym[];
+  onDeleteMedicalSynonym?: (id: string) => Promise<boolean>;
   supabaseEnabled?: boolean;
   sbFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   onSaveConfig: (next: SystemConfig, message: string) => void;

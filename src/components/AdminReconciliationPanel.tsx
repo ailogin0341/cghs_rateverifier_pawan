@@ -334,7 +334,9 @@ export function AdminReconciliationPanel({
         { Metric: 'Status Mismatches', Value: s.statusMismatchCount },
         { Metric: 'Amount Mismatches', Value: s.amountMismatchCount },
         { Metric: 'IPD/OPD Classification Mismatches', Value: s.ipdOpdMismatchCount },
-        { Metric: 'Date/Period Mismatches', Value: s.datePeriodMismatchCount }
+        { Metric: 'Date/Period Mismatches', Value: s.datePeriodMismatchCount },
+        { Metric: 'Unimported Excel Rows', Value: s.unimportedExcelRowsCount ?? 0 },
+        { Metric: 'Unimported Excel Amount (INR)', Value: s.unimportedExcelAmount ?? 0 }
       );
     } else if (statusData) {
       summaryRows.push(
@@ -459,11 +461,15 @@ export function AdminReconciliationPanel({
           statusData?.lastState?.requiresReconciliation
       );
 
-  const bannerMessage = previewData
-    ? previewData.reconciliationMessage
-    : statusData?.integrityCheck?.reconciliationMessage ||
-      statusData?.lastState?.reconciliationMessage ||
-      'Checking Medical Register and Portal data integrity...';
+  const bannerMessage = effectiveRequiresReconciliation
+    ? (previewData?.reconciliationMessage ||
+        statusData?.integrityCheck?.reconciliationMessage ||
+        statusData?.lastState?.reconciliationMessage ||
+        'RECONCILIATION FAILED — DIFFERENCE DETECTED')
+    : (previewData?.reconciliationMessage ||
+        statusData?.integrityCheck?.reconciliationMessage ||
+        statusData?.lastState?.reconciliationMessage ||
+        'Data Reconciled Successfully — Excel and Portal Records Matched.');
 
   const summary = previewData?.summary;
   const lastState = statusData?.lastState;
@@ -541,7 +547,7 @@ export function AdminReconciliationPanel({
         <div>
           <h3 className="font-display font-bold text-slate-900 text-base flex items-center gap-2">
             {effectiveRequiresReconciliation ? (
-              <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0" />
+              <ShieldAlert className="w-5 h-5 text-red-600 shrink-0" />
             ) : (
               <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0" />
             )}
@@ -609,13 +615,13 @@ export function AdminReconciliationPanel({
           role="status"
           className={`rounded-xl border px-4 py-3 flex items-start justify-between gap-3 flex-wrap ${
             effectiveRequiresReconciliation
-              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              ? 'bg-red-50 border-red-300 text-red-950'
               : 'bg-emerald-50 border-emerald-200 text-emerald-950'
           }`}
         >
           <div className="flex items-start gap-2.5 min-w-0">
             {effectiveRequiresReconciliation ? (
-              <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+              <ShieldAlert className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
             ) : (
               <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
             )}
@@ -811,8 +817,8 @@ export function AdminReconciliationPanel({
             <div
               className={`mt-1 font-bold text-sm ${
                 (summary?.missingInDbCount ?? lastState?.missingCount ?? 0) > 0
-                  ? 'text-amber-700'
-                  : 'text-slate-900'
+                  ? 'text-red-700'
+                  : 'text-emerald-700'
               }`}
             >
               {(summary?.missingInDbCount ?? lastState?.missingCount ?? 0).toLocaleString('en-IN')}
@@ -824,7 +830,7 @@ export function AdminReconciliationPanel({
               className={`mt-1 font-bold text-sm ${
                 (summary?.excessInDbCount ?? lastState?.excessCount ?? 0) > 0
                   ? 'text-red-700'
-                  : 'text-slate-900'
+                  : 'text-emerald-700'
               }`}
             >
               {(summary?.excessInDbCount ?? lastState?.excessCount ?? 0).toLocaleString('en-IN')}
@@ -835,8 +841,8 @@ export function AdminReconciliationPanel({
             <div
               className={`mt-1 font-bold text-sm ${
                 (summary?.statusMismatchCount ?? lastState?.statusMismatchCount ?? 0) > 0
-                  ? 'text-amber-700'
-                  : 'text-slate-900'
+                  ? 'text-red-700'
+                  : 'text-emerald-700'
               }`}
             >
               {(summary?.statusMismatchCount ?? lastState?.statusMismatchCount ?? 0).toLocaleString(
@@ -849,8 +855,8 @@ export function AdminReconciliationPanel({
             <div
               className={`mt-1 font-bold text-sm ${
                 (summary?.amountMismatchCount ?? lastState?.amountMismatchCount ?? 0) > 0
-                  ? 'text-amber-700'
-                  : 'text-slate-900'
+                  ? 'text-red-700'
+                  : 'text-emerald-700'
               }`}
             >
               {(summary?.amountMismatchCount ?? lastState?.amountMismatchCount ?? 0).toLocaleString(
@@ -862,7 +868,13 @@ export function AdminReconciliationPanel({
             <div className="text-[11px] text-slate-500 font-medium">
               IPD / OPD &amp; Period Diffs
             </div>
-            <div className="mt-1 font-bold text-slate-900 text-sm">
+            <div
+              className={`mt-1 font-bold text-sm ${
+                summary && summary.ipdOpdMismatchCount + summary.datePeriodMismatchCount > 0
+                  ? 'text-red-700'
+                  : 'text-emerald-700'
+              }`}
+            >
               {summary
                 ? (
                     summary.ipdOpdMismatchCount + summary.datePeriodMismatchCount
@@ -871,6 +883,18 @@ export function AdminReconciliationPanel({
             </div>
           </div>
         </div>
+
+        {(summary?.unimportedExcelRowsCount ?? 0) > 0 && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-900 flex items-center justify-between flex-wrap gap-2">
+            <span>
+              <strong>{summary?.unimportedExcelRowsCount?.toLocaleString('en-IN')}</strong> Excel row(s)
+              {(summary?.unimportedExcelAmount ?? 0) > 0
+                ? ` (${formatInr(summary?.unimportedExcelAmount ?? 0)})`
+                : ''}{' '}
+              could not be parsed into the comparison set and require correction in Upload / Recovery.
+            </span>
+          </div>
+        )}
 
         {/* Category Comparison Table */}
         {previewData && previewData.categoryComparison.length > 0 && (

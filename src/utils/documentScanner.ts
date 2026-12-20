@@ -629,10 +629,13 @@ export async function reprocessBillImageDataUrl(
     quad !== FULL_QUAD &&
     quad !== DEFAULT_QUAD
   ) {
-    return warpPerspectiveAndEnhance(sourceDataUrl, quad, {
-      filterMode,
-      rotationDeg: normAngle as 0 | 90 | 180 | 270,
-    });
+    const warped = await warpPerspectiveAndEnhance(
+      sourceDataUrl,
+      quad,
+      normAngle as 0 | 90 | 180 | 270,
+      filterMode
+    );
+    return warped.dataUrl;
   }
   if (normAngle === 0 && filterMode === 'color') {
     return sourceDataUrl;

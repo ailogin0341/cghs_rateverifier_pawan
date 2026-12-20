@@ -177,9 +177,17 @@ export function matchExcelClaimsToDb(
         stage2Candidates.push({
           exIdx: i,
           dbIdx: j,
-          score: 200 + (toPaise(db.amountClaimed) === exClaimedP ? 20 : 0),
+          score:
+            200 +
+            (toPaise(db.amountClaimed) === exClaimedP ? 20 : 0) +
+            (isMeaningfulToken(exSub) && exSub === dbSub ? 15 : 0),
           reason: `CISF No. + Claim ID (${ex.claimRef})`,
         });
+        continue;
+      }
+
+      // If both sides carry distinct meaningful Claim Refs, they are distinct claims
+      if (isMeaningfulToken(exRef) && isMeaningfulToken(dbRef) && exRef !== dbRef) {
         continue;
       }
 
@@ -244,12 +252,21 @@ export function matchExcelClaimsToDb(
     for (const j of pool) {
       if (usedDbIdx.has(j)) continue;
       const db = dbRows[j];
+      const exRef = normCompactToken(ex.claimRef);
+      const dbRef = normCompactToken(db.claimRef);
+      if (isMeaningfulToken(exRef) && isMeaningfulToken(dbRef) && exRef !== dbRef) {
+        continue;
+      }
+      const dbYm = deps.extractDateYearMonth(db.remarks);
+      if (exYm && dbYm && (exYm.year !== dbYm.year || exYm.month !== dbYm.month)) {
+        continue;
+      }
+
       const dbClaimedP = toPaise(db.amountClaimed);
       const dbRel = normToken(db.patientRelation);
       const dbName = normToken(db.personnelName);
       const dbRank = normToken(db.rank);
       const dbHosp = normToken(db.hospitalName);
-      const dbYm = deps.extractDateYearMonth(db.remarks);
 
       let score = 0;
       const signals: string[] = [];
@@ -298,8 +315,8 @@ export function matchExcelClaimsToDb(
         signals.push('Period');
       }
 
-      // Require >= 55 points alongside same CISF No. so separate valid claims for same person don't false-match
-      if (score >= 55) {
+      // Require >= 60 points alongside same CISF No. so separate valid claims for same person never collapse
+      if (score >= 60) {
         stage3Candidates.push({
           exIdx: i,
           dbIdx: j,
@@ -481,7 +498,7 @@ export function buildClaimIntegrityReport(params: {
     requiresReconciliation: !allPassed,
     reconciliationMessage: allPassed
       ? 'Data Reconciled Successfully — Excel and Portal Records Matched.'
-      : 'Data Reconciliation Required — Medical Register and Portal figures do not match.',
+      : 'RECONCILIATION FAILED — DIFFERENCE DETECTED',
     duplicateKeyCount,
     potentialDuplicateCount,
     checks,
@@ -601,6 +618,9 @@ function summarizeRecordsForComparison(
 export function buildExcelToDbReconciliation(params: {
   excelRows: ReconcileCanonicalClaimRecord[];
   excelDuplicateRowsCount: number;
+  excelTotalDataRows?: number;
+  unimportedExcelRowsCount?: number;
+  unimportedExcelAmount?: number;
   dbRowsRaw: ReconcileCanonicalClaimRecord[];
   scopeYear: number | 'all';
   scopeMonth: number | 'all';
@@ -850,6 +870,35 @@ export function buildExcelToDbReconciliation(params: {
     };
   });
 
+  // Compare Year/Month classification buckets between Excel and DB in exact paise
+  const buildPeriodMap = (rows: ReconcileCanonicalClaimRecord[]) => {
+    const pMap = new Map<string, { count: number; claimedP: number; passedP: number }>();
+    for (const r of rows) {
+      const ym = params.deps.extractDateYearMonth(r.remarks);
+      const key = ym ? `${ym.year}-${String(ym.month).padStart(2, '0')}` : 'UNKNOWN';
+      const prev = pMap.get(key) || { count: 0, claimedP: 0, passedP: 0 };
+      prev.count += 1;
+      prev.claimedP += Math.max(0, toPaise(r.amountClaimed));
+      prev.passedP += Math.max(0, toPaise(r.amountPassed));
+      pMap.set(key, prev);
+    }
+    return pMap;
+  };
+  const exPeriods = buildPeriodMap(scopedExcel);
+  const dbPeriods = buildPeriodMap([...scopedDb, ...scopedDbDupes]);
+  const allPeriodKeys = new Set([...exPeriods.keys(), ...dbPeriods.keys()]);
+  let periodBucketMismatchCount = 0;
+  for (const pk of allPeriodKeys) {
+    const ep = exPeriods.get(pk) || { count: 0, claimedP: 0, passedP: 0 };
+    const dp = dbPeriods.get(pk) || { count: 0, claimedP: 0, passedP: 0 };
+    if (ep.count !== dp.count || ep.claimedP !== dp.claimedP || ep.passedP !== dp.passedP) {
+      periodBucketMismatchCount += 1;
+    }
+  }
+
+  const unimportedCount = Math.max(0, params.unimportedExcelRowsCount ?? 0);
+  const unimportedAmountPaise = Math.max(0, toPaise(params.unimportedExcelAmount ?? 0));
+
   const summary: ReconciliationSummaryCounters = {
     excelClaimCount: scopedExcel.length,
     dbClaimCount: scopedDb.length + scopedDbDupes.length,
@@ -873,22 +922,39 @@ export function buildExcelToDbReconciliation(params: {
     statusMismatchCount,
     amountMismatchCount,
     ipdOpdMismatchCount,
-    datePeriodMismatchCount,
+    datePeriodMismatchCount: Math.max(datePeriodMismatchCount, periodBucketMismatchCount),
     fieldMismatchCount,
     excelDuplicateRowsCount: params.excelDuplicateRowsCount,
+    unimportedExcelRowsCount: unimportedCount,
+    unimportedExcelAmount: paiseToRupees(unimportedAmountPaise),
+    excelTotalDataRows: params.excelTotalDataRows ?? params.excelRows.length,
   };
+
+  const allCategoriesReconciled = categoryComparison.every(
+    (c) =>
+      c.countDiff === 0 &&
+      toPaise(c.amountClaimedDiff) === 0 &&
+      toPaise(c.excelAmountPassed) === toPaise(c.dbAmountPassed) &&
+      toPaise(c.excelAmountPending) === toPaise(c.dbAmountPending)
+  );
 
   const isExactMatch =
     summary.countDiff === 0 &&
     toPaise(summary.grossAmountDiff) === 0 &&
+    toPaise(summary.eligibleClaimedDiff) === 0 &&
     toPaise(summary.passedAmountDiff) === 0 &&
     toPaise(summary.pendingAmountDiff) === 0 &&
+    allCategoriesReconciled &&
+    periodBucketMismatchCount === 0 &&
     summary.duplicateRecordsCount === 0 &&
     summary.missingInDbCount === 0 &&
     summary.excessInDbCount === 0 &&
     summary.statusMismatchCount === 0 &&
     summary.amountMismatchCount === 0 &&
-    summary.ipdOpdMismatchCount === 0;
+    summary.ipdOpdMismatchCount === 0 &&
+    summary.datePeriodMismatchCount === 0 &&
+    unimportedCount === 0 &&
+    unimportedAmountPaise === 0;
 
   return {
     summary,
@@ -899,6 +965,6 @@ export function buildExcelToDbReconciliation(params: {
     isExactMatch,
     reconciliationMessage: isExactMatch
       ? 'Data Reconciled Successfully — Excel and Portal Records Matched.'
-      : 'Data Reconciliation Required — Medical Register and Portal figures do not match.',
+      : 'RECONCILIATION FAILED — DIFFERENCE DETECTED',
   };
 }

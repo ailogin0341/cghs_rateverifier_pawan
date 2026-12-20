@@ -752,6 +752,8 @@ CREATE TABLE IF NOT EXISTS public.claim_import_history (
   total_rows INTEGER NOT NULL DEFAULT 0,
   imported_count INTEGER NOT NULL DEFAULT 0,
   updated_count INTEGER NOT NULL DEFAULT 0,
+  unchanged_count INTEGER NOT NULL DEFAULT 0,
+  needs_review_count INTEGER NOT NULL DEFAULT 0,
   rejected_count INTEGER NOT NULL DEFAULT 0,
   duplicate_count INTEGER NOT NULL DEFAULT 0,
   imported_by TEXT NOT NULL DEFAULT '',
@@ -764,6 +766,8 @@ CREATE TABLE IF NOT EXISTS public.claim_import_history (
 
 ALTER TABLE public.claim_import_history ADD COLUMN IF NOT EXISTS uploaded_by_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL;
 ALTER TABLE public.claim_import_history ADD COLUMN IF NOT EXISTS owner_scope TEXT NOT NULL DEFAULT 'admin';
+ALTER TABLE public.claim_import_history ADD COLUMN IF NOT EXISTS unchanged_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.claim_import_history ADD COLUMN IF NOT EXISTS needs_review_count INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_medical_claims_cisf_norm ON public.medical_claims (cisf_no_norm, source_row ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_medical_claims_account_lookup ON public.medical_claims (cisf_no_norm, account_hash);
@@ -1018,20 +1022,13 @@ BEGIN
         END IF;
 
         v_skipped_dup_count := v_skipped_dup_count + 1;
-        IF jsonb_array_length(COALESCE(p_error_summary, '[]'::jsonb) || v_extra_errors) < 50 THEN
-          v_extra_errors := v_extra_errors || jsonb_build_array(jsonb_build_object(
-            'rowNumber', COALESCE((v_elem->>'source_row')::INTEGER, 0),
-            'cisfNo', COALESCE(v_elem->>'cisf_no', '-'),
-            'name', COALESCE(v_elem->>'personnel_name', '-'),
-            'reason', 'Duplicate record — already exists in shared Claim Register (skipped)'
-          ));
-        END IF;
       END IF;
     END IF;
   END LOOP;
 
-  v_final_rejected_count := COALESCE(p_rejected_count, 0) + v_skipped_dup_count;
-  v_final_duplicate_count := COALESCE(p_duplicate_count, 0) + v_skipped_dup_count;
+  -- Keep Already Exists / Unchanged rows strictly separated from Rejected records
+  v_final_rejected_count := COALESCE(p_rejected_count, 0);
+  v_final_duplicate_count := COALESCE(p_duplicate_count, 0);
   v_final_errors := (
     SELECT COALESCE(jsonb_agg(item), '[]'::jsonb)
     FROM (
@@ -1049,6 +1046,8 @@ BEGIN
     total_rows,
     imported_count,
     updated_count,
+    unchanged_count,
+    needs_review_count,
     rejected_count,
     duplicate_count,
     imported_by,
@@ -1065,6 +1064,8 @@ BEGIN
     COALESCE(p_total_rows, 0),
     v_inserted_count,
     v_updated_count,
+    v_skipped_dup_count,
+    0,
     v_final_rejected_count,
     v_final_duplicate_count,
     COALESCE(p_imported_by, ''),
@@ -1078,10 +1079,11 @@ BEGIN
   );
 
   RETURN jsonb_build_object(
-    'diff_version', 2,
+    'diff_version', 3,
     'batch_id', p_batch_id,
     'imported_count', v_inserted_count,
     'updated_count', v_updated_count,
+    'unchanged_count', v_skipped_dup_count,
     'skipped_duplicate_count', v_skipped_dup_count,
     'rejected_count', v_final_rejected_count,
     'duplicate_count', v_final_duplicate_count
@@ -1089,7 +1091,8 @@ BEGIN
 END;
 $$;
 
--- Safe idempotent deduplication of any legacy ROW:/U: duplicate rows in public.medical_claims
+-- Safe idempotent deduplication of ONLY legacy ROW:/U: duplicate rows in public.medical_claims
+-- Preserves all existing 589+ canonical REF: / CLM: rows untouched and keeps multiple genuine claims with repeated claim_ref
 DO $$
 DECLARE
   v_has_legacy BOOLEAN;
@@ -1110,8 +1113,10 @@ BEGIN
         UPPER(REGEXP_REPLACE(TRIM(COALESCE(cisf_no_norm, cisf_no, '')), '\s+', '', 'g')) AS cisf_norm,
         LOWER(TRIM(COALESCE(account_hash, ''))) AS acct_hash,
         UPPER(REGEXP_REPLACE(TRIM(COALESCE(claim_ref, '')), '\s+', '', 'g')) AS ref_norm,
+        UPPER(REGEXP_REPLACE(TRIM(COALESCE(sub_bill_no, '')), '\s+', '', 'g')) AS sub_bill_norm,
         UPPER(REGEXP_REPLACE(TRIM(COALESCE(NULLIF(rank, ''), '-')), '\s+', ' ', 'g')) AS rank_norm,
         UPPER(REGEXP_REPLACE(TRIM(COALESCE(personnel_name, '')), '\s+', ' ', 'g')) AS name_norm,
+        UPPER(REGEXP_REPLACE(TRIM(COALESCE(patient_relation, '')), '\s+', ' ', 'g')) AS rel_norm,
         ROUND(COALESCE(amount_claimed, 0) * 100)::BIGINT::TEXT AS claimed_paise,
         COALESCE(NULLIF(TRIM(batch_id), ''), COALESCE(owner_scope, 'admin') || ':' || COALESCE(uploaded_by_user_id::TEXT, '') || ':' || TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI')) AS batch_group,
         amount_passed,
@@ -1122,23 +1127,45 @@ BEGIN
         created_at,
         updated_at
       FROM public.medical_claims
+      WHERE claim_key LIKE 'U:%' OR claim_key LIKE 'ROW:%'
     ),
     base_sig AS (
       SELECT
         *,
-        CASE
-          WHEN ref_norm <> '' THEN 'REF:' || cisf_norm || ':' || SUBSTR(acct_hash, 1, 12) || ':' || ref_norm
-          ELSE 'CLM:' || SUBSTR(ENCODE(SHA256(CONVERT_TO(cisf_norm || '|' || acct_hash || '|' || rank_norm || '|' || name_norm || '|' || claimed_paise, 'UTF8')), 'hex'), 1, 24)
-        END AS base_key
+        'CLM:' || SUBSTR(
+          ENCODE(
+            SHA256(
+              CONVERT_TO(
+                cisf_norm || '|' || acct_hash || '|' || sub_bill_norm || '|' || rank_norm || '|' || name_norm || '|' || rel_norm || '|' || claimed_paise || '|' || ref_norm,
+                'UTF8'
+              )
+            ),
+            'hex'
+          ),
+          1,
+          24
+        ) AS base_key
       FROM computed
     ),
     numbered AS (
       SELECT
         *,
-        CASE
-          WHEN base_key LIKE 'REF:%' THEN base_key
-          WHEN claim_key LIKE (base_key || ':%') AND SUBSTR(claim_key, LENGTH(base_key) + 2) ~ '^[0-9]+$' THEN claim_key
-          ELSE base_key || ':' || ROW_NUMBER() OVER (
+        ROW_NUMBER() OVER (
+          PARTITION BY batch_group, base_key
+          ORDER BY source_row ASC, created_at ASC, id ASC
+        ) AS batch_occ,
+        base_key || CASE
+          WHEN ref_norm <> '' THEN CASE
+            WHEN ROW_NUMBER() OVER (
+              PARTITION BY batch_group, base_key
+              ORDER BY source_row ASC, created_at ASC, id ASC
+            ) = 1 THEN ':REF'
+            ELSE ':REF:' || ROW_NUMBER() OVER (
+              PARTITION BY batch_group, base_key
+              ORDER BY source_row ASC, created_at ASC, id ASC
+            )::TEXT
+          END
+          ELSE ':' || ROW_NUMBER() OVER (
             PARTITION BY batch_group, base_key
             ORDER BY source_row ASC, created_at ASC, id ASC
           )::TEXT

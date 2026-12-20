@@ -20,6 +20,8 @@ import {
   ClaimImportResponse,
   ClaimPortalStats,
   ClaimPreviewResponse,
+  ClaimRecoverRowsResponse,
+  ClaimRecoveryEditableRow,
   ClaimRejectedDecision,
   ClaimRejectedRow,
   ToastType,
@@ -96,6 +98,8 @@ export function AdminClaimUploadPage({
     totalRows: number;
     importedCount: number;
     updatedCount: number;
+    unchangedCount: number;
+    needsReviewCount: number;
     rejectedCount: number;
     duplicateCount: number;
     rejectedNotImportedCount: number;
@@ -103,9 +107,41 @@ export function AdminClaimUploadPage({
     remainingUnprocessedCount: number;
     rejectedAttemptedCount: number;
     rejectedImportedCount: number;
+    excelGrossAmount?: number;
     storageSaved: boolean;
+    warnings?: string[];
+    reconcileStatus?: {
+      isExactMatch: boolean;
+      reconciliationMessage: string;
+      countDiff: number;
+      grossAmountDiff: number;
+      missingInDbCount: number;
+    };
     rejectedRows: ClaimRejectedRow[];
   } | null>(null);
+
+  // Inline Recovery Table state for rejected / needs-review rows
+  const [recoveryEdits, setRecoveryEdits] = useState<
+    Record<
+      number,
+      {
+        cisfNo: string;
+        rank: string;
+        personnelName: string;
+        patientRelation: string;
+        subBillNo: string;
+        claimRef: string;
+        amountClaimed: string;
+        amountPassed: string;
+        remarks: string;
+        accountNo: string;
+        approveMismatchException: boolean;
+        confirmSeparateClaim: boolean;
+      }
+    >
+  >({});
+  const [selectedRecoveryRows, setSelectedRecoveryRows] = useState<number[]>([]);
+  const [recoveringRows, setRecoveringRows] = useState(false);
 
   // Two-Stage Admin Approval Dialog State
   const [approvalModalOpen, setApprovalModalOpen] = useState(false);
@@ -174,6 +210,43 @@ export function AdminClaimUploadPage({
   useEffect(() => {
     void fetchHistoryAndStats();
   }, [fetchHistoryAndStats]);
+
+  // Keep inline recovery editable fields synchronized whenever unresolved rows update
+  useEffect(() => {
+    const rows = lastImportResult?.rejectedRows || [];
+    if (rows.length === 0) {
+      setRecoveryEdits({});
+      setSelectedRecoveryRows([]);
+      return;
+    }
+    setRecoveryEdits((prev) => {
+      const next: typeof prev = {};
+      for (const r of rows) {
+        next[r.rowNumber] = prev[r.rowNumber] || {
+          cisfNo: r.cisfNo && r.cisfNo !== '-' ? String(r.cisfNo) : '',
+          rank: r.rank && r.rank !== '-' ? String(r.rank) : '-',
+          personnelName: r.name && r.name !== '-' ? String(r.name) : '',
+          patientRelation: r.patientRelation || '',
+          subBillNo: r.subBillNo || '',
+          claimRef: r.claimRef || '',
+          amountClaimed:
+            r.amountClaimed !== undefined && r.amountClaimed !== null ? String(r.amountClaimed) : '',
+          amountPassed:
+            r.amountPassed !== undefined && r.amountPassed !== null ? String(r.amountPassed) : '0',
+          remarks: r.remarks || '',
+          accountNo: '',
+          approveMismatchException: r.rejectionCategory === 'amount_mismatch',
+          confirmSeparateClaim: r.rejectionCategory === 'duplicate',
+        };
+      }
+      return next;
+    });
+    setSelectedRecoveryRows((prev) => {
+      const validSet = new Set(rows.map((r) => r.rowNumber));
+      const kept = prev.filter((n) => validSet.has(n));
+      return kept.length > 0 ? kept : rows.map((r) => r.rowNumber);
+    });
+  }, [lastImportResult?.rejectedRows]);
 
   const runPreview = useCallback(
     async (fileName: string, fileBase64: string, mode: ClaimImportMode) => {
@@ -308,6 +381,8 @@ export function AdminClaimUploadPage({
             totalRows: data.totalRows ?? preview.totalRows,
             importedCount: 0,
             updatedCount: 0,
+            unchangedCount: data.unchangedCount ?? data.skippedUnchangedCount ?? 0,
+            needsReviewCount: data.needsReviewCount ?? data.rejectedRows.length,
             rejectedCount: data.rejectedCount ?? data.rejectedRows.length,
             duplicateCount: data.duplicateCount ?? 0,
             rejectedNotImportedCount:
@@ -319,7 +394,10 @@ export function AdminClaimUploadPage({
               data.remainingUnprocessedCount ?? data.rejectedRows.length,
             rejectedAttemptedCount: data.rejectedAttemptedCount ?? 0,
             rejectedImportedCount: data.rejectedImportedCount ?? 0,
+            excelGrossAmount: data.excelGrossAmount,
             storageSaved: false,
+            warnings: data.warnings,
+            reconcileStatus: data.reconcileStatus,
             rejectedRows: data.rejectedRows,
           });
         }
@@ -338,6 +416,8 @@ export function AdminClaimUploadPage({
         totalRows: data.totalRows ?? preview.totalRows,
         importedCount: data.importedCount ?? 0,
         updatedCount: data.updatedCount ?? 0,
+        unchangedCount: data.unchangedCount ?? data.skippedUnchangedCount ?? 0,
+        needsReviewCount: data.needsReviewCount ?? 0,
         rejectedCount: data.rejectedCount ?? 0,
         duplicateCount: data.duplicateCount ?? 0,
         rejectedNotImportedCount: data.rejectedNotImportedCount ?? nextRejectedRows.length,
@@ -347,7 +427,10 @@ export function AdminClaimUploadPage({
         remainingUnprocessedCount: data.remainingUnprocessedCount ?? nextRejectedRows.length,
         rejectedAttemptedCount: data.rejectedAttemptedCount ?? 0,
         rejectedImportedCount: data.rejectedImportedCount ?? 0,
+        excelGrossAmount: data.excelGrossAmount,
         storageSaved: Boolean(data.storageSaved),
+        warnings: data.warnings,
+        reconcileStatus: data.reconcileStatus,
         rejectedRows: nextRejectedRows,
       });
 
@@ -453,6 +536,8 @@ export function AdminClaimUploadPage({
           totalRows: data.totalRows ?? preview.totalRows,
           importedCount: data.importedCount ?? 0,
           updatedCount: data.updatedCount ?? 0,
+          unchangedCount: data.unchangedCount ?? data.skippedUnchangedCount ?? 0,
+          needsReviewCount: data.needsReviewCount ?? 0,
           rejectedCount: data.rejectedCount ?? 0,
           duplicateCount: data.duplicateCount ?? 0,
           rejectedNotImportedCount: data.rejectedNotImportedCount ?? nextRejectedRows.length,
@@ -462,7 +547,10 @@ export function AdminClaimUploadPage({
           remainingUnprocessedCount: data.remainingUnprocessedCount ?? nextRejectedRows.length,
           rejectedAttemptedCount: data.rejectedAttemptedCount ?? 0,
           rejectedImportedCount: data.rejectedImportedCount ?? 0,
+          excelGrossAmount: data.excelGrossAmount,
           storageSaved: Boolean(data.storageSaved),
+          warnings: data.warnings,
+          reconcileStatus: data.reconcileStatus,
           rejectedRows: nextRejectedRows,
         });
 
@@ -559,6 +647,7 @@ export function AdminClaimUploadPage({
         importedCount: lastImportResult.importedCount + importedDelta,
         updatedCount: lastImportResult.updatedCount + updatedDelta,
         rejectedCount: nextRejectedCount,
+        needsReviewCount: Math.max(0, lastImportResult.needsReviewCount - rescuedDelta),
         duplicateCount: lastImportResult.duplicateCount + dupDelta,
         rejectedNotImportedCount: nextRejectedRows.length,
         requiresCorrectionCount: nextRejectedRows.filter((r) => r.requiresCorrection).length,
@@ -595,6 +684,7 @@ export function AdminClaimUploadPage({
       );
 
       await fetchHistoryAndStats();
+      setReconcileRefreshSignal((n) => n + 1);
       notifyClaimsRegisterUpdated();
     } catch (err) {
       const msg =
@@ -603,6 +693,126 @@ export function AdminClaimUploadPage({
       onToast(msg, 'error');
     } finally {
       setExceptionApproving(false);
+    }
+  };
+
+  const handleRecoverRows = async (targetRowNums: number[]) => {
+    if (!lastImportResult || targetRowNums.length === 0 || recoveringRows) return;
+    setRecoveringRows(true);
+    setErrorMsg(null);
+    try {
+      const payloadRows: ClaimRecoveryEditableRow[] = targetRowNums.map((rowNumber) => {
+        const ed = recoveryEdits[rowNumber];
+        const orig = lastImportResult.rejectedRows.find((r) => r.rowNumber === rowNumber);
+        return {
+          rowNumber,
+          cisfNo: ed?.cisfNo ?? (orig?.cisfNo !== '-' ? orig?.cisfNo || '' : ''),
+          rank: ed?.rank ?? (orig?.rank || '-'),
+          personnelName: ed?.personnelName ?? (orig?.name !== '-' ? orig?.name || '' : ''),
+          patientRelation: ed?.patientRelation ?? (orig?.patientRelation || ''),
+          subBillNo: ed?.subBillNo ?? (orig?.subBillNo || ''),
+          claimRef: ed?.claimRef ?? (orig?.claimRef || ''),
+          hospitalName: orig?.hospitalName || '',
+          amountClaimed: ed?.amountClaimed ?? (orig?.amountClaimed ?? 0),
+          amountPassed: ed?.amountPassed ?? (orig?.amountPassed ?? 0),
+          remarks: ed?.remarks ?? (orig?.remarks || ''),
+          accountNo: ed?.accountNo || '',
+          approveMismatchException: Boolean(ed?.approveMismatchException),
+          confirmSeparateClaim: Boolean(ed?.confirmSeparateClaim),
+        };
+      });
+
+      const resp = await sbFetch(`${apiBase}/recover-rows`, {
+        method: 'POST',
+        body: JSON.stringify({
+          batchId: lastImportResult.batchId,
+          fileName: lastImportResult.fileName,
+          rows: payloadRows,
+        }),
+      });
+      const { data: parsedData, rawText, isJson } =
+        await safeParseJsonResponse<ClaimRecoverRowsResponse>(resp);
+      const data = parsedData ?? ({} as ClaimRecoverRowsResponse);
+
+      if (!resp.ok || !isJson || !data.ok) {
+        const msg = extractSafeApiError(
+          resp,
+          data,
+          rawText,
+          'Unable to recover selected claim rows.'
+        );
+        setErrorMsg(msg);
+        onToast(msg, 'error');
+        return;
+      }
+
+      const recoveredSet = new Set(data.recoveredRowNumbers || []);
+      const failedByRow = new Map<number, ClaimRejectedRow>();
+      for (const f of data.failedRows || []) {
+        failedByRow.set(f.rowNumber, f);
+      }
+
+      const nextRejectedRows = lastImportResult.rejectedRows
+        .filter((r) => !recoveredSet.has(r.rowNumber))
+        .map((r) => failedByRow.get(r.rowNumber) || r);
+
+      const importedDelta = data.importedCount ?? 0;
+      const updatedDelta = data.updatedCount ?? 0;
+      const unchangedDelta = data.unchangedCount ?? 0;
+
+      setLastImportResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              batchId: data.batchId || prev.batchId,
+              importedCount: prev.importedCount + importedDelta,
+              updatedCount: prev.updatedCount + updatedDelta,
+              unchangedCount: prev.unchangedCount + unchangedDelta,
+              needsReviewCount: Math.max(0, prev.needsReviewCount - recoveredSet.size),
+              rejectedCount: Math.max(0, prev.rejectedCount - recoveredSet.size),
+              rejectedNotImportedCount: nextRejectedRows.length,
+              requiresCorrectionCount: nextRejectedRows.filter((r) => r.requiresCorrection).length,
+              remainingUnprocessedCount: nextRejectedRows.length,
+              rejectedRows: nextRejectedRows,
+              reconcileStatus:
+                prev.reconcileStatus && nextRejectedRows.length === 0
+                  ? {
+                      ...prev.reconcileStatus,
+                      missingInDbCount: Math.max(
+                        0,
+                        prev.reconcileStatus.missingInDbCount - recoveredSet.size
+                      ),
+                    }
+                  : prev.reconcileStatus,
+            }
+          : null
+      );
+
+      if (data.stats) setStats(data.stats);
+
+      onLogAudit(
+        'CLAIM_ROWS_RECOVERED',
+        `Recovered ${data.recoveredCount} claim row(s) (${importedDelta} inserted, ${updatedDelta} updated, ${unchangedDelta} unchanged) for ${lastImportResult.fileName}`
+      );
+      if (recoveredSet.size > 0) {
+        onToast(
+          `Recovered ${recoveredSet.size} claim row(s) (${importedDelta} added, ${updatedDelta} updated${unchangedDelta > 0 ? `, ${unchangedDelta} already existed` : ''}).`,
+          'success'
+        );
+      } else if (data.failedRows?.length) {
+        onToast(data.failedRows[0].reason, 'error');
+      }
+
+      await fetchHistoryAndStats();
+      setReconcileRefreshSignal((n) => n + 1);
+      notifyClaimsRegisterUpdated();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to recover selected claim rows.';
+      setErrorMsg(msg);
+      onToast(msg, 'error');
+    } finally {
+      setRecoveringRows(false);
     }
   };
 
@@ -824,10 +1034,26 @@ export function AdminClaimUploadPage({
           )}
 
           {lastImportResult && (
-            <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 space-y-3">
+            <div
+              className={`rounded-lg p-4 space-y-3 border ${
+                lastImportResult.reconcileStatus && !lastImportResult.reconcileStatus.isExactMatch
+                  ? 'bg-red-50/70 border-red-300'
+                  : 'bg-emerald-50 border-emerald-200'
+              }`}
+            >
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2 text-emerald-900 font-semibold text-sm">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                <div
+                  className={`flex items-center gap-2 font-semibold text-sm ${
+                    lastImportResult.reconcileStatus && !lastImportResult.reconcileStatus.isExactMatch
+                      ? 'text-red-950'
+                      : 'text-emerald-900'
+                  }`}
+                >
+                  {lastImportResult.reconcileStatus && !lastImportResult.reconcileStatus.isExactMatch ? (
+                    <ShieldAlert className="w-4 h-4 text-red-700 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  )}
                   <span>
                     Final Import Summary: {lastImportResult.fileName} ({lastImportResult.mode.toUpperCase()})
                   </span>
@@ -836,7 +1062,7 @@ export function AdminClaimUploadPage({
                   {canApproveFromSummary && (
                     <button
                       type="button"
-                      disabled={exceptionApproving}
+                      disabled={exceptionApproving || recoveringRows}
                       onClick={() => openExceptionApprovalDialog('summary')}
                       className="inline-flex items-center gap-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shadow-sm"
                     >
@@ -853,106 +1079,313 @@ export function AdminClaimUploadPage({
                       className="inline-flex items-center gap-1.5 bg-white hover:bg-red-50 text-red-800 border border-red-300 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Download Rejected Records (.xlsx)</span>
+                      <span>Download Unresolved (.xlsx)</span>
                     </button>
                   )}
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-emerald-950 tabular-nums">
-                <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
-                  <div className="text-[11px] text-slate-600">Total Detected</div>
+              {lastImportResult.reconcileStatus && (
+                <div
+                  role="status"
+                  className={`rounded-lg border px-3 py-2 text-xs font-semibold flex items-center justify-between flex-wrap gap-2 ${
+                    lastImportResult.reconcileStatus.isExactMatch
+                      ? 'bg-white/90 border-emerald-300 text-emerald-900'
+                      : 'bg-red-100/90 border-red-400 text-red-950'
+                  }`}
+                >
+                  <span>{lastImportResult.reconcileStatus.reconciliationMessage}</span>
+                  {!lastImportResult.reconcileStatus.isExactMatch && (
+                    <span className="font-mono text-[11px] tabular-nums">
+                      Count Diff: {lastImportResult.reconcileStatus.countDiff} &middot; Amount Diff:{' '}
+                      {formatInr(lastImportResult.reconcileStatus.grossAmountDiff)} &middot; Missing in DB:{' '}
+                      {lastImportResult.reconcileStatus.missingInDbCount}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs tabular-nums">
+                <div className="bg-white/90 border border-slate-200 rounded px-2.5 py-1.5">
+                  <div className="text-[11px] text-slate-600">Excel Claims</div>
                   <div className="font-bold text-slate-900">{lastImportResult.totalRows}</div>
                 </div>
-                <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
-                  <div className="text-[11px] text-slate-600">Inserted</div>
+                <div className="bg-white/90 border border-emerald-200 rounded px-2.5 py-1.5">
+                  <div className="text-[11px] text-slate-600">Newly Inserted</div>
                   <div className="font-bold text-emerald-700">{lastImportResult.importedCount}</div>
                 </div>
-                <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
+                <div className="bg-white/90 border border-blue-200 rounded px-2.5 py-1.5">
                   <div className="text-[11px] text-slate-600">Updated</div>
                   <div className="font-bold text-blue-700">{lastImportResult.updatedCount}</div>
                 </div>
-                <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
-                  <div className="text-[11px] text-slate-600">Duplicates Skipped</div>
-                  <div className="font-bold text-amber-700">{lastImportResult.duplicateCount}</div>
+                <div className="bg-white/90 border border-slate-200 rounded px-2.5 py-1.5">
+                  <div className="text-[11px] text-slate-600">Already Exists</div>
+                  <div className="font-bold text-slate-700">{lastImportResult.unchangedCount}</div>
                 </div>
-                <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
-                  <div className="text-[11px] text-slate-600">Rejected Not Imported</div>
-                  <div className="font-bold text-red-700">
-                    {lastImportResult.rejectedNotImportedCount}
-                  </div>
+                <div className="bg-white/90 border border-amber-200 rounded px-2.5 py-1.5">
+                  <div className="text-[11px] text-slate-600">Needs Review</div>
+                  <div className="font-bold text-amber-800">{lastImportResult.needsReviewCount}</div>
                 </div>
-                <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
-                  <div className="text-[11px] text-slate-600">Requiring Correction</div>
-                  <div className="font-bold text-red-700">
-                    {lastImportResult.requiresCorrectionCount}
-                  </div>
+                <div className="bg-white/90 border border-red-200 rounded px-2.5 py-1.5">
+                  <div className="text-[11px] text-slate-600">Rejected</div>
+                  <div className="font-bold text-red-700">{lastImportResult.rejectedCount}</div>
                 </div>
-                <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
-                  <div className="text-[11px] text-slate-600">Remaining Unprocessed</div>
-                  <div className="font-bold text-slate-800">
-                    {lastImportResult.remainingUnprocessedCount}
-                  </div>
-                </div>
-                {lastImportResult.rejectedAttemptedCount > 0 && (
-                  <div className="bg-white/80 border border-emerald-200 rounded px-2.5 py-1.5">
-                    <div className="text-[11px] text-slate-600">Rejected Rescued</div>
-                    <div className="font-bold text-emerald-800">
-                      {lastImportResult.rejectedImportedCount} /{' '}
-                      {lastImportResult.rejectedAttemptedCount}
-                    </div>
-                  </div>
-                )}
               </div>
 
-              {lastImportResult.storageSaved && (
-                <div className="text-xs text-emerald-800">
-                  Original Excel file archived in private Supabase Storage.
+              {typeof lastImportResult.excelGrossAmount === 'number' && (
+                <div className="text-xs text-slate-700 flex flex-wrap items-center gap-4 tabular-nums">
+                  <span>
+                    Excel Gross Claimed: <strong>{formatInr(lastImportResult.excelGrossAmount)}</strong>
+                  </span>
+                  {lastImportResult.duplicateCount > 0 && (
+                    <span>
+                      Duplicates Skipped: <strong>{lastImportResult.duplicateCount}</strong>
+                    </span>
+                  )}
+                  {lastImportResult.storageSaved && (
+                    <span className="text-emerald-800">
+                      Original Excel archived in private Supabase Storage.
+                    </span>
+                  )}
                 </div>
               )}
 
               {lastImportResult.rejectedRows.length > 0 && (
                 <div className="bg-white border border-red-200 rounded-lg overflow-hidden">
-                  <div className="px-3 py-2 bg-red-50 border-b border-red-200 text-xs font-semibold text-red-900">
-                    Rejected / Unimported Records ({lastImportResult.rejectedRows.length})
+                  <div className="px-3 py-2.5 bg-red-50 border-b border-red-200 flex items-center justify-between flex-wrap gap-2">
+                    <div className="text-xs font-semibold text-red-900">
+                      Inline Missing / Rejected Claim Recovery ({lastImportResult.rejectedRows.length})
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        disabled={recoveringRows}
+                        onClick={() =>
+                          setSelectedRecoveryRows(lastImportResult.rejectedRows.map((r) => r.rowNumber))
+                        }
+                        className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        disabled={recoveringRows}
+                        onClick={() => setSelectedRecoveryRows([])}
+                        className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700"
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        disabled={recoveringRows || selectedRecoveryRows.length === 0}
+                        onClick={() => void handleRecoverRows(selectedRecoveryRows)}
+                        className="px-3 py-1 rounded bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${recoveringRows ? 'animate-spin' : ''}`} />
+                        <span>
+                          {recoveringRows
+                            ? 'Recovering...'
+                            : `Recover Selected (${selectedRecoveryRows.length})`}
+                        </span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="overflow-x-auto max-h-56">
+                  <div className="overflow-x-auto max-h-96">
                     <table className="w-full text-xs text-left border-collapse">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-700 sticky top-0">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-700 sticky top-0 z-10">
                         <tr>
-                          <th className="px-3 py-2">Excel Row No.</th>
-                          <th className="px-3 py-2">CISF No.</th>
-                          <th className="px-3 py-2">Sub-Bill No.</th>
-                          <th className="px-3 py-2">Name</th>
-                          <th className="px-3 py-2 text-right">Amount Claimed</th>
-                          <th className="px-3 py-2 text-right">Amount Passed</th>
-                          <th className="px-3 py-2">Rejection Reason</th>
+                          <th className="px-2.5 py-2 w-8">Sel</th>
+                          <th className="px-2.5 py-2">Row</th>
+                          <th className="px-2.5 py-2 min-w-[115px]">CISF No.</th>
+                          <th className="px-2.5 py-2 min-w-[160px]">Rank &amp; Name</th>
+                          <th className="px-2.5 py-2 min-w-[140px]">Patient / Ref</th>
+                          <th className="px-2.5 py-2 min-w-[120px]">Claimed / Passed (₹)</th>
+                          <th className="px-2.5 py-2 min-w-[140px]">Account / Remarks</th>
+                          <th className="px-2.5 py-2 min-w-[200px]">Rejection Reason &amp; Fix</th>
+                          <th className="px-2.5 py-2 text-right">Action</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {lastImportResult.rejectedRows.map((rej, idx) => (
-                          <tr key={`final-rej-${rej.rowNumber}-${idx}`} className="hover:bg-red-50/30">
-                            <td className="px-3 py-1.5 font-mono tabular-nums text-slate-700">
-                              {rej.rowNumber}
-                            </td>
-                            <td className="px-3 py-1.5 font-mono text-slate-900">{rej.cisfNo}</td>
-                            <td className="px-3 py-1.5 font-mono text-slate-700">
-                              {rej.subBillNo || '-'}
-                            </td>
-                            <td className="px-3 py-1.5 text-slate-800">{rej.name}</td>
-                            <td className="px-3 py-1.5 text-right tabular-nums text-slate-800">
-                              {typeof rej.amountClaimed === 'number'
-                                ? formatInr(rej.amountClaimed)
-                                : rej.amountClaimed || '-'}
-                            </td>
-                            <td className="px-3 py-1.5 text-right tabular-nums text-slate-800">
-                              {typeof rej.amountPassed === 'number'
-                                ? formatInr(rej.amountPassed)
-                                : rej.amountPassed || '-'}
-                            </td>
-                            <td className="px-3 py-1.5 text-red-800">{rej.reason}</td>
-                          </tr>
-                        ))}
+                      <tbody className="divide-y divide-slate-100 align-top">
+                        {lastImportResult.rejectedRows.map((rej, idx) => {
+                          const checked = selectedRecoveryRows.includes(rej.rowNumber);
+                          const ed = recoveryEdits[rej.rowNumber];
+                          const updateField = (
+                            patch: Partial<NonNullable<typeof ed>>
+                          ) =>
+                            setRecoveryEdits((prev) => ({
+                              ...prev,
+                              [rej.rowNumber]: { ...(prev[rej.rowNumber] || {
+                                cisfNo: rej.cisfNo && rej.cisfNo !== '-' ? rej.cisfNo : '',
+                                rank: rej.rank || '-',
+                                personnelName: rej.name && rej.name !== '-' ? rej.name : '',
+                                patientRelation: rej.patientRelation || '',
+                                subBillNo: rej.subBillNo || '',
+                                claimRef: rej.claimRef || '',
+                                amountClaimed: String(rej.amountClaimed ?? ''),
+                                amountPassed: String(rej.amountPassed ?? '0'),
+                                remarks: rej.remarks || '',
+                                accountNo: '',
+                                approveMismatchException: rej.rejectionCategory === 'amount_mismatch',
+                                confirmSeparateClaim: rej.rejectionCategory === 'duplicate',
+                              }), ...patch },
+                            }));
+                          const passedExceedsClaimed =
+                            (Number(ed?.amountPassed) || 0) > (Number(ed?.amountClaimed) || 0);
+
+                          return (
+                            <tr
+                              key={`final-rej-${rej.rowNumber}-${idx}`}
+                              className={checked ? 'bg-blue-50/30' : 'hover:bg-red-50/20'}
+                            >
+                              <td className="px-2.5 py-2">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={recoveringRows}
+                                  onChange={() =>
+                                    setSelectedRecoveryRows((prev) =>
+                                      prev.includes(rej.rowNumber)
+                                        ? prev.filter((n) => n !== rej.rowNumber)
+                                        : [...prev, rej.rowNumber]
+                                    )
+                                  }
+                                  aria-label={`Select Excel row ${rej.rowNumber} for recovery`}
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 font-mono tabular-nums text-slate-700">
+                                {rej.rowNumber}
+                              </td>
+                              <td className="px-2.5 py-2 space-y-1">
+                                <input
+                                  type="text"
+                                  value={ed?.cisfNo ?? ''}
+                                  onChange={(e) => updateField({ cisfNo: e.target.value })}
+                                  placeholder="CISF No."
+                                  aria-label={`CISF No row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-300 rounded font-mono text-[11px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={ed?.subBillNo ?? ''}
+                                  onChange={(e) => updateField({ subBillNo: e.target.value })}
+                                  placeholder="Sub-Bill"
+                                  aria-label={`Sub-Bill row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-200 rounded font-mono text-[11px] text-slate-600"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 space-y-1">
+                                <input
+                                  type="text"
+                                  value={ed?.rank ?? ''}
+                                  onChange={(e) => updateField({ rank: e.target.value })}
+                                  placeholder="Rank"
+                                  aria-label={`Rank row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-200 rounded text-[11px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={ed?.personnelName ?? ''}
+                                  onChange={(e) => updateField({ personnelName: e.target.value })}
+                                  placeholder="Personnel Name"
+                                  aria-label={`Personnel Name row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-300 rounded text-[11px] font-medium"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 space-y-1">
+                                <input
+                                  type="text"
+                                  value={ed?.patientRelation ?? ''}
+                                  onChange={(e) => updateField({ patientRelation: e.target.value })}
+                                  placeholder="Patient / Relation"
+                                  aria-label={`Patient relation row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-200 rounded text-[11px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={ed?.claimRef ?? ''}
+                                  onChange={(e) => updateField({ claimRef: e.target.value })}
+                                  placeholder="Letter No. / Ref"
+                                  aria-label={`Claim Ref row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-200 rounded font-mono text-[11px]"
+                                />
+                              </td>
+                              <td className="px-2.5 py-2 space-y-1 tabular-nums">
+                                <input
+                                  type="text"
+                                  value={ed?.amountClaimed ?? ''}
+                                  onChange={(e) => updateField({ amountClaimed: e.target.value })}
+                                  placeholder="Claimed ₹"
+                                  aria-label={`Amount Claimed row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-300 rounded text-right text-[11px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={ed?.amountPassed ?? ''}
+                                  onChange={(e) => updateField({ amountPassed: e.target.value })}
+                                  placeholder="Passed ₹"
+                                  aria-label={`Amount Passed row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-200 rounded text-right text-[11px]"
+                                />
+                                {passedExceedsClaimed && (
+                                  <label className="flex items-center gap-1 text-[10px] text-amber-900 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(ed?.approveMismatchException)}
+                                      onChange={(e) =>
+                                        updateField({ approveMismatchException: e.target.checked })
+                                      }
+                                    />
+                                    <span>Approve Excess</span>
+                                  </label>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 space-y-1">
+                                <input
+                                  type="password"
+                                  value={ed?.accountNo ?? ''}
+                                  onChange={(e) => updateField({ accountNo: e.target.value })}
+                                  placeholder={rej.accountMissing ? 'Account No. (Optional)' : 'Update Acct (Optional)'}
+                                  aria-label={`Account No row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-200 rounded text-[11px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={ed?.remarks ?? ''}
+                                  onChange={(e) => updateField({ remarks: e.target.value })}
+                                  placeholder="Status / Remarks"
+                                  aria-label={`Remarks row ${rej.rowNumber}`}
+                                  className="w-full px-1.5 py-1 border border-slate-200 rounded text-[11px]"
+                                />
+                                <label className="flex items-center gap-1 text-[10px] text-slate-700 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(ed?.confirmSeparateClaim)}
+                                    onChange={(e) =>
+                                      updateField({ confirmSeparateClaim: e.target.checked })
+                                    }
+                                  />
+                                  <span>Separate Claim</span>
+                                </label>
+                              </td>
+                              <td className="px-2.5 py-2 text-[11px] space-y-1">
+                                <div className="text-red-800 font-medium">{rej.reason}</div>
+                                {rej.suggestedCorrection && (
+                                  <div className="text-slate-600 italic">{rej.suggestedCorrection}</div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={recoveringRows}
+                                  onClick={() => void handleRecoverRows([rej.rowNumber])}
+                                  className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-semibold"
+                                >
+                                  Retry
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1127,30 +1560,32 @@ export function AdminClaimUploadPage({
           {/* Stage 1 Detailed Validation Summary Strip */}
           <div className="px-6 py-3 bg-slate-50 border-b border-slate-200 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs tabular-nums">
             <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
-              <div className="text-[11px] text-slate-500">Total Excel Records</div>
+              <div className="text-[11px] text-slate-500">Excel Claims</div>
               <div className="font-bold text-slate-900 text-sm">{preview.totalRows}</div>
             </div>
             <div className="bg-white border border-emerald-200 rounded-lg px-3 py-2">
-              <div className="text-[11px] text-emerald-700">Valid Records</div>
-              <div className="font-bold text-emerald-800 text-sm">{preview.validCount}</div>
+              <div className="text-[11px] text-emerald-700">Newly Inserted</div>
+              <div className="font-bold text-emerald-800 text-sm">{preview.willInsertCount}</div>
+            </div>
+            <div className="bg-white border border-blue-200 rounded-lg px-3 py-2">
+              <div className="text-[11px] text-blue-700">To Update</div>
+              <div className="font-bold text-blue-800 text-sm">{preview.willUpdateCount}</div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
+              <div className="text-[11px] text-slate-600">Already Exists</div>
+              <div className="font-bold text-slate-800 text-sm">
+                {preview.willSkipUnchangedCount ?? 0}
+              </div>
+            </div>
+            <div className="bg-white border border-amber-200 rounded-lg px-3 py-2">
+              <div className="text-[11px] text-amber-800">Needs Review</div>
+              <div className="font-bold text-amber-900 text-sm">
+                {preview.needsReviewCount ?? 0}
+              </div>
             </div>
             <div className="bg-white border border-red-200 rounded-lg px-3 py-2">
               <div className="text-[11px] text-red-700">Rejected Records</div>
               <div className="font-bold text-red-800 text-sm">{preview.rejectedCount}</div>
-            </div>
-            <div className="bg-white border border-amber-200 rounded-lg px-3 py-2">
-              <div className="text-[11px] text-amber-800">Duplicate Records</div>
-              <div className="font-bold text-amber-900 text-sm">{preview.duplicateCount}</div>
-            </div>
-            <div className="bg-white border border-orange-200 rounded-lg px-3 py-2">
-              <div className="text-[11px] text-orange-800">Missing / Invalid Fields</div>
-              <div className="font-bold text-orange-900 text-sm">
-                {preview.missingOrInvalidCount ?? 0}
-              </div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-lg px-3 py-2">
-              <div className="text-[11px] text-slate-600">DB Constraint Conflicts</div>
-              <div className="font-bold text-slate-900 text-sm">{preview.conflictCount ?? 0}</div>
             </div>
           </div>
 
@@ -1826,6 +2261,8 @@ export function AdminClaimUploadPage({
                   <th className="px-4 py-3">Mode</th>
                   <th className="px-4 py-3 text-right">Inserted</th>
                   <th className="px-4 py-3 text-right">Updated</th>
+                  <th className="px-4 py-3 text-right">Unchanged</th>
+                  <th className="px-4 py-3 text-right">Needs Review</th>
                   <th className="px-4 py-3 text-right">Rejected</th>
                   <th className="px-4 py-3">Uploaded By</th>
                   <th className="px-4 py-3">Status</th>
@@ -1851,6 +2288,12 @@ export function AdminClaimUploadPage({
                     </td>
                     <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-blue-700">
                       {item.updatedCount}
+                    </td>
+                    <td className="px-4 py-2.5 text-right tabular-nums text-slate-700">
+                      {item.unchangedCount ?? 0}
+                    </td>
+                    <td className="px-4 py-2.5 text-right tabular-nums text-amber-700">
+                      {item.needsReviewCount ?? 0}
                     </td>
                     <td className="px-4 py-2.5 text-right tabular-nums text-red-700">
                       {item.rejectedCount}
@@ -1903,7 +2346,7 @@ export function AdminClaimUploadPage({
                 {history.length === 0 && (
                   <tr>
                     <td
-                      colSpan={portalRole === 'admin' ? 9 : 8}
+                      colSpan={portalRole === 'admin' ? 11 : 10}
                       className="px-4 py-8 text-center text-slate-500"
                     >
                       No Medical Claim Excel uploads recorded yet.

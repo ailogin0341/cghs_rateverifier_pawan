@@ -526,6 +526,7 @@ export interface ClaimPreviewRow {
 
 export type ClaimRejectionCategory =
   | 'missing_or_invalid'
+  | 'needs_review'
   | 'duplicate'
   | 'conflict'
   | 'amount_mismatch';
@@ -539,15 +540,19 @@ export interface ClaimRejectedRow {
   rank?: string;
   name: string;
   patientRelation?: string;
+  claimRef?: string;
+  hospitalName?: string;
   amountClaimed?: number | string;
   amountPassed?: number | string;
   excessAmount?: number;
   remarks?: string;
   reason: string;
+  suggestedCorrection?: string;
   rejectionCategory?: ClaimRejectionCategory;
   canSafelyImport?: boolean;
   canApproveException?: boolean;
   requiresCorrection?: boolean;
+  accountMissing?: boolean;
   existingClaimKey?: string;
 }
 
@@ -558,6 +563,7 @@ export interface ClaimPreviewResponse {
   totalRows: number;
   validCount: number;
   rejectedCount: number;
+  needsReviewCount?: number;
   duplicateCount: number;
   missingOrInvalidCount?: number;
   conflictCount?: number;
@@ -566,9 +572,11 @@ export interface ClaimPreviewResponse {
   willInsertCount: number;
   willUpdateCount: number;
   willSkipDuplicateCount?: number;
+  willSkipUnchangedCount?: number;
   willRemoveCount?: number;
   matchedByResilientKeyCount?: number;
   excessInDbCount?: number;
+  excelGrossAmount?: number;
   warnings: string[];
   previewTruncated: boolean;
   rejectedTruncated?: boolean;
@@ -587,6 +595,8 @@ export interface ClaimImportResponse {
   importedCount: number;
   updatedCount: number;
   skippedUnchangedCount?: number;
+  unchangedCount?: number;
+  needsReviewCount?: number;
   rejectedCount: number;
   duplicateCount: number;
   excessInDbCount?: number;
@@ -596,12 +606,52 @@ export interface ClaimImportResponse {
   rejectedAttemptedCount?: number;
   rejectedImportedCount?: number;
   approvableExceptionCount?: number;
+  excelGrossAmount?: number;
   storageSaved: boolean;
   warnings?: string[];
   rejectedRows: ClaimRejectedRow[];
   stats?: ClaimPortalStats;
   historyEntry?: ClaimImportHistoryItem;
   integrityCheck?: ClaimIntegrityCheckReport;
+  reconcileStatus?: {
+    isExactMatch: boolean;
+    reconciliationMessage: string;
+    countDiff: number;
+    grossAmountDiff: number;
+    missingInDbCount: number;
+  };
+}
+
+export interface ClaimRecoveryEditableRow {
+  rowNumber: number;
+  subBillNo?: string;
+  cisfNo: string;
+  rank?: string;
+  personnelName: string;
+  patientRelation?: string;
+  claimRef?: string;
+  hospitalName?: string;
+  amountClaimed: number | string;
+  amountPassed: number | string;
+  remarks?: string;
+  accountNo?: string;
+  approveMismatchException?: boolean;
+  confirmSeparateClaim?: boolean;
+}
+
+export interface ClaimRecoverRowsResponse {
+  ok: boolean;
+  error?: string;
+  batchId?: string;
+  importedCount: number;
+  updatedCount: number;
+  unchangedCount: number;
+  recoveredCount: number;
+  recoveredRowNumbers: number[];
+  failedRows: ClaimRejectedRow[];
+  stats?: ClaimPortalStats;
+  integrityCheck?: ClaimIntegrityCheckReport;
+  historyEntry?: ClaimImportHistoryItem;
 }
 
 export interface ClaimImportHistoryItem {
@@ -612,6 +662,8 @@ export interface ClaimImportHistoryItem {
   totalRows: number;
   importedCount: number;
   updatedCount: number;
+  unchangedCount?: number;
+  needsReviewCount?: number;
   rejectedCount: number;
   duplicateCount: number;
   importedBy: string;
@@ -1344,6 +1396,9 @@ export interface ReconciliationSummaryCounters {
   datePeriodMismatchCount: number;
   fieldMismatchCount: number;
   excelDuplicateRowsCount: number;
+  unimportedExcelRowsCount?: number;
+  unimportedExcelAmount?: number;
+  excelTotalDataRows?: number;
 }
 
 export interface AdminReconciliationStateSnapshot {
@@ -1387,7 +1442,9 @@ export interface ExcelReconciliationPreviewResponse {
   isExactMatch: boolean;
   reconciliationMessage: string;
   parsedValidExcelRows: number;
+  excelTotalDataRows?: number;
   excelParserRejectedCount: number;
+  excelNeedsReviewCount?: number;
   summary: ReconciliationSummaryCounters;
   categoryComparison: ReconciliationCategoryComparisonRow[];
   differences: ExcelReconciliationRecordDiff[];
