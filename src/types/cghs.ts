@@ -819,6 +819,12 @@ export interface PublicClaimAnalyticsResponse {
   managementPendingBreakdown?: ManagementPendingSubBreakdownItem[];
   reconciliation?: ClaimAnalyticsReconciliation;
   writerPendingUnitClaims?: PublicWriterPendingUnitSummary;
+  rejectedImportSummary?: {
+    count: number;
+    reportedClaimedAmount: number;
+    amountKnownCount: number;
+    complete: boolean;
+  };
   lastUpdated: string | null;
   source: string;
 }
