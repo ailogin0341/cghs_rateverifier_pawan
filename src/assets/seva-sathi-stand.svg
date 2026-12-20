@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="190" viewBox="0 0 180 190"><defs>
+ <linearGradient id="navy" x2="1" y2="1"><stop stop-color="#062950"/><stop offset="1" stop-color="#07529b"/></linearGradient>
+ <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#eef7ff"/><stop offset="1" stop-color="#dce9f5"/></linearGradient>
+ <linearGradient id="panel" x2="1" y2="1"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#edf6ff"/></linearGradient>
+ <linearGradient id="uniform" x2="1" y2="1"><stop stop-color="#1c476d"/><stop offset="1" stop-color="#091f3b"/></linearGradient>
+ <linearGradient id="skin" x2="1" y2="1"><stop stop-color="#fbc89f"/><stop offset="1" stop-color="#da956d"/></linearGradient>
+ <linearGradient id="cap" x2="0" y2="1"><stop stop-color="#28577d"/><stop offset="1" stop-color="#09294d"/></linearGradient>
+ 
+<linearGradient id="hero" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#052e63"/><stop offset="1" stop-color="#0764bf"/></linearGradient>
+<linearGradient id="body" x2="0" y2="1"><stop stop-color="#eff7ff"/><stop offset="1" stop-color="#f8fafc"/></linearGradient>
+<clipPath id="heroClip"><rect y="102" width="1280" height="143"/></clipPath><pattern id="digitalCamo" width="88" height="88" patternUnits="userSpaceOnUse"><rect width="88" height="88" fill="#bdc777"/><rect x="8" y="80" width="20" height="8" fill="#687e40"/><rect x="12" y="88" width="16" height="4" fill="#687e40"/><rect x="64" y="64" width="20" height="4" fill="#3c5838"/><rect x="72" y="68" width="12" height="8" fill="#3c5838"/><rect x="72" y="40" width="20" height="12" fill="#a0ad61"/><rect x="72" y="52" width="8" height="8" fill="#a0ad61"/><rect x="32" y="4" width="20" height="12" fill="#3c5838"/><rect x="36" y="16" width="16" height="8" fill="#3c5838"/><rect x="44" y="64" width="12" height="4" fill="#687e40"/><rect x="52" y="68" width="4" height="8" fill="#687e40"/><rect x="84" y="12" width="24" height="4" fill="#687e40"/><rect x="88" y="16" width="16" height="4" fill="#687e40"/><rect x="44" y="68" width="12" height="4" fill="#687e40"/><rect x="40" y="72" width="16" height="8" fill="#687e40"/><rect x="20" y="20" width="12" height="12" fill="#263b31"/><rect x="20" y="32" width="4" height="4" fill="#263b31"/><rect x="64" y="48" width="24" height="4" fill="#a0ad61"/><rect x="64" y="52" width="12" height="4" fill="#a0ad61"/><rect x="72" y="68" width="8" height="8" fill="#263b31"/><rect x="76" y="76" width="8" height="8" fill="#263b31"/><rect x="44" y="24" width="16" height="12" fill="#687e40"/><rect x="48" y="36" width="8" height="4" fill="#687e40"/><rect x="24" y="60" width="20" height="4" fill="#a0ad61"/><rect x="20" y="64" width="4" height="8" fill="#a0ad61"/><rect x="48" y="8" width="16" height="12" fill="#687e40"/><rect x="44" y="20" width="16" height="4" fill="#687e40"/><rect x="72" y="16" width="12" height="8" fill="#3c5838"/><rect x="76" y="24" width="8" height="8" fill="#3c5838"/><rect x="48" y="56" width="12" height="12" fill="#3c5838"/><rect x="56" y="68" width="8" height="8" fill="#3c5838"/><rect x="8" y="24" width="8" height="12" fill="#3c5838"/><rect x="16" y="36" width="16" height="8" fill="#3c5838"/><rect x="8" y="52" width="20" height="12" fill="#3c5838"/><rect x="12" y="64" width="8" height="4" fill="#3c5838"/><rect x="4" y="16" width="16" height="8" fill="#3c5838"/><rect x="8" y="24" width="16" height="8" fill="#3c5838"/><rect x="44" y="24" width="24" height="8" fill="#a0ad61"/><rect x="44" y="32" width="8" height="4" fill="#a0ad61"/><rect x="76" y="12" width="12" height="12" fill="#263b31"/><rect x="72" y="24" width="16" height="8" fill="#263b31"/><rect x="52" y="4" width="20" height="12" fill="#a0ad61"/><rect x="52" y="16" width="12" height="8" fill="#a0ad61"/><rect x="44" y="60" width="8" height="12" fill="#a0ad61"/><rect x="40" y="72" width="8" height="8" fill="#a0ad61"/><rect x="44" y="12" width="24" height="12" fill="#263b31"/><rect x="48" y="24" width="8" height="4" fill="#263b31"/><rect x="60" y="44" width="12" height="4" fill="#3c5838"/><rect x="60" y="48" width="4" height="4" fill="#3c5838"/><rect x="44" y="0" width="8" height="12" fill="#263b31"/><rect x="44" y="12" width="8" height="8" fill="#263b31"/><rect x="60" y="64" width="16" height="4" fill="#3c5838"/><rect x="60" y="68" width="4" height="8" fill="#3c5838"/><rect x="76" y="80" width="12" height="12" fill="#a0ad61"/><rect x="84" y="92" width="16" height="4" fill="#a0ad61"/><rect x="16" y="64" width="8" height="12" fill="#687e40"/><rect x="24" y="76" width="16" height="4" fill="#687e40"/><rect x="48" y="56" width="12" height="12" fill="#687e40"/><rect x="52" y="68" width="12" height="4" fill="#687e40"/><rect x="84" y="44" width="16" height="12" fill="#687e40"/><rect x="92" y="56" width="16" height="8" fill="#687e40"/><rect x="12" y="76" width="20" height="8" fill="#263b31"/><rect x="12" y="84" width="12" height="4" fill="#263b31"/><rect x="68" y="28" width="12" height="12" fill="#263b31"/><rect x="64" y="40" width="4" height="8" fill="#263b31"/><rect x="52" y="76" width="20" height="8" fill="#3c5838"/><rect x="48" y="84" width="16" height="4" fill="#3c5838"/><rect x="20" y="28" width="12" height="12" fill="#a0ad61"/><rect x="28" y="40" width="12" height="8" fill="#a0ad61"/><rect x="8" y="84" width="8" height="4" fill="#687e40"/><rect x="8" y="88" width="8" height="8" fill="#687e40"/><rect x="44" y="84" width="20" height="4" fill="#3c5838"/><rect x="40" y="88" width="12" height="4" fill="#3c5838"/><rect x="64" y="16" width="8" height="12" fill="#687e40"/><rect x="72" y="28" width="8" height="8" fill="#687e40"/><rect x="20" y="60" width="12" height="12" fill="#263b31"/><rect x="20" y="72" width="12" height="4" fill="#263b31"/></pattern></defs><g transform="translate(0 0) scale(0.49) translate(-28 -220)"><ellipse cx="204" cy="590" rx="77" ry="10" fill="#244a73" opacity=".27"/>
+ <g transform="rotate(0 177 475)">
+ <path d="M146 478h56l-4 87h-47z" fill="url(#digitalCamo)" stroke="#263a2d" stroke-width="4"/>
+ <path d="M151 549h47v20l13 9v14h-73q-7-3-3-11l15-10z" fill="#252a27" stroke="#151c17" stroke-width="3"/>
+ </g>
+ <g transform="rotate(0 236 475)">
+ <path d="M208 478h56l-3 87h-48z" fill="url(#digitalCamo)" stroke="#263a2d" stroke-width="4"/>
+ <path d="M214 549h47v20l14 9v14h-74q-6-3-2-11l15-10z" fill="#252a27" stroke="#151c17" stroke-width="3"/>
+ </g>
+ 
+ <path d="M151 394 Q147 389 139 391L114 403Q97 412 95 449L95 489Q95 495 104 495H302Q311 495 311 486L307 447Q304 412 284 403L260 391Q253 389 249 394Z" fill="url(#digitalCamo)" stroke="#233c29" stroke-width="3"/>
+ <path d="M185 384v20q20 18 40 0v-20" fill="url(#skin)" stroke="#b67b58" stroke-width="2"/>
+ <path d="M179 395l26 26-24 12-22-32zm52 0-26 26 24 12 21-32z" fill="url(#digitalCamo)" stroke="#304734" stroke-width="2"/>
+ <path d="M205 421v73" stroke="#35452d" stroke-width="3"/>
+ <circle cx="205" cy="448" r="2.6" fill="#eec36d"/><circle cx="205" cy="473" r="2.6" fill="#eec36d"/>
+ <path d="M130 412l28-15 7 9-31 17m146-11-29-15-7 9 31 17" stroke="#27392a" stroke-width="5" fill="none" stroke-linecap="round"/>
+ <path d="M130 450h42v23h-42zM237 450h40v23h-40z" fill="url(#digitalCamo)" stroke="#384b31" stroke-width="1.5"/>
+ <path d="M130 450l21 10 21-10m65 0 20 10 20-10" stroke="#384b31" fill="none" stroke-width="1.5"/>
+ <rect x="131" y="439" width="44" height="9" rx="2" fill="#172020"/>
+ <text x="153" y="446" font-family="sans-serif" font-size="6" fill="#ffffff" font-weight="bold" text-anchor="middle">CISF</text>
+ <path d="M249 424l10-4 10 4v9q-1 7-10 11-9-4-10-11z" fill="#e8b74c" stroke="#c79240"/>
+ <path d="M255 433l3 3 6-6" fill="none" stroke="#193752" stroke-width="2" stroke-linecap="round"/>
+ <!-- waving arm -->
+ <g transform="rotate(0 121 420)"><animateTransform attributeName="transform" type="rotate" values="-9 121 420;9 121 420;-9 121 420" dur=".85s" repeatCount="indefinite"/>
+ <path d="M120 419Q96 429 79 409L60 374 82 361 106 393Q110 399 124 396Z" fill="url(#digitalCamo)" stroke="#233c29" stroke-width="3" stroke-linejoin="round"/>
+ <path d="M60 375l24-13-5-10-25 13z" fill="#9ba85a" stroke="#596e3d" stroke-width="1"/>
+ <path d="M58 364Q48 354 45 343l-4-22q-1-6 4-7 5-1 7 5l3 11-2-23q0-6 5-6 4 0 5 6l3 20 1-25q0-7 5-7t6 7l1 27 4-17q2-6 6-4 5 2 4 7l-4 34q-2 12-13 16z" fill="url(#skin)" stroke="#ad7657" stroke-width="2" stroke-linejoin="round"/>
+ <path d="M58 338q13-4 17 10" stroke="#bf805d" stroke-width="2" fill="none" stroke-linecap="round"/>
+ </g>
+ <!-- ears -->
+ <ellipse cx="133" cy="342" rx="14" ry="19" fill="#e6a47c" stroke="#b57a59" stroke-width="2"/>
+ <ellipse cx="277" cy="342" rx="14" ry="19" fill="#e6a47c" stroke="#b57a59" stroke-width="2"/>
+ <!-- head -->
+ <path d="M140 308Q140 269 205 269Q270 269 270 308L270 350Q268 392 205 402Q142 392 140 350Z" fill="url(#skin)" stroke="#ae7554" stroke-width="2.5"/>
+ <path d="M138 311q-3-43 22-52 44-19 84 0 30 10 29 52l-13 12-9-26q-23 5-58 3-24-1-39-4l-6 28z" fill="#263244"/>
+ <!-- brows -->
+ <path d="M160 317q12-8 25-2m40 0q12-6 25 2" stroke="#3d3330" stroke-width="4" fill="none" stroke-linecap="round"/>
+ <!-- eyes -->
+ <g transform="translate(0 332) scale(1 1) translate(0 -332)">
+ <ellipse cx="173" cy="332" rx="15" ry="17" fill="#fff9eb" stroke="#a56d4d" stroke-width="1.4"/>
+ <ellipse cx="237" cy="332" rx="15" ry="17" fill="#fff9eb" stroke="#a56d4d" stroke-width="1.4"/>
+ <ellipse cx="173" cy="333" rx="7.8" ry="10" fill="#293b42"/>
+ <ellipse cx="237" cy="333" rx="7.8" ry="10" fill="#293b42"/>
+ <circle cx="170" cy="329" r="3" fill="#fff"/><circle cx="234" cy="329" r="3" fill="#fff"/>
+ </g>
+ <path d="M203 334q-6 12-5 16 5 5 11 0" stroke="#bd7d59" stroke-width="2.6" fill="none" stroke-linecap="round"/>
+ <ellipse cx="158" cy="354" rx="10" ry="5" fill="#d97769" opacity=".38"/><ellipse cx="252" cy="354" rx="10" ry="5" fill="#d97769" opacity=".38"/>
+ <path d="M180 363q25 12 50 0-4 21-25 21-21 0-25-21z" fill="#762d35" stroke="#a4584b" stroke-width="1.5"/>
+ <path d="M183 365q22 8 44 0l-2 6q-20 5-39 0z" fill="#fff9ea"/>
+ <!-- cap -->
+ <path d="M133 292q-13-15-9-27 4-20 38-30 43-17 86 0 34 10 38 30 4 12-9 27z" fill="url(#digitalCamo)" stroke="#2c4130" stroke-width="3.5"/>
+ <path d="M136 283q69-14 138 0v13q-69-5-138 0z" fill="#28362d"/>
+ <path d="M137 287q68-12 136 0" fill="none" stroke="#abb36b" stroke-width="3"/>
+ <path d="M135 296q70-8 140 0-6 17-70 17t-70-17z" fill="#25342b" stroke="#24322a" stroke-width="2.5"/>
+ <path d="M194 255l11-5 11 5v12q-2 9-11 14-9-5-11-14z" fill="#e8bd5d" stroke="#ffe1a0" stroke-width="1.4"/>
+ <path d="M201 263l4-4 4 4-4 4z" fill="#153858"/>
+ 
+ <path d="M270 405q10-9 22 1l30-18 9 18-36 26q-17 10-25-4z" fill="url(#digitalCamo)" stroke="#233c29" stroke-width="3"/>
+ <path d="M319 388l12 19 9-6-12-20z" fill="#9ba85a"/>
+ <path d="M328 381q2-7 12-10l18-13q6-4 9 0 3 4-3 8l-12 9 20-4q5-1 6 4 1 5-5 7l-24 10-13 8z" fill="url(#skin)" stroke="#ad7657" stroke-width="2" stroke-linejoin="round"/>
+ <rect x="120" y="482" width="166" height="11" rx="4" fill="#242d27"/><rect x="197" y="483" width="19" height="10" rx="2" fill="#d7b358"/></g></svg>

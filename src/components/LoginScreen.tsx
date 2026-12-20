@@ -45,6 +45,7 @@ import { ABOUT_SEO, HOME_SEO, USER_GUIDE_SEO, applyDocumentSeo } from '../utils/
 import { AboutPortalSection } from './AboutPortalSection';
 import { LatestPortalUpdatesTicker } from './LatestPortalUpdatesTicker';
 import { MedicalClaimAnalytics } from './MedicalClaimAnalytics';
+import { mountSevaSathiTour } from './SevaSathiTour';
 
 interface LoginScreenProps {
   needsInitialAdmin?: boolean;
@@ -394,6 +395,14 @@ export function LoginScreen({
   const [formDownloadNotice, setFormDownloadNotice] = useState<string | null>(null);
   const [previewForm, setPreviewForm] = useState<PublicMedicalClaimFormItem | null>(null);
 
+  // The public-only tour is removed whenever a login, guide or download dialog opens.
+  useEffect(() => {
+    if (publicView !== 'home' || signInMode || guideDialogOpen || hasPrivateModalOpen || formsModalOpen || previewForm) return;
+    const root = document.getElementById('portal-top');
+    if (!root) return;
+    return mountSevaSathiTour(root);
+  }, [publicView, signInMode, guideDialogOpen, hasPrivateModalOpen, formsModalOpen, previewForm]);
+
   const fetchPublishedMedicalForms = useCallback(async (): Promise<PublicMedicalClaimFormItem[]> => {
     try {
       const resp = await fetch('/api/public/medical-forms', { cache: 'no-store' });
@@ -726,14 +735,14 @@ export function LoginScreen({
 
             {/* Right: Developer Credit + Live Medical Data Timestamp */}
             <div className="flex flex-col sm:flex-row md:flex-col sm:items-center md:items-end justify-between gap-1.5 md:text-right border-t border-white/10 pt-2.5 md:border-t-0 md:pt-0">
-              <div className="text-xs leading-snug">
+              <div data-seva-sathi="developer" className="text-xs leading-snug">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-blue-200 block sm:inline md:block sm:mr-1.5">
                   Developed by
                 </span>
                 <span className="font-semibold text-white">ASI/Min Pawan Kumar Choubey</span>
               </div>
 
-              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0C336E] border border-[#FFD21F]/45 text-[11px] sm:text-xs font-semibold text-white tabular-nums self-start sm:self-auto md:self-end">
+              <div data-seva-sathi="updated" className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0C336E] border border-[#FFD21F]/45 text-[11px] sm:text-xs font-semibold text-white tabular-nums self-start sm:self-auto md:self-end">
                 <span
                   className={`inline-flex items-center gap-1 font-bold ${
                     isServiceLive
@@ -1034,6 +1043,7 @@ export function LoginScreen({
 
               <button
                 type="button"
+                data-seva-sathi="claim"
                 onClick={() => onOpenClaimStatus?.()}
                 className="min-h-[46px] md:min-w-[272px] px-6 py-2.5 rounded-xl bg-[#FFD21F] hover:bg-[#FACC15] text-[#082653] font-extrabold text-sm sm:text-base transition-colors inline-flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white cursor-pointer"
               >
@@ -1067,6 +1077,7 @@ export function LoginScreen({
 
               <button
                 type="button"
+                data-seva-sathi="form"
                 disabled={formsLoading}
                 onClick={() => void handleMedicalFormDownloadClick()}
                 className="min-h-[46px] md:min-w-[272px] px-5 sm:px-6 py-2.5 rounded-xl bg-white hover:bg-emerald-50 text-[#15803D] font-extrabold text-sm sm:text-base transition-colors inline-flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:opacity-75 cursor-pointer"
