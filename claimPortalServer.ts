@@ -66,6 +66,7 @@ import {
   type NominalRollEntry,
 } from './nominalRollServer.ts';
 import { recordPortalAccessEvent } from './portalMonitoringServer.ts';
+import { summarizeRejectedImportRows } from './claimRejectedAnalytics.ts';
 
 export type ClaimImportMode = 'replace' | 'update';
 
@@ -9391,7 +9392,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
     const [primaryRes, latestHistRes] = await Promise.all([
       fetchAllPrimaryMedicalClaims(
         admin,
-        'claim_key, cisf_no_norm, sub_bill_no, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at'
+        'claim_key, cisf_no_norm, sub_bill_no, amount_claimed, amount_passed, claim_status_override, remarks, created_at, updated_at, batch_id'
       ).catch((err) => ({
         rows: [] as Array<Record<string, unknown>>,
         tableMissing: isMissingClaimColumnOrTableError(err),
@@ -9416,6 +9417,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 
     if (!primaryRes.tableMissing) {
       sanitizedRows = primaryRes.rows.map((r) => ({
+        batchId: String(r.batch_id || ''),
         claimKey: String(r.claim_key || ''),
         cisfNoNorm: normalizeCisfNo(String(r.cisf_no_norm || '')),
         subBillNo: String(r.sub_bill_no || ''),
@@ -9657,6 +9659,28 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
         ).sort((a, b) => a - b);
       }
       analytics.writerPendingUnitClaims = writerPendingRes.summary;
+
+      // Count invalid Excel entries separately from booked medical claims. Never
+      // expose import errors, identifiers, or other personnel data in this API.
+      try {
+        const batchIds = [...new Set(sanitizedRows.map(row => row.batchId).filter((id): id is string => Boolean(id)))];
+        const histories: Array<{id?: unknown; rejected_count?: unknown; error_summary?: unknown}> = [];
+        for (let i = 0; i < batchIds.length; i += 100) {
+          const { data, error } = await admin.from('claim_import_history')
+            .select('id, rejected_count, error_summary').in('id', batchIds.slice(i, i + 100));
+          if (error) throw error;
+          histories.push(...(data || []));
+        }
+        const rejected = summarizeRejectedImportRows(sanitizedRows, histories,
+          {year: yearFilter, month: monthFilter}, extractAnalyticsRemarksDateYearMonth);
+        if (sanitizedRows.some(row => !row.batchId)) rejected.summary.complete = false;
+        analytics.rejectedImportSummary = rejected.summary;
+        analytics.availableYears = [...new Set([...analytics.availableYears, ...rejected.years])].sort((a,b) => b-a);
+        analytics.availableMonths = [...new Set([...(analytics.availableMonths || []), ...rejected.months])].sort((a,b) => a-b);
+      } catch {
+        // A history lookup failure must not take the currently working site down.
+        analytics.rejectedImportSummary = {count: 0, reportedClaimedAmount: 0, amountKnownCount: 0, complete: false};
+      }
 
       const { reconciliation: _internalReconciliation, ...publicAnalytics } = analytics;
       res.json(publicAnalytics);
@@ -10126,6 +10150,7 @@ export function attachClaimPortalServer(app: Express, deps: ClaimPortalDeps) {
 }
 
 export interface AnalyticsClaimInputRow {
+  batchId?: string;
   claimKey?: string;
   cisfNoNorm?: string;
   subBillNo?: string;

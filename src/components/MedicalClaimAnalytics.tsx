@@ -17,8 +17,8 @@ import {
   TableProperties,
 } from 'lucide-react';
 import type {
-  ClaimAnalyticsBreakdownItem,
-  ClaimAnalyticsStatusKey,
+  ClaimAnalyticsBreakdownItem as RegisteredClaimBreakdownItem,
+  ClaimAnalyticsStatusKey as RegisteredClaimStatusKey,
   ManagementPendingSubBreakdownItem,
   ManagementPendingSubType,
   PublicClaimAnalyticsResponse,
@@ -57,6 +57,10 @@ export interface MedicalClaimAnalyticsProps {
 }
 
 type MetricMode = 'claims' | 'amount';
+type ClaimAnalyticsStatusKey = RegisteredClaimStatusKey | 'import_rejected';
+type ClaimAnalyticsBreakdownItem = Omit<RegisteredClaimBreakdownItem, 'key'> & {
+  key: ClaimAnalyticsStatusKey;
+};
 
 const MONTHS: Array<{ value: number; label: string }> = [
   { value: 1, label: 'January' },
@@ -78,6 +82,7 @@ const STATUS_ORDER: ClaimAnalyticsStatusKey[] = [
   'management_pending',
   'passed',
   'returned',
+  'import_rejected',
 ];
 
 const STATUS_VISUALS: Record<
@@ -112,6 +117,12 @@ const STATUS_VISUALS: Record<
     colorHex: '#DC2626',
     hoverHex: '#B91C1C',
     swatchClass: 'bg-red-600',
+  },
+  import_rejected: {
+    label: 'Rejected / Needs Correction',
+    colorHex: '#64748B',
+    hoverHex: '#475569',
+    swatchClass: 'bg-slate-500',
   },
 };
 
@@ -201,6 +212,14 @@ const PIE_3D_SHADES: Record<
     wallLight: '#991B1B',
     wallDark: '#7F1D1D',
     edgeStroke: '#FEF2F2',
+  },
+  import_rejected: {
+    topLight: '#CBD5E1',
+    topBase: '#64748B',
+    topDeep: '#475569',
+    wallLight: '#334155',
+    wallDark: '#1E293B',
+    edgeStroke: '#F1F5F9',
   },
 };
 
@@ -998,20 +1017,35 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
     totalPending: 0,
   };
 
-  // Guarantee deterministic 4-category ordering and exact public category labels
+  const rejectedCount = Math.max(0, Number(analytics?.rejectedImportSummary?.count) || 0);
+  const rejectedReportedAmount = Math.max(0, Number(analytics?.rejectedImportSummary?.reportedClaimedAmount) || 0);
+  const rejectedKnownAmountCount = Math.max(0, Number(analytics?.rejectedImportSummary?.amountKnownCount) || 0);
+  const totalRegisterEntries = summary.totalClaims + rejectedCount;
+
+  // Public count includes known unimported rejected entries, while the financial
+  // summary and all valid-claim status/amount figures stay unchanged.
   const orderedBreakdown = useMemo(() => {
     const source = analytics?.breakdown || [];
-    if (summary.totalClaims === 0 && source.length === 0) return [];
+    if (totalRegisterEntries === 0 && source.length === 0) return [];
     const byKey = new Map<ClaimAnalyticsStatusKey, ClaimAnalyticsBreakdownItem>();
     for (const row of source) {
       if (row && STATUS_ORDER.includes(row.key)) {
         byKey.set(row.key, {
           ...row,
           status: STATUS_VISUALS[row.key].label,
+          claimSharePct: totalRegisterEntries > 0 ? Number((row.count * 100 / totalRegisterEntries).toFixed(1)) : 0,
         });
       }
     }
-    return STATUS_ORDER.map((key) => {
+    if (rejectedCount > 0) {
+      byKey.set('import_rejected', {
+        key: 'import_rejected', status: STATUS_VISUALS.import_rejected.label,
+        count: rejectedCount, amountClaimed: 0, amountPassed: 0, amountPending: 0,
+        claimSharePct: Number((rejectedCount * 100 / totalRegisterEntries).toFixed(1)),
+        amountSharePct: 0,
+      });
+    }
+    return STATUS_ORDER.filter(key => key !== 'import_rejected' || rejectedCount > 0).map((key) => {
       return (
         byKey.get(key) || {
           key,
@@ -1025,7 +1059,7 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
         }
       );
     });
-  }, [analytics?.breakdown, summary.totalClaims]);
+  }, [analytics?.breakdown, totalRegisterEntries, rejectedCount]);
 
   const activeItem = useMemo(() => {
     if (!activeKey) return null;
@@ -1044,7 +1078,7 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
     return paiseToRupees(totalPaise);
   }, [orderedBreakdown, summary.grossClaimed, summary.totalClaimed, summary.totalClaims]);
 
-  const grandTotalShareText = summary.totalClaims === 0 ? '0%' : '100%';
+  const grandTotalShareText = (metricMode === 'amount' ? grandTotalClaimedAmount : totalRegisterEntries) > 0 ? '100%' : '0%';
 
   const writerPending = useMemo(() => {
     const rawCount = Number(analytics?.writerPendingUnitClaims?.count);
@@ -1276,8 +1310,16 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                       Total Medical Claims
                     </div>
                     <div className="mt-0.5 font-display text-lg sm:text-2xl font-extrabold text-[#082653] tabular-nums">
-                      {summary.totalClaims.toLocaleString('en-IN')}
+                      {totalRegisterEntries.toLocaleString('en-IN')}
                     </div>
+                    {rejectedCount > 0 && (
+                      <div className="mt-1 text-[10px] text-slate-600 leading-tight">
+                        {summary.totalClaims.toLocaleString('en-IN')} imported + {rejectedCount.toLocaleString('en-IN')} rejected
+                      </div>
+                    )}
+                    {analytics?.rejectedImportSummary?.complete === false && (
+                      <div className="mt-1 text-[10px] text-amber-700">Some rejected entry counts could not be verified.</div>
+                    )}
                   </div>
                 </div>
 
@@ -1327,7 +1369,7 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                 </div>
               </div>
 
-              {summary.totalClaims === 0 ? (
+              {totalRegisterEntries === 0 ? (
                 <div className="grid grid-cols-1 lg:grid-cols-[44fr_56fr] gap-5 items-stretch">
                   {/* Left: Empty State */}
                   <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/75 px-6 py-10 text-center flex flex-col items-center justify-center space-y-2.5">
@@ -1400,7 +1442,7 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                         </p>
                       </div>
                       <span className="text-xs font-bold text-[#082653] tabular-nums">
-                        Total: {summary.totalClaims.toLocaleString('en-IN')} Claims
+                        Total: {totalRegisterEntries.toLocaleString('en-IN')} Claims
                       </span>
                     </div>
 
@@ -1434,7 +1476,9 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                             </span>
                             <span>
                               <strong className="text-[#082653]">
-                                {formatInrFull(activeItem.amountClaimed)}
+                                {activeItem.key === 'import_rejected'
+                                  ? (rejectedKnownAmountCount > 0 ? `${formatInrFull(rejectedReportedAmount)} (reported, not booked)` : 'Amount unverified')
+                                  : formatInrFull(activeItem.amountClaimed)}
                               </strong>
                             </span>
                           </div>
@@ -1550,7 +1594,12 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                                       {row.count.toLocaleString('en-IN')}
                                     </td>
                                     <td className="px-2 sm:px-3 py-2.5 text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                                      <div>{formatInrFull(row.amountClaimed)}</div>
+                                      {row.key === 'import_rejected' ? (
+                                        <div title="Reported Excel amount, excluded from financial KPIs and amount chart">
+                                          {rejectedKnownAmountCount > 0 ? formatInrFull(rejectedReportedAmount) : '—'}
+                                          <div className="text-[10px] text-slate-500">Not booked{rejectedKnownAmountCount < rejectedCount ? ' (partial)' : ''}</div>
+                                        </div>
+                                      ) : <div>{formatInrFull(row.amountClaimed)}</div>}
                                       {row.key === 'passed' &&
                                         toPaise(row.amountPassed) !== toPaise(row.amountClaimed) && (
                                           <div
@@ -1562,7 +1611,7 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                                         )}
                                     </td>
                                     <td className="px-2.5 sm:px-4 py-2.5 text-right font-bold text-slate-800 tabular-nums whitespace-nowrap">
-                                      {share.toFixed(1)}%
+                                      {row.key === 'import_rejected' && metricMode === 'amount' ? '—' : `${share.toFixed(1)}%`}
                                     </td>
                                   </tr>
 
@@ -1629,9 +1678,9 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                           </tbody>
                           <tfoot>
                             <tr className="bg-[#F0F6FC] border-t-2 border-blue-200 font-extrabold text-[#082653]">
-                              <td className="px-2.5 sm:px-4 py-2.5">Grand Total</td>
+                              <td className="px-2.5 sm:px-4 py-2.5">Grand Total{rejectedCount > 0 && <div className="text-[10px] font-normal text-slate-500">Amount excludes rejected</div>}</td>
                               <td className="px-2 sm:px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
-                                {summary.totalClaims.toLocaleString('en-IN')}
+                                {totalRegisterEntries.toLocaleString('en-IN')}
                               </td>
                               <td className="px-2 sm:px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
                                 {formatInrFull(grandTotalClaimedAmount)}
@@ -1648,6 +1697,7 @@ export function MedicalClaimAnalytics({ onStatusSync }: MedicalClaimAnalyticsPro
                         <span>
                           Click <strong className="text-[#0759C7]">Pending with Management</strong> arrow for IPD/OPD split
                         </span>
+                        {rejectedCount > 0 && <span>Rejected entries need correction before being included in claimed, passed or pending financial totals.</span>}
                         <span className="text-slate-500">
                           {typeof summary.returnedCount === 'number' && summary.returnedCount > 0
                             ? `${summary.returnedCount.toLocaleString('en-IN')} Returned / Objection (${formatInrFull(summary.returnedAmount || 0)}) excluded from Claimed & Pending KPIs`
