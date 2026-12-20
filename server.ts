@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { assertServerSupabaseEnvironment } from './src/lib/environmentSafety.ts';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
@@ -381,6 +382,7 @@ function isOriginAllowed(origin: string, req: Request): boolean {
 }
 
 export function createApp(options: CreateAppOptions = {}) {
+  assertServerSupabaseEnvironment(process.env);
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', true);
