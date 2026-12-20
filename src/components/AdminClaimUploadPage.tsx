@@ -1468,8 +1468,18 @@ export function AdminClaimUploadPage({
           </div>
 
           <p className="text-xs text-slate-500 mt-4 leading-relaxed">
-            Totals match the homepage Claim Analytics engine (Returned / Objection excluded from Eligible Claimed &amp; Pending). Account Numbers are hashed on the backend and never displayed in plain text.
+            Booked financial totals match the homepage Claim Analytics engine. Account numbers are hashed on the backend and never displayed in plain text.
           </p>
+          {portalRole === 'admin' && (
+            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600 leading-relaxed space-y-1">
+              <h4 className="font-semibold text-slate-800">Homepage Analytics Notes</h4>
+              <p>On the homepage, use the Pending with Management arrow for the IPD/OPD split.</p>
+              <p>Rejected entries need correction before being included in claimed, passed or pending financial totals. They are counted separately on the homepage.</p>
+              <p>{typeof stats.returnedCount === 'number' && stats.returnedCount > 0
+                ? `${stats.returnedCount.toLocaleString('en-IN')} Returned / Objection (${formatInr(stats.returnedAmount || 0)}) excluded from Claimed & Pending KPIs.`
+                : 'Returned / Objection excluded from Claimed & Pending KPIs.'}</p>
+            </div>
+          )}
         </div>
       </div>
 
