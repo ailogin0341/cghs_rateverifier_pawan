@@ -40,7 +40,9 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
   canvas.width = 128; canvas.height = 138;
   figure.setAttribute('aria-hidden', 'true');
   const effort = make('span', 'ss-tour-effort');
-  figure.append(canvas, effort);
+  const nameplate = make('span', 'ss-tour-nameplate');
+  nameplate.textContent = 'Moogdy';
+  figure.append(canvas, effort, nameplate);
   const bubble = make('div', 'ss-tour-bubble');
   bubble.setAttribute('role', 'status'); bubble.setAttribute('aria-live', 'polite');
   const title = make('strong', 'ss-tour-title');

@@ -21,3 +21,7 @@
 .ss-tour-control:focus-visible { outline:3px solid #ffcf32; outline-offset:3px; }
 @media(max-width:599px){.ss-tour-figure{width:88px;height:95px}.ss-tour-bubble{padding:8px 9px}.ss-tour-title,.ss-tour-message{font-size:11px}.ss-tour-effort{font-size:10px}.ss-tour-control{font-size:10px;padding:7px 9px}}
 @media(prefers-reduced-motion:reduce){.ss-tour-layer *{animation:none!important;transition:none!important}}
+
+/* The name is anchored to the same moving figure as the 3D character. */
+.ss-tour-nameplate { position:absolute; left:50%; bottom:-6px; transform:translateX(-50%); z-index:1; white-space:nowrap; pointer-events:none; border:1px solid #eab52e; border-radius:999px; background:#082653; color:#fff; padding:3px 8px; font-size:11px; line-height:1; font-weight:800; letter-spacing:.2px; box-shadow:0 2px 5px #08265335; }
+@media(max-width:599px){.ss-tour-nameplate{bottom:-5px;padding:2px 6px;font-size:10px}}
