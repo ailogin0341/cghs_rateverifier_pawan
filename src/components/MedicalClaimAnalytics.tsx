@@ -452,6 +452,11 @@ function Pie3DChart({
 
   return (
     <div
+      data-seva-sathi={activeKey === null ? 'chart' : undefined}
+      data-moogdy-pie={activeKey === null ? JSON.stringify(slices.map(s => ({
+        startAngle: s.startAngle, endAngle: s.endAngle, value: s.value,
+        label: STATUS_VISUALS[s.item.key].label, color: STATUS_VISUALS[s.item.key].colorHex,
+      }))) : undefined}
       className={`relative w-full max-w-[400px] mx-auto select-none transition-all duration-500 ease-out shrink-0 ${
         entered ? 'opacity-100 scale-100' : 'opacity-0 scale-95'
       }`}

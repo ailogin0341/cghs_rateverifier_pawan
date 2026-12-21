@@ -3,6 +3,7 @@ import atlas1 from '../assets/moogdy-motion-1.webp';
 import atlas2 from '../assets/moogdy-motion-2.webp';
 import atlas3 from '../assets/moogdy-motion-3.webp';
 import './sevaSathiTour.css';
+import { startMoogdyPieAssembly, warmMoogdyPie } from './MoogdyPieAssembly';
 
 // The existing public-home mount point is retained; the guide makes no API or data changes.
 const INTRO_KEY = 'cisf-moogdy-intro-v1';
@@ -15,6 +16,7 @@ type Stop = { key: string; title: string; message: string };
 const STOPS: Stop[] = [
   { key: 'developer', title: 'Meet the developer', message: 'Designed and developed by ASI/Min Pawan Kumar Choubey.' },
   { key: 'updated', title: 'Medical data updated', message: 'See when the medical register was last updated.' },
+  { key: 'chart', title: 'Build the claim chart', message: 'See the current claim distribution.' },
   { key: 'claim', title: 'Check your medical claim', message: 'Tap Check Claim Status to track your claim. No login required.' },
   { key: 'form', title: 'Download medical claim form', message: 'Get your medical claim form as a free PDF right here.' },
   { key: 'help', title: 'Need a little help?', message: 'Use the User Guide or contact Helpline & Support.' },
@@ -67,6 +69,8 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
   // Sprite sheets are local transparent WebP renders of the approved articulated 3D model.
   // Decode them once; the browser does not run a heavyweight WebGL renderer or replay the mock page GIF.
   const sheets = [atlas0,atlas1,atlas2,atlas3].map(url => { const img = new Image(); img.decoding='async'; img.src=url; return img; });
+  warmMoogdyPie();
+  let pieTried=false, pieCancel:(()=>void)|null=null;
   let disposed = false, paused = reduced.matches || sessionGet(PAUSE_KEY)==='1';
   let interrupted = false, guided = !introSeen && sessionGet(INTRO_KEY)!=='1';
   let step = 0, patrolCounter = 0, visibleCounter = 0;
@@ -186,7 +190,25 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
     motion={from:{...pos},to:end,clip:c,elapsed:0,duration,done,ropeX};
     activeClip=c;phase=0;next=null;wait=0;
   };
+  const stopPie = () => {
+    const cancel=pieCancel;pieCancel=null;
+    if(cancel)cancel();
+    figure.style.visibility='';
+  };
   const visit = (stop:Stop, el:HTMLElement, done:()=>void) => {
+    if(stop.key==='chart'){
+      if(pieTried||reduced.matches||!visible(el)){done();return;}
+      move(anchor(el),()=>{
+        if(!visible(el)||!el.dataset.moogdyPie){done();return;}
+        clearHint();hideRope();
+        const cancel=startMoogdyPieAssembly(el,()=>{
+          pieCancel=null;figure.style.visibility='';activeClip='idle';done();
+        });
+        if(!cancel){pieTried=true;done();return;}
+        pieTried=true;pieCancel=cancel;figure.style.visibility='hidden';activeClip='idle';
+      });
+      return;
+    }
     const finish=()=>{
       hideRope();
       if(visible(el)) hint(stop.title,stop.message,el,done); else done();
@@ -202,7 +224,9 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
   };
   const patrol = () => {
     guided=false;
-    const found=STOPS.map(stop=>({stop,el:targetFor(stop)})).filter(x=>visible(x.el));
+    const found=STOPS.filter(stop=>stop.key!=='chart'||(!pieTried&&!reduced.matches)).map(stop=>({stop,el:targetFor(stop)})).filter(x=>visible(x.el));
+    const chartStop=found.find(item=>item.stop.key==='chart');
+    if(chartStop){visit(chartStop.stop,chartStop.el!,patrol);return;}
     // Patrol remains active after the guided tour, including on smaller viewports.
     // Do not impose repeated page scrolling; use the page sections the visitor is currently viewing.
     const patrolTurn=patrolCounter++;
@@ -227,7 +251,7 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
     clearHint();
     if(!guided || step>=STOPS.length){guided=false;patrol();return;}
     const stop=STOPS[step++],el=targetFor(stop);
-    if(!el?.isConnected){guideNext();return;}
+    if(!el?.isConnected||(stop.key==='chart'&&(pieTried||reduced.matches))){guideNext();return;}
     if(visible(el)){visit(stop,el,guideNext);return;}
     if(interrupted||reduced.matches){guideNext();return;}
     // This one-time tour may bring the next section into view only while the visitor is idle.
@@ -250,6 +274,7 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
   };
   const interrupt=()=>{
     if(paused||disposed)return;
+    stopPie();
     interrupted=true; guided=false; busyUntil=performance.now()+3200;
     stopAutoScroll(); motion=null; next=null; wait=0;clearHint();hideRope();activeClip='idle';
   };
@@ -272,6 +297,7 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
   const tick=(time:number)=>{
     raf=0;if(disposed||paused||document.hidden)return;
     const dt=last?Math.min(80,Math.max(0,time-last)):0;last=time;
+    if(pieCancel){raf=requestAnimationFrame(tick);return;}
     if(time<busyUntil){
       draw('idle',0);place();raf=requestAnimationFrame(tick);return;
     }
@@ -293,11 +319,11 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
   const startFrame=()=>{if(!raf&&!paused&&!document.hidden&&!disposed){last=0;raf=requestAnimationFrame(tick);}};
   const togglePause=()=>{
     paused=!paused;sessionSet(PAUSE_KEY,paused?'1':'0');updateControl();
-    if(paused){cancelAnimationFrame(raf);raf=0;stopAutoScroll();motion=null;next=null;wait=0;clearHint();hideRope();draw('idle',0);}
+    if(paused){stopPie();cancelAnimationFrame(raf);raf=0;stopAutoScroll();motion=null;next=null;wait=0;clearHint();hideRope();draw('idle',0);}
     else{busyUntil=0;begin();startFrame();}
   };
   const onVisibility=()=>{
-    if(document.hidden){cancelAnimationFrame(raf);raf=0;last=0;stopAutoScroll();}
+    if(document.hidden){stopPie();cancelAnimationFrame(raf);raf=0;last=0;stopAutoScroll();}
     else{last=0;startFrame();}
   };
   const onPreference=()=>{if(reduced.matches&&!paused)togglePause();};
@@ -317,7 +343,7 @@ export function mountSevaSathiTour(root: HTMLElement): () => void {
   sheets[2].addEventListener('load',loadOnce,{once:true});
   if(sheets[2].complete&&sheets[2].naturalWidth)loadOnce();
   return()=>{
-    disposed=true;cancelAnimationFrame(raf);raf=0;stopAutoScroll();
+    disposed=true;stopPie();cancelAnimationFrame(raf);raf=0;stopAutoScroll();
     sheets[2].removeEventListener('load',loadOnce);
     control.removeEventListener('click',togglePause);
     window.removeEventListener('pointerdown',onInput,true);window.removeEventListener('touchstart',onInput,true);
