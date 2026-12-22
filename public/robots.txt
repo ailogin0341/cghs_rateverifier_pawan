@@ -3,7 +3,6 @@ Allow: /
 Allow: /about
 Allow: /user-guide
 Disallow: /api/
-Disallow: /claim-status
 Disallow: /mobile
 Disallow: /pair
 Disallow: /dashboard

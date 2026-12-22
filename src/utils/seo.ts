@@ -1,9 +1,9 @@
 export const PORTAL_PRODUCTION_ORIGIN = 'https://cghs-rateverifier-pawan.vercel.app';
 
 export const HOME_SEO = {
-  title: 'CISF Medical Claim Portal | ASG Nagpur | Medical Claim Status',
+  title: 'CISF Medical Claim Portal – ASG Nagpur',
   description:
-    'CISF Medical Claim Portal for ASG Nagpur personnel. Check medical claim status online, download medical reimbursement forms and access updated medical claim information with transparency and convenience.',
+    'Check CISF ASG Nagpur medical claim status online, download medical reimbursement forms and access claim information and the portal user guide.',
   canonical: `${PORTAL_PRODUCTION_ORIGIN}/`,
   robots: 'index, follow',
 } as const;
@@ -17,7 +17,7 @@ export const ABOUT_SEO = {
 } as const;
 
 export const USER_GUIDE_SEO = {
-  title: 'User Guide — CISF Medical Claim Portal | ASG Nagpur',
+  title: 'CISF Medical Claim Status & Form Download | User Guide',
   description:
     'Step-by-step instructions for checking CISF Nagpur medical claim status, downloading medical claim PDF forms and accessing role-based portal workflows.',
   canonical: `${PORTAL_PRODUCTION_ORIGIN}/user-guide`,
@@ -64,7 +64,10 @@ export function applyDocumentSeo(opts: {
   if (document.title !== opts.title) {
     document.title = opts.title;
   }
-  upsertMetaTag('name', 'robots', opts.robots);
+  // Never index copies served from a preview or development origin.
+  const isProductionOrigin = typeof window !== 'undefined' &&
+    window.location.origin === PORTAL_PRODUCTION_ORIGIN;
+  upsertMetaTag('name', 'robots', isProductionOrigin ? opts.robots : 'noindex, nofollow');
   if (opts.description) {
     upsertMetaTag('name', 'description', opts.description);
     upsertMetaTag('property', 'og:description', opts.description);

@@ -781,9 +781,13 @@ export function LoginScreen({
           <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8">
             <div className="flex items-center justify-between gap-2 py-2 overflow-x-auto no-scrollbar">
               <div className="flex items-center gap-1.5 sm:gap-2">
-                <button
-                  type="button"
-                  onClick={handleBackHome}
+                <a
+                  href="/"
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    handleBackHome();
+                  }}
                   aria-current={publicView === 'home' ? 'page' : undefined}
                   className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs sm:text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     publicView === 'home'
@@ -797,11 +801,15 @@ export function LoginScreen({
                     }`}
                   />
                   <span>Home</span>
-                </button>
+                </a>
 
-                <button
-                  type="button"
-                  onClick={openAboutView}
+                <a
+                  href="/about"
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    openAboutView();
+                  }}
                   aria-current={publicView === 'about' ? 'page' : undefined}
                   className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs sm:text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     publicView === 'about'
@@ -815,16 +823,20 @@ export function LoginScreen({
                     }`}
                   />
                   <span>About Portal</span>
-                </button>
+                </a>
 
-                <button
-                  type="button"
-                  onClick={() => setGuideDialogOpen(true)}
+                <a
+                  href="/user-guide"
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    openUserGuide();
+                  }}
                   className="min-h-[36px] px-3.5 py-1.5 rounded-lg text-blue-100 hover:text-white hover:bg-white/10 font-semibold text-xs sm:text-[13px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                 >
                   <BookOpen className="w-3.5 h-3.5 shrink-0 text-[#FFD21F]" />
                   <span>User Guide</span>
-                </button>
+                </a>
 
                 <button
                   type="button"
